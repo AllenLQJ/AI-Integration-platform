@@ -38,11 +38,13 @@ the tree should stop. It returns `None` when binding is unavailable. POSIX
 executors start a new session and avoid signaling the daemon's own process group.
 
 Install developer dependencies with `python -m pip install -e ".[dev]"` and run
-`python -m pytest tests`. The orchestrator skill is included in source at
-`skills/agent-hub-orchestrator/SKILL.md`, mirrored under `.agents` and `.claude`, and
-packaged at `agent_hub/skills/agent-hub-orchestrator/SKILL.md` inside the wheel.
-Edit only the source skill and run `python scripts/sync_skills.py`; CI runs
-`python scripts/sync_skills.py --check` and checks the skill content in the wheel.
+`python -m pytest tests`. Canonical skills live under `skills/` (including
+`skills/agent-hub-orchestrator/SKILL.md` and `skills/plan-code-review-workflow/`),
+are mirrored under `.agents/skills` and `.claude/skills`, and are packaged under
+`agent_hub/skills/` inside the wheel.
+Edit only the canonical source files under `skills/` and run
+`python scripts/sync_skills.py`; CI runs `python scripts/sync_skills.py --check`
+and verifies every canonical skill file in the wheel.
 
 ## Verification on Windows (2026-10-30)
 
@@ -50,4 +52,4 @@ Edit only the source skill and run `python scripts/sync_skills.py`; CI runs
 - All 42 source Python modules compile; `pip check` reports no broken requirements.
 - Wheel build succeeds and includes the skill with matching content and dependency metadata.
 - Independent read-only code review found no actionable new issues.
-- Implementation decisions and the test ledger are in [the implementation plan](superpowers/plans/2026-10-30-runtime-hardening.md).
+- Implementation and hardening changes landed in [PR #21](https://github.com/AllenLQJ/AI-Integration-platform/pull/21) (`codex/hub-runtime-hardening`).

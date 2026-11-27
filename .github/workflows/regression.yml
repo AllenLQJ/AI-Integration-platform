@@ -45,7 +45,7 @@ jobs:
           "TMP=$hubTestTemp" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: Install Hub and test/build requirements
         run: python -m pip install ".[dev]" setuptools wheel
-      - name: Check orchestrator skill mirrors
+      - name: Check canonical skill mirrors
         run: python scripts/sync_skills.py --check
       - name: Full Python regression
         run: python -m pytest tests -v
@@ -62,9 +62,26 @@ jobs:
           assert len(wheels) == 1, wheels
           with zipfile.ZipFile(wheels[0]) as wheel:
               packaged = set(wheel.namelist())
-              skill = 'agent_hub/skills/agent-hub-orchestrator/SKILL.md'
-              expected = Path('skills/agent-hub-orchestrator/SKILL.md').read_text(encoding='utf-8')
-              assert wheel.read(skill).decode('utf-8').replace('\r\n', '\n') == expected
+              skill_dirs = [
+                  p for p in sorted(Path('skills').iterdir())
+                  if p.is_dir() and not p.name.startswith('.') and (p / 'SKILL.md').is_file()
+              ]
+              assert skill_dirs, 'No canonical skills found under skills/'
+              expected_entries = set()
+              for skill_dir in skill_dirs:
+                  for src_file in sorted(skill_dir.rglob('*')):
+                      if not src_file.is_file():
+                          continue
+                      if any(part.startswith('.') or part == '__pycache__' for part in src_file.relative_to(skill_dir).parts):
+                          continue
+                      rel = src_file.relative_to('skills').as_posix()
+                      wheel_entry = f'agent_hub/skills/{rel}'
+                      expected_entries.add(wheel_entry)
+                      assert wheel_entry in packaged, f'Missing from wheel: {wheel_entry}'
+                      expected = src_file.read_text(encoding='utf-8')
+                      assert wheel.read(wheel_entry).decode('utf-8').replace('\r\n', '\n') == expected
+              packaged_skills = {name for name in packaged if name.startswith('agent_hub/skills/')}
+              assert packaged_skills == expected_entries, f'Unexpected skill entries: {sorted(packaged_skills - expected_entries)}'
           required = {'agent_hub/dashboard.py', 'agent_hub/dashboard_chains.py',
                       'agent_hub/dashboard_timeline.py', 'agent_hub/dashboard_http.py'}
           required.update('agent_hub/dashboard_static/' + source.name

@@ -12,11 +12,24 @@ class Codex(CLI):
                 'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
                 'scope_note': '由 Codex 沙箱执行；写入按沙箱允许目录控制'}
 
-    def __init__(self, executable, env=None, windows_sandbox='mxc'):
+    def __init__(self, executable, env=None, windows_sandbox='mxc', model=None):
         super().__init__(executable, env)
         if windows_sandbox not in {'mxc', 'elevated', 'unelevated'}:
             raise ValueError('unsupported Windows sandbox')
+        if model is not None:
+            if (not isinstance(model, str) or not model or model != model.strip()
+                    or model.startswith('-')
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in model)):
+                raise HubError('INVALID_CONFIG', 'Codex model 必须为不含空白、控制字符或前导连字符的非空字符串')
         self.windows_sandbox = windows_sandbox
+        self.model = model
+
+    def diagnose(self):
+        result = super().diagnose()
+        if self.model is not None:
+            result['model'] = self.model
+        return result
+
     def command(self, task):
         args = [self.executable, 'exec']
         if task.get('resume_session'):
@@ -25,11 +38,13 @@ class Codex(CLI):
         args += ['--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--json',
                  '-c', 'sandbox_mode=' + json.dumps(policy), '-c', 'approval_policy="never"',
                  '-c', 'features.apps=false']
+        if self.model is not None:
+            args += ['-m', self.model]
         if os.name == 'nt':
             args += ['-c', 'windows.sandbox=' + json.dumps(self.windows_sandbox)]
         if task.get('resume_session'):
-            args += [task['resume_session']]
-        return args + [task['prompt']]
+            return args + ['--', task['resume_session'], task['prompt']]
+        return args + ['--', task['prompt']]
 
     def parse(self, output):
         answer, session, completed = [], None, False

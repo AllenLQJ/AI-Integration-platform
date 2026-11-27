@@ -158,15 +158,16 @@ def result_fields(state, result, task=None):
                      'interrupted', 'delivery_unknown', 'cancelled'}:
         raise HubError('PROTOCOL_ERROR', '未知任务状态')
     task = task or {}
+    enforced_by = (task.get('permissions') or {}).get('enforced_by')
     remote = (result.get('error_code') in {'REMOTE_STATE_UNKNOWN', 'DELIVERY_UNKNOWN'}
               or result.get('cancel_scope') in {'remote_session', 'remote_hub_task'}
+              or enforced_by == 'remote_hub_and_executor'
               or (task.get('agent') in {'grok', 'grokbot', 'muse'}
                   and (task.get('delivery') == 'accepted' or task.get('session_id')
                        or type(task.get('baseline')) is int)))
     local_confirmed = not remote and result.get('local_process_stopped') is not False and (
-        task.get('agent') in {'codex', 'claude', 'cursor', 'cursor_cli'}
-        or type(result.get('exit_code')) is int
-        or result.get('cancel_scope') in {'local_process', 'local_process_tree'})
+        result.get('local_process_stopped') is True
+        or type(result.get('exit_code')) is int)
     uncertain = state == 'delivery_unknown' or (state == 'interrupted' and not local_confirmed) or (
         state in {'cancelled', 'timed_out'} and not result.get('remote_cancelled')
         and result.get('cancel_scope') != 'not_started')

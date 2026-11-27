@@ -4,7 +4,7 @@
 
 [English](README.md) | **简体中文**
 
-本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse、Cursor CLI 和 Grok Bot。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
+本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse、Cursor CLI、Grok Bot 和 Antigravity CLI。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
 
 Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/AllenLQJ/AI-Integration-platform/commit/9fdd68f31001c246d061a869e1042facfbfb8db6)，并于 [10 月 10 日完成 Windows 第一版验收](https://github.com/AllenLQJ/AI-Integration-platform/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d)。
 
@@ -139,16 +139,22 @@ Windows 专用实进程测试使用与 sshd 匹配的外层 `cmd.exe /c`、`powe
 
 ### 总控 Skill 自动发现与维护
 
-只编辑主文件 [`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md)，然后在仓库根目录执行：
+只编辑 `skills/` 下的主文件（[`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md) 与 [`skills/plan-code-review-workflow/`](skills/plan-code-review-workflow/SKILL.md) 及其 `templates/SPEC.md`、`templates/plan.md`、`templates/review-checklist.md`），然后在仓库根目录执行：
 
 ```sh
 python scripts/sync_skills.py
 python scripts/sync_skills.py --check
 ```
 
-脚本将完整内容同步到 `.agents/skills/agent-hub-orchestrator/SKILL.md`（Codex、Cursor）、`.claude/skills/agent-hub-orchestrator/SKILL.md`（Claude Code）以及 `src/agent_hub/skills/agent-hub-orchestrator/SKILL.md`（Python 安装包）。不要直接编辑这些副本。`--check` 不写文件，发现缺失或内容过期时返回失败；Windows、macOS、Linux CI 均执行此检查，忽略 LF/CRLF 换行差异。
+脚本将所有主技能及模板的完整内容同步到 `.agents/skills/`（Codex、Cursor）、`.claude/skills/`（Claude Code）以及 `src/agent_hub/skills/`（Python 安装包）。不要直接编辑这些副本。`--check` 不写文件，发现缺失、过期或冗余文件时返回失败；Windows、macOS、Linux CI 均执行此检查，忽略 LF/CRLF 换行差异。
 
-这些项目目录用于支持相应技能机制、启用了自定义技能且在本仓库中工作的本地总控。自动发现不保证自动调用，需要时明确要求使用 `agent-hub-orchestrator`，并核对真实工具调用。Hub MCP 仍需单独接入。本步骤不安装用户级技能，不配置其他项目，也不向远程或网页总控传输文件；仅安装 Python 包不会自动向客户端注册 Skill。
+如需按 `plan-code-review-workflow` 模板初始化 `SPEC.md` 与 `docs/plan.md`，可运行：
+
+```sh
+python scripts/init_pcr_handoff.py --feature "<功能或重构名称>"
+```
+
+这些项目目录用于支持相应技能机制、启用了自定义技能且在本仓库中工作的本地总控。自动发现不保证自动调用，需要时明确要求使用 `agent-hub-orchestrator` 或 `plan-code-review-workflow`，并核对真实工具调用。Hub MCP 仍需单独接入。本步骤不安装用户级技能，不配置其他项目，也不向远程或网页总控传输文件；仅安装 Python 包不会自动向客户端注册 Skill。
 
 ### 连接 Hub MCP
 
@@ -197,7 +203,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 - Cursor CLI：read_only 使用 ask；edit_worktree 仅放行工作区文件工具，原生 resume。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；不使用 force，不开放命令。已完成本机文件、续接、取消及超时探针，未独立审计完整 OS 沙箱。
 - Grok Bot：delegate，通过 Cursor BDK 公布的 session API 接收并回收任务；使用专用 Bot，cwd 不自动同步。续接、远端取消、期限中断和正常后台退出已实测；只有 interrupt 后独立确认回合停止，或本任务已自然完成并确认 idle，才报告 `remote_cancelled=true`，已发生操作不回滚。不确定派发或停止保留跨数据目录的私有锁，先人工核对再续发。两者总控及使用说明见 [双向接入](docs/validation/2026-10-11-cursor-grokbot-validation.md)。
 
-- Codex：read_only 使用自身 read-only 沙箱；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
+- Codex：read_only 使用自身 read-only 沙箱；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。可通过可选字段 `model`（例如 `"gpt-6.2-astra"`）传入 `-m <model>`，也可使用 `"kind": "codex"` 配置多模型命名实例（如 `codex_sol`）。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
 - Claude：已验证 Windows CCR/apiKeyHelper 和 Mac DeepSeek Anthropic 兼容 API 配置；Claude 订阅认证尚未验收。text_only 禁用所有工具，适合提供上下文后的文本分析；read_only 仅开放 Read/Glob/Grep；edit_worktree 仅 Read/Glob/Grep/Edit/Write，第一版不允许运行命令。safe-mode 禁用自定义技能/插件，严格空 MCP 配置防止递归。
 - Muse：使用 delegate 委托模式，Hub 不强制只读，可能调用云端及已连接 Mac 的写入工具；操作由 Muse/客户端权限与审批决定。文本调研，每个初始任务独立会话。结果采用会话、消息序号与最终回答标记关联；不宣称远端工作流已完成。取消/超时会尝试中断原 Muse 会话，并独立核验停止状态；以结果中的 `remote_cancelled` 为准，未确认时远端仍可能继续。发送状态不确定时不自动重发。
   正文链接与后续 external_link 附件均汇入 source_urls；两次稳定轮询后返回。该列表保留 Muse 返回的来源，不等于 Hub 已核实网页内容。
@@ -231,6 +237,9 @@ Mac 2026-10-11 的记录分为 [核心验收](docs/validation/2026-10-11-macos-f
 | Claude | text_only | 无工具，仅文字分析 |
 | Claude | read_only | 仅 Read/Glob/Grep，无写入、命令或 MCP 工具 |
 | Claude | edit_worktree | 独立 worktree，Read/Glob/Grep/Edit/Write，无命令；不是 OS 沙箱 |
+| Antigravity | read_only | 一次性临时 worktree（或目录副本）+ `--dangerously-skip-permissions`；Hub 不强制 OS/文件系统沙箱 |
+| Antigravity | edit_worktree | Hub 独立 Git worktree + skip-permissions |
+| Antigravity | delegate | 纯文本 `-p` 输出；不强制工具权限 |
 | Codex | read_only | Codex 只读沙箱 |
 | Codex | edit_worktree | Codex workspace-write 沙箱与独立 worktree |
 | Muse | delegate | Hub 不强制只读；实际操作由 Muse 和客户端权限决定 |

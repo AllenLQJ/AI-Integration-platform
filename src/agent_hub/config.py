@@ -88,7 +88,7 @@ def private_dir(root):
 def adapters(root):
     path = Path(root) / 'config.json'
     config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-    from .plugins import BUILTIN_NAMES, load_plugin
+    from .plugins import BUILTIN_NAMES, load_plugin, validate_instance_name
     items = config.get('agents', {})
     if not isinstance(items, dict):
         raise HubError('INVALID_CONFIG', 'agents must be an object')
@@ -105,6 +105,13 @@ def adapters(root):
             from .plugins import ValidatedExecutor, plugin_context
             options = {k: v for k, v in item.items() if k not in {'kind', 'enabled'}}
             result[name] = ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
+        elif item.get('kind') == 'codex':
+            if name != 'codex':
+                validate_instance_name(name)
+            executable = item.get('executable')
+            if not isinstance(executable, str) or not executable.strip():
+                raise HubError('INVALID_CONFIG', 'Codex executable 必须为非空字符串')
+            result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'), item.get('model'))
         elif item.get('kind') not in {None, 'remote', 'ide'} or name not in BUILTIN_NAMES and item.get('kind') != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if item.get('kind') == 'remote' and item.get('enabled', True):
@@ -116,14 +123,14 @@ def adapters(root):
                       ('cursor', Cursor), ('cursor_cli', Cursor), ('grokbot', GrokBot),
                       ('antigravity', Antigravity)]:
         item = config.get('agents', {}).get(name)
-        if item and item.get('enabled', True) and item.get('kind') not in {'remote', 'plugin', 'command'}:
+        if item and item.get('enabled', True) and item.get('kind') not in {'remote', 'plugin', 'command', 'codex'}:
             if name == 'cursor' and item.get('kind') == 'ide':
                 result[name] = CursorIDE(root, item.get('executable'))
             elif name == 'grokbot':
                 result[name] = cls(item['bot_name'], item.get('credentials_file'),
                                    item.get('state_file'), item.get('env'), item.get('session_id'))
             elif name == 'muse': result[name] = cls(item['executable'], item.get('args'), item.get('env'), item.get('session_id'))
-            elif name == 'codex': result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'))
+            elif name == 'codex': result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'), item.get('model'))
             elif name == 'antigravity': result[name] = cls(item['executable'], item.get('env'), item.get('args'))
             elif name in {'cursor', 'cursor_cli'}:
                 result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),

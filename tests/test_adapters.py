@@ -42,6 +42,28 @@ class AdapterTests(unittest.TestCase):
         self.assertIn('resume', args)
         self.assertIn('sandbox_mode="read-only"', args)
         self.assertIn('--ignore-user-config', args)
+        self.assertNotIn('-m', args)
+        self.assertNotIn('model', adapter.diagnose())
+
+    def test_codex_model_option_and_validation(self):
+        adapter = Codex('codex.exe', model='gpt-6.2-astra')
+        init_args = adapter.command({'prompt': 'hi', 'mode': 'read_only'})
+        resume_args = adapter.command({'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid'})
+        for argv in (init_args, resume_args):
+            idx = argv.index('-m')
+            self.assertEqual(argv[idx + 1], 'gpt-6.2-astra')
+            self.assertIn('--', argv)
+        self.assertEqual(init_args[-2:], ['--', 'hi'])
+        self.assertEqual(resume_args[-3:], ['--', 'sid', 'hi'])
+        dash_init = adapter.command({'prompt': '--dangerously-bypass-approvals-and-sandbox', 'mode': 'read_only'})
+        dash_resume = adapter.command({'prompt': '-m foo', 'mode': 'edit_worktree', 'resume_session': '-sid'})
+        self.assertEqual(dash_init[-2:], ['--', '--dangerously-bypass-approvals-and-sandbox'])
+        self.assertEqual(dash_resume[-3:], ['--', '-sid', '-m foo'])
+        self.assertEqual(adapter.diagnose()['model'], 'gpt-6.2-astra')
+        for bad in ('', '  ', '-m', '--dangerously-bypass-approvals-and-sandbox', 'gpt 6.2', 'gpt\n6', 123):
+            with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                Codex('codex.exe', model=bad)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
     def test_claude_tools_and_parse(self):
         with tempfile.TemporaryDirectory() as td:
             adapter = Claude('claude.exe')

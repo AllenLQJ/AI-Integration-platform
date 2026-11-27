@@ -131,6 +131,16 @@ class TimelineProjectionTests(unittest.TestCase):
         self.assertNotIn('Users\\private', str(ops[0].get('operation')))
         self.assertNotIn('secrets.env', str(ops[0].get('text', '')))
 
+    def test_named_codex_vs_remote_coverage_uses_permissions(self):
+        local_task = {'id': 't-local', 'agent': 'codex_sol', 'cwd': self.tmp.name,
+                      'permissions': {'enforced_by': 'codex_sandbox'}}
+        remote_task = {'id': 't-remote', 'agent': 'codex_remote', 'cwd': self.tmp.name,
+                       'permissions': {'enforced_by': 'remote_hub_and_executor'}}
+        local_cov = task_timeline(local_task, [], [])['capture_coverage']
+        remote_cov = task_timeline(remote_task, [], [])['capture_coverage']
+        self.assertEqual(local_cov['operations'], 'messages_only')
+        self.assertEqual(remote_cov['operations'], 'unavailable')
+
 
 class MergeHelpersTests(unittest.TestCase):
     def test_merge_requires_same_task_and_id(self):

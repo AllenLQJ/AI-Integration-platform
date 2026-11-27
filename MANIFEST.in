@@ -12,4 +12,4 @@ global-exclude *.pyc *.log *.db *.db-wal *.db-shm *.sqlite *.sqlite3 *.har cooki
 graft skills
 graft .claude/skills
 graft .agents/skills
-include scripts/sync_skills.py
+include scripts/sync_skills.py scripts/init_pcr_handoff.py

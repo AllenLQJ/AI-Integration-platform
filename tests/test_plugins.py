@@ -219,6 +219,32 @@ class PluginTests(unittest.TestCase):
         finally:
             service.close()
 
+    def test_codex_model_and_named_profile_config(self):
+        from agent_hub.adapters.codex import Codex
+        (self.root / 'config.json').write_text(json.dumps({'agents': {
+            'codex': {'executable': 'codex', 'model': 'gpt-6.2-astra'},
+            'codex_sol': {'kind': 'codex', 'executable': 'codex', 'model': 'gpt-6.2-sol'},
+            'codex_disabled': {'enabled': False, 'kind': 'codex', 'executable': 'codex', 'model': 'gpt-6.2-sol'},
+        }}), encoding='utf-8')
+        loaded = adapters(self.root)
+        self.assertEqual(set(loaded), {'codex', 'codex_sol'})
+        self.assertIsInstance(loaded['codex'], Codex)
+        self.assertIsInstance(loaded['codex_sol'], Codex)
+        self.assertEqual(loaded['codex'].model, 'gpt-6.2-astra')
+        self.assertEqual(loaded['codex_sol'].model, 'gpt-6.2-sol')
+        self.assertEqual(loaded['codex'].diagnose()['model'], 'gpt-6.2-astra')
+        self.assertEqual(loaded['codex_sol'].diagnose()['model'], 'gpt-6.2-sol')
+
+        for bad_agents in (
+            {'claude': {'kind': 'codex', 'executable': 'codex'}},
+            {'codex_bad': {'kind': 'codex', 'executable': '  '}},
+            {'codex_bad': {'kind': 'codex', 'executable': 'codex', 'model': '-bad'}},
+        ):
+            (self.root / 'config.json').write_text(json.dumps({'agents': bad_agents}), encoding='utf-8')
+            with self.subTest(bad_agents=bad_agents), self.assertRaises(HubError) as caught:
+                adapters(self.root)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
 
 if __name__ == '__main__':
     unittest.main()

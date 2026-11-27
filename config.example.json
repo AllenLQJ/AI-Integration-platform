@@ -39,7 +39,14 @@
       "mode": "read_only"
     },
     "codex": {
-      "executable": "codex"
+      "executable": "codex",
+      "model": "gpt-6.2-astra"
+    },
+    "codex_sol": {
+      "enabled": false,
+      "kind": "codex",
+      "executable": "codex",
+      "model": "gpt-6.2-sol"
     },
     "claude": {
       "executable": "claude"

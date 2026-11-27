@@ -23,6 +23,36 @@ class GatewayTests(unittest.TestCase):
         self.assertFalse(remote['errors'][0]['retryable'])
         self.assertEqual(remote['errors'][0]['details']['recovery'], 'reconcile_original_task')
 
+        # Restart-only interruption without stop confirmation stays unknown for both local and remote profiles.
+        codex_remote = result_fields(
+            'interrupted',
+            {'error': 'observation lost'},
+            task={'agent': 'codex_remote', 'permissions': {'enforced_by': 'remote_hub_and_executor'}},
+        )
+        self.assertTrue(codex_remote['execution_uncertain'])
+        self.assertEqual(codex_remote['gateway_state'], 'unknown')
+        codex_sol_unconfirmed = result_fields(
+            'interrupted',
+            {'error': '服务重启，执行状态无法确认；未自动重发'},
+            task={'agent': 'codex_sol', 'permissions': {'enforced_by': 'codex_sandbox'}},
+        )
+        self.assertTrue(codex_sol_unconfirmed['execution_uncertain'])
+        self.assertEqual(codex_sol_unconfirmed['gateway_state'], 'unknown')
+        codex_scope_only = result_fields(
+            'interrupted',
+            {'error': 'scope only', 'cancel_scope': 'local_process_tree'},
+            task={'agent': 'codex_sol', 'permissions': {'enforced_by': 'codex_sandbox'}},
+        )
+        self.assertTrue(codex_scope_only['execution_uncertain'])
+        self.assertEqual(codex_scope_only['gateway_state'], 'unknown')
+        codex_sol_confirmed = result_fields(
+            'interrupted',
+            {'error': 'local process stopped', 'local_process_stopped': True},
+            task={'agent': 'codex_sol', 'permissions': {'enforced_by': 'codex_sandbox'}},
+        )
+        self.assertFalse(codex_sol_confirmed['execution_uncertain'])
+        self.assertEqual(codex_sol_confirmed['gateway_state'], 'failed')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

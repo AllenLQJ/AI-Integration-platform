@@ -29,6 +29,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 agent_hub = [
     "skills/*/SKILL.md",
+    "skills/*/templates/*.md",
     "dashboard_static/*.html",
     "dashboard_static/*.css",
     "dashboard_static/*.mjs",

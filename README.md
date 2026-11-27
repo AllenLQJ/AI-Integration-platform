@@ -138,16 +138,22 @@ Windows process tests use outer `cmd.exe /c` and `powershell.exe -c`, covering l
 
 ### Orchestrator skill discovery and maintenance
 
-Edit only [`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md), then run from the repository root:
+Edit only the canonical sources under `skills/` ([`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md) and [`skills/plan-code-review-workflow/`](skills/plan-code-review-workflow/SKILL.md), including `templates/SPEC.md`, `templates/plan.md`, and `templates/review-checklist.md`), then run from the repository root:
 
 ```sh
 python scripts/sync_skills.py
 python scripts/sync_skills.py --check
 ```
 
-The script synchronizes complete copies into `.agents/skills/agent-hub-orchestrator/SKILL.md` (Codex and Cursor), `.claude/skills/agent-hub-orchestrator/SKILL.md` (Claude Code), and `src/agent_hub/skills/agent-hub-orchestrator/SKILL.md` (Python package). Do not edit those copies directly. `--check` writes nothing and fails if a copy is missing or stale; CI runs it on Windows, macOS, and Linux. LF/CRLF differences are ignored.
+The script synchronizes complete copies of all canonical skills and bundled templates into `.agents/skills/` (Codex and Cursor), `.claude/skills/` (Claude Code), and `src/agent_hub/skills/` (Python package). Do not edit those mirror copies directly. `--check` writes nothing and fails if any mirror copy is missing, stale, or orphaned; CI runs it on Windows, macOS, and Linux. LF/CRLF differences are ignored.
 
-These project directories allow discovery in supported local clients working in this repository, with custom skills enabled. Discovery does not guarantee invocation: explicitly request `agent-hub-orchestrator` when needed and verify actual tool calls. Hub MCP must be connected separately. This does not install user-level skills, configure other repositories, or transfer files to remote/web orchestrators. Installing the Python package alone does not register the skill with a client.
+To scaffold `SPEC.md` and `docs/plan.md` from the `plan-code-review-workflow` templates for a new feature or refactor, run:
+
+```sh
+python scripts/init_pcr_handoff.py --feature "<Feature / Refactor Name>"
+```
+
+These project directories allow discovery in supported local clients working in this repository, with custom skills enabled. Discovery does not guarantee invocation: explicitly request `agent-hub-orchestrator` or `plan-code-review-workflow` when needed and verify actual tool calls. Hub MCP must be connected separately. This does not install user-level skills, configure other repositories, or transfer files to remote/web orchestrators. Installing the Python package alone does not register the skills with a client.
 
 ### Connect Hub MCP
 
@@ -191,7 +197,7 @@ Coding uses `edit_worktree` based on committed `HEAD`. Tracked files must be cle
 
 - **Cursor CLI:** `read_only` uses ask mode; `edit_worktree` allows workspace file tools and native resume. Executor configuration is separate from orchestrator MCP; project MCP/hooks/permission configuration, force mode, and commands are not enabled. File, continuation, cancellation, and timeout probes were recorded; a full OS sandbox audit was not performed.
 - **Grok Bot:** `delegate` through the session API published with Cursor BDK. Use a dedicated Bot; local `cwd` is not synchronized. Recorded validation covers continuation, cancellation, deadline interruption, and normal daemon exit. `remote_cancelled=true` requires independent stopped-turn confirmation, or natural completion followed by confirmed idle. Prior side effects are not rolled back. Uncertain dispatch/stopping retains private cross-data-directory locks; inspect the original session before resending. See [Cursor/Grok integration](docs/validation/2026-10-11-cursor-grokbot-validation.md).
-- **Codex:** `read_only` uses Codex's read-only sandbox; `edit_worktree` uses workspace-write. User MCP configuration is not loaded. Windows defaults to MXC, used in recorded Codex 0.162.0 probes. Configure `windows_sandbox` explicitly on other devices as appropriate; do not disable sandboxing to bypass permission issues.
+- **Codex:** `read_only` uses Codex's read-only sandbox; `edit_worktree` uses workspace-write. User MCP configuration is not loaded. Optional `model` (for example `"gpt-6.2-astra"`) passes `-m <model>`, and additional named profiles (such as `codex_sol`) can be configured with `"kind": "codex"`. Windows defaults to MXC, used in recorded Codex 0.162.0 probes. Configure `windows_sandbox` explicitly on other devices as appropriate; do not disable sandboxing to bypass permission issues.
 - **Claude:** recorded authentication uses Windows CCR/apiKeyHelper and the macOS DeepSeek Anthropic-compatible API; subscription authentication is unverified. `text_only` has no tools; `read_only` allows Read/Glob/Grep; `edit_worktree` adds Edit/Write, without commands. Safe mode disables custom skills/plugins; empty strict MCP configuration prevents recursion.
 - **Muse:** `delegate`, without Hub-enforced read-only access. Cloud and connected-machine writes depend on Muse/client permissions and approvals. Initial tasks use independent sessions. Session/message sequence/final-answer markers correlate replies without certifying a complete remote workflow. Cancellation/timeouts attempt original-session interruption and independently verify stopping; inspect `remote_cancelled`. Unconfirmed remote work may continue. Uncertain sends are not automatically retried.
 
@@ -224,7 +230,7 @@ Designs, plans, progress, and validation records live in [docs](docs). Authentic
 | Claude | `text_only` | Text analysis without tools |
 | Claude | `read_only` | Read/Glob/Grep; no writes, commands, or MCP tools |
 | Claude | `edit_worktree` | Isolated worktree; Read/Glob/Grep/Edit/Write; no commands or OS sandbox |
-| Antigravity | `read_only` | Disposable worktree + skip-permissions; original tree untouched |
+| Antigravity | `read_only` | Disposable git worktree (or copy) + `--dangerously-skip-permissions`; no OS/filesystem sandbox enforced |
 | Antigravity | `edit_worktree` | Hub git worktree + skip-permissions |
 | Antigravity | `delegate` | Plain print; permissions unenforced |
 | Codex | `read_only` | Codex read-only sandbox |

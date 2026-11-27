@@ -32,16 +32,20 @@ _AGENT_LABELS = {
 }
 
 
-def _message_title(role, agent):
+def _message_title(role, agent, permissions=None):
     if role in {'user', 'assistant', 'system', 'tool'}:
         return {'user': '任务输入', 'assistant': '模型回复', 'system': '系统记录', 'tool': '工具记录'}[role]
-    label = _AGENT_LABELS.get(agent) or (agent if isinstance(agent, str) and agent else None)
+    enforced_by = permissions.get('enforced_by') if isinstance(permissions, dict) else None
+    label = _AGENT_LABELS.get(agent) or (
+        'Codex' if enforced_by == 'codex_sandbox'
+        else (agent if isinstance(agent, str) and agent else None)
+    )
     if label:
         return f'{label} · 任务消息'
     return '任务消息'
 
 
-def _message_entry(message, task_id, agent=''):
+def _message_entry(message, task_id, agent='', permissions=None):
     text = message.get('text') or ''
     role = message.get('role')
     actor = message.get('actor')
@@ -57,7 +61,7 @@ def _message_entry(message, task_id, agent=''):
         provenance='legacy_summary' if str(message.get('source', '')).startswith('task.') else 'executor_observed',
         actor=actor,
         recipient=message.get('recipient') if isinstance(message.get('recipient'), str) else None,
-        title=_message_title(role, agent),
+        title=_message_title(role, agent, permissions),
         preview=_preview(text),
         text=text,
         status=None,
@@ -180,7 +184,7 @@ def _tool_entry(task_id, event, agent='', workspace=''):
     )
 
 
-def capture_coverage_for(agent, events):
+def capture_coverage_for(agent, events, permissions=None):
     """Describe what this task's stored events actually contain — never overclaim."""
     kinds = {e['kind'] for e in events}
     has_tool = 'tool' in kinds
@@ -198,8 +202,14 @@ def capture_coverage_for(agent, events):
                            if (e.get('data') or {}).get('provenance') == 'controller_reported'
                            and (e.get('data') or {}).get('kind') == 'message']
     agent = agent or 'unknown'
+    enforced_by = permissions.get('enforced_by') if isinstance(permissions, dict) else None
+    is_local_cli = (
+        enforced_by != 'remote_hub_and_executor'
+        and (agent in {'codex', 'claude', 'cursor_cli', 'cursor'}
+             or enforced_by in {'codex_sandbox', 'claude_code_tools', 'cursor_cli_mode_and_permissions'})
+    )
     # Controller-reported messages alone must not look like CLI tool observation.
-    if agent in {'codex', 'claude', 'cursor_cli', 'cursor'}:
+    if is_local_cli:
         if observed_ops or has_tool:
             ops = 'structured_operations'
             note = '已从结构化 CLI 事件提取公开操作字段；未识别类型仅有摘要。'
@@ -301,8 +311,9 @@ def task_timeline(task, messages, events, *, budget_entries=None, budget_chars=N
     """
     task_id = task['id']
     agent = task.get('agent', '')
+    permissions = task.get('permissions')
     workspace = str(task.get('cwd') or task.get('workspace') or '')
-    entries = [_message_entry(message, task_id, agent) for message in messages]
+    entries = [_message_entry(message, task_id, agent, permissions) for message in messages]
     # Avoid double-counting operations when both tool and activity were stored.
     activity_ids = set()
     for event in events:
@@ -339,7 +350,7 @@ def task_timeline(task, messages, events, *, budget_entries=None, budget_chars=N
             break
         kept.append(entry)
         size += piece
-    coverage = capture_coverage_for(agent, events)
+    coverage = capture_coverage_for(agent, events, permissions=permissions)
     if truncated:
         coverage = dict(coverage, truncated=True)
     return dict(timeline=kept, capture_coverage=coverage, truncated=truncated, text_chars=size)
