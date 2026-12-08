@@ -1,6 +1,6 @@
 ---
 name: plan-code-review-workflow
-description: Enforce a quota-aware Plan → Code → Review → Real-world Acceptance → Merge & Cleanup workflow across Claude Pro (controller, architecture design, hardest core code), GPT Plus (GPT-6.2 Astra for plan and core review, GPT-6.2 Sol for mid-high coding, rework and routine review), Grok Build (routine and tiny edits) and Gemini Pro (Gemini 4 Neon for research, reviewing GPT-written code, check runs and first-pass real-world testing). Use when designing architecture, splitting and routing coding tasks, running cross-family reviews, doing real-environment acceptance, taking the small-change fast path, or merging and cleaning up Hub worktrees.
+description: Enforce a quota-aware Plan → Code → Review → Real-world Acceptance → Merge & Cleanup workflow across Claude Pro (controller, architecture design, hardest core code), GPT Plus (GPT-6.2 Astra for plan and core review, GPT-6.2 Sol for mid-high coding, rework and routine review), Grok Build (routine and tiny edits) and Gemini Pro (Gemini 4 Neon for research, reviewing GPT-written code and first-pass real-world testing, Gemini 4 Hydrogen for check runs). Use when designing architecture, splitting and routing coding tasks, running cross-family reviews, doing real-environment acceptance, taking the small-change fast path, or merging and cleaning up Hub worktrees.
 ---
 # Plan-Code-Review Multi-Model Workflow（四订阅分工版 v2）
 
@@ -8,21 +8,36 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 ## 1. 角色表（唯一写具体模型名的地方）
 
-其他章节、模板和 `docs/plan.md` 一律写**角色名**，换模型时只改这张表和 Hub 的 `config.json`。
+其他章节、模板和 `docs/plan.md` 使用**角色名**。换模型时更新本节和 Hub 的 `config.json`。
 
 | 角色 | 负责什么 | 模型 | Hub 执行器 / 方式 |
 | :--- | :--- | :--- | :--- |
 | **总控** | 设计 `SPEC.md` 与 `docs/plan.md`、派发、裁决、最难的少量核心代码、合并与清理、实测复核 | Claude Opus 5.5 | 总控自己的会话（有终端和浏览器） |
 | **调研** | 读长文档、SDK 手册、旧代码库，写 `docs/research-context.md` | Gemini 4 Neon | `antigravity`，`read_only` |
 | **设计审核** | 审 `SPEC.md` 与 `docs/plan.md` | GPT-6.2 Astra | `codex`，`read_only`，`relation=review` |
-| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动 | Grok 4.7（关闭 Fast） | `grok_build`，`edit_worktree` |
+| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动 | Grok 4.7（关闭 Fast，默认；除非用户显式指定其他模型） | `grok_build`，`edit_worktree` |
 | **中高编码** | 复杂逻辑、状态机、跨模块联调、所有返工 | GPT-6.2 Sol | `codex_sol`，`edit_worktree` |
 | **最难核心** | 需要“改代码 → 跑测试 → 看报错 → 再修”闭环的少量核心 | Claude Opus 5.5 | 总控在自己的会话里直接做（Hub 的 `claude` 适配器不能跑终端） |
 | **普通审核** | 审普通编码（Grok）写的代码 | GPT-6.2 Sol | `codex_sol`，`read_only`，`relation=review` |
 | **核心审核** | 审核心模块（见第 4 节）和总控写的代码，不降级 | GPT-6.2 Astra | `codex`，`read_only`，`relation=review` |
 | **GPT 代码审核** | 审 Sol / Astra 写的代码；大 PR 跨模块一致性 | Gemini 4 Neon | `antigravity`，`read_only`，`relation=review` |
-| **代跑检查** | 固定 SHA 后跑类型检查、lint、测试、构建，只跑命令不改代码 | Gemini 4 Neon | `antigravity`（见 `agent-hub-orchestrator` 的代跑流程） |
-| **实测** | 按第 5 节清单实际操作 | Gemini 4 Neon 首轮，总控复核 | 先用 `list_agents` 确认 `antigravity` 能操作浏览器；不能则改用 `muse`（`delegate`）或总控自己的浏览器 |
+| **代跑检查** | 固定 SHA 后跑类型检查、lint、测试、构建，只跑命令不改代码 | Gemini 4 Hydrogen | `antigravity_hydrogen`（见 `agent-hub-orchestrator` 的代跑流程） |
+| **实测** | 按第 5 节清单实际操作 | Gemini 4 Neon 首轮，总控复核 | 先用 `list_agents` 确认 `antigravity` 能操作浏览器。需要浏览器替补时用 `muse`（`delegate`）或总控自己的浏览器。`muse` 遇登录、2FA 或验证码时暂停，进入 `waiting_for_user`，等待人工接管 |
+| **远端委托** | 云端独立任务或资料收集，任务无需本地仓库 `cwd` | 由远端会话配置 | `grokbot`，`delegate`，不用于本地代码修改 |
+
+### 模型选用细则
+
+- **GPT**：GPT-6.2 Astra（`codex`）负责设计审核、核心审核、无 Claude 时的最难核心编码，以及低档连续 2 轮审核不过后的升档攻坚。GPT-6.2 Sol（`codex_sol`）负责中高编码、所有返工（`rework`）和普通审核（审 Grok 代码）。
+- **Antigravity**：Gemini 4 Neon（`antigravity`）负责深度调研、GPT 代码审核和大 PR 跨模块一致性检查、无 Claude 时的总控设计与裁决，以及首轮复杂实测。Gemini 4 Hydrogen（`antigravity_hydrogen`）负责代跑检查、常规总控调度与清理，以及轻量核对。
+- **Grok Build**：默认固定用 Grok 4.7（关闭 Fast），除非用户显式指定其他模型。计划阶段不用 Grok Build。
+- `submit_task` 无 `model` 参数。模型由 Hub 的 `config.json` 按执行器静态绑定。
+
+### 无 Claude 时的替补分工
+
+1. 先用 `list_agents` 确认 `claude` 不可用，明确告知用户后再切换。
+2. 由当前 Antigravity 会话担任总控。设计和裁决用 Gemini 4 Neon，日常派发和清理用 Gemini 4 Hydrogen。
+3. 最难核心编码交给 GPT-6.2 Astra（`codex`，`edit_worktree`），由其自行跑终端测试并根据结果修正。少量高度依赖总控上下文的核心代码可由总控用 Gemini 4 Neon 直接修改。
+4. 执行跨家族互审。Gemini 写的代码由 GPT 审，GPT 写的由 Gemini 审，Grok 写的由 GPT 审。
 
 ### 分工铁律
 1. **跨家族互审，禁止自审**：Claude 和 Grok Build 写的由 GPT 审；GPT 写的由 Gemini 审。
@@ -74,7 +89,9 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | :--- | :--- |
 | `grok_build`（Grok）不能运行命令，也不能提交 | 总控用 `get_result` 取完整 diff 和未跟踪文件，在主仓库以 main 为基点建 `review/<task_id>` 分支，`git apply` 后提交，得到待审 SHA |
 | `codex` 沙箱可能不能联网 | 依赖在主仓库装一次；验证任务把 `node_modules` 等依赖目录链接进工作区，并在 plan 中登记 |
-| `antigravity` 的 `read_only` 只检出 HEAD | 审核材料必须附 SHA 或完整 diff |
+| `antigravity` 和 `antigravity_hydrogen` 的 `read_only` 只检出 HEAD | 审核材料必须附 SHA 或完整 diff |
+| `muse` 和 `grokbot` 仅支持 `delegate`，Hub 无法强制只读 | 在委托中明确允许的操作范围 |
+| `grokbot` 在云端运行，本机 `cwd` 不同步，无法直接修改本地仓库代码 | 将本地代码修改交给支持 `edit_worktree` 的执行器 |
 | Hub 的 `claude` 适配器不能跑终端 | 需要测试闭环的核心任务由总控在自己的会话里做 |
 | 代跑结果要能对上被审的代码 | 代跑任务先 `git checkout --detach <SHA>`，再用 `git rev-parse HEAD` 核对，不一致就失败退出；输出连同 SHA 归档 |
 

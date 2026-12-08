@@ -49,7 +49,10 @@ class Antigravity(CLI):
     # chat-style Hub tasks that already worked before the adapter existed.
     capabilities = ['read_only', 'edit_worktree', 'delegate']
 
-    def __init__(self, executable, env=None, args=None):
+    def __init__(self, executable, env=None, args=None, *, model=None):
+        if model is not None and (not isinstance(model, str) or not model.strip()):
+            raise HubError('INVALID_CONFIG', 'Antigravity model 必须为非空字符串')
+        self.model = model
         merged = dict(env or {})
         agy_env_path = os.environ.get('AGENT_HUB_AGY_ENV', str(Path.home() / '.agent-hub' / 'agy.env'))
         for key, value in _load_agy_env(agy_env_path).items():
@@ -121,6 +124,8 @@ class Antigravity(CLI):
     def command(self, task):
         mode = task['mode']
         args = [self.executable, *self.args]
+        if self.model is not None:
+            args += ['--model', self.model]
         if mode == 'read_only':
             # Disposable tree (see run()) provides isolation; skip-permissions avoids
             # headless approval hangs that agy --mode plan hits on write-oriented prompts.

@@ -120,6 +120,13 @@ def adapters(root):
             if not isinstance(executable, str) or not executable.strip():
                 raise HubError('INVALID_CONFIG', 'Codex executable 必须为非空字符串')
             result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'), item.get('model'))
+        elif item.get('kind') == 'antigravity' or (name == 'antigravity' and item.get('kind') is None):
+            if name != 'antigravity':
+                validate_instance_name(name)
+            executable = item.get('executable')
+            if not isinstance(executable, str) or not executable.strip():
+                raise HubError('INVALID_CONFIG', 'Antigravity executable 必须为非空字符串')
+            result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'))
         elif item.get('kind') not in {None, 'remote'} or name not in BUILTIN_NAMES and item.get('kind') != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if item.get('kind') == 'remote' and item.get('enabled', True):
@@ -128,8 +135,7 @@ def adapters(root):
                                   item['agent'], item['cwd'], item['mode'],
                                   platform=platform, shell=item.get('shell'))
     for name, cls in [('codex', Codex), ('claude', Claude), ('muse', Muse),
-                      ('grok_build', GrokBuild), ('grokbot', GrokBot),
-                      ('antigravity', Antigravity)]:
+                      ('grok_build', GrokBuild), ('grokbot', GrokBot)]:
         item = items.get(name)
         if item and item.get('enabled', True) and item.get('kind') not in {'remote', 'plugin', 'command', 'codex'}:
             if name == 'grokbot':
@@ -137,7 +143,6 @@ def adapters(root):
                                    item.get('state_file'), item.get('env'), item.get('session_id'))
             elif name == 'muse': result[name] = cls(item['executable'], item.get('args'), item.get('env'), item.get('session_id'))
             elif name == 'codex': result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'), item.get('model'))
-            elif name == 'antigravity': result[name] = cls(item['executable'], item.get('env'), item.get('args'))
             elif name == 'grok_build':
                 result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),
                                    item.get('sandbox', 'enabled'))

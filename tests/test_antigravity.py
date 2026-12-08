@@ -1,9 +1,11 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
 
 from agent_hub.adapters.antigravity import Antigravity
+from agent_hub.config import adapters, scheduler_options
 from agent_hub.models import HubError
 
 
@@ -45,8 +47,43 @@ class AntigravityTests(unittest.TestCase):
         })
         self.assertNotIn('--dangerously-skip-permissions', argv)
         self.assertNotIn('--sandbox', argv)
+        self.assertNotIn('--model', argv)
         policy = self.adapter.permission_policy('delegate')
         self.assertFalse(policy['enforced'])
+
+    def test_example_config_routes_each_antigravity_model(self):
+        example = Path(__file__).resolve().parents[1] / 'config.example.json'
+        task = {'prompt': 'hi', 'mode': 'delegate', 'workspace': '/tmp/ws'}
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'config.json').write_text(example.read_text(encoding='utf-8'), encoding='utf-8')
+            configured = adapters(td)
+            limits = scheduler_options(td)['per_agent_concurrency']
+
+        self.assertIn('codex_sol', configured)
+        self.assertIn('codex_sol', limits)
+        for name, model in [('antigravity', 'Gemini 4 Neon'),
+                            ('antigravity_hydrogen', 'Gemini 4 Hydrogen')]:
+            with self.subTest(name=name):
+                self.assertIsInstance(configured[name], Antigravity)
+                self.assertEqual(configured[name].command(task)[1:3], ['--model', model])
+                self.assertIn(name, limits)
+
+    def test_legacy_config_keeps_model_in_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'config.json').write_text(json.dumps({'agents': {
+                'antigravity': {'executable': 'agy', 'args': ['--model', 'legacy-model']},
+            }}), encoding='utf-8')
+            configured = adapters(td)
+
+        task = {'prompt': 'hi', 'mode': 'delegate', 'workspace': '/tmp/ws'}
+        self.assertEqual(configured['antigravity'].command(task)[1:4],
+                         ['--model', 'legacy-model', '-p'])
+
+    def test_invalid_model_is_rejected(self):
+        for model in ('  ', 123):
+            with self.subTest(model=model), self.assertRaises(HubError) as caught:
+                Antigravity('agy', model=model)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
     def test_unsupported_mode_rejected(self):
         with self.assertRaises(HubError) as caught:

@@ -3,11 +3,13 @@
     "global": 10,
     "per_agent": {
       "codex": 5,
+      "codex_sol": 5,
       "claude": 5,
       "muse": 5,
       "grok_build": 5,
       "grokbot": 5,
-      "antigravity": 5
+      "antigravity": 5,
+      "antigravity_hydrogen": 5
     }
   },
   "verification": {
@@ -43,7 +45,7 @@
       "model": "gpt-6.2-astra"
     },
     "codex_sol": {
-      "enabled": false,
+      "enabled": true,
       "kind": "codex",
       "executable": "codex",
       "model": "gpt-6.2-sol"
@@ -96,8 +98,16 @@
       }
     },
     "antigravity": {
-      "enabled": false,
+      "enabled": true,
       "executable": "agy",
+      "model": "Gemini 4 Neon",
+      "args": []
+    },
+    "antigravity_hydrogen": {
+      "enabled": true,
+      "kind": "antigravity",
+      "executable": "agy",
+      "model": "Gemini 4 Hydrogen",
       "args": []
     }
   }
