@@ -104,6 +104,9 @@ def run(connection=None):
     global client
     if connection is not None:
         client = connection
+    from .user_skills import ensure_user_skills_linked
+
+    ensure_user_skills_linked()
     mcp.run(transport='stdio')
 
 
