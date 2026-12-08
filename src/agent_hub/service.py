@@ -576,6 +576,9 @@ class Service:
                 raise HubError('ATTEMPT_SUPERSEDED', '只能更换当前尝试的执行器')
             if parent['state'] not in TERMINAL:
                 raise HubError('WORKSPACE_BUSY', '当前尝试仍在执行，请先取消并确认终止')
+            adapter = self.adapters.get(executor_id(parent['agent']))
+            if adapter is None:
+                raise HubError('AGENT_UNAVAILABLE', '原任务的执行器未配置')
             remote_scope = getattr(adapter, 'cancel_scope', None)
             if (remote_scope in {'remote_session', 'remote_hub_task'} or parent['agent'] == 'muse') and parent['state'] in {'interrupted', 'delivery_unknown'}:
                 raise HubError('REMOTE_STATE_UNKNOWN', '旧尝试远端状态不确定，禁止交接重发')
