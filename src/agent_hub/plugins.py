@@ -15,7 +15,7 @@ from .models import HubError
 
 API_VERSION = 1
 ENTRY_POINT_GROUP = 'agent_hub.executors'
-BUILTIN_NAMES = frozenset({'codex', 'claude', 'muse', 'cursor', 'cursor_cli', 'grokbot', 'antigravity'})
+BUILTIN_NAMES = frozenset({'codex', 'claude', 'muse', 'grok_build', 'grokbot', 'antigravity'})
 MODES = frozenset({'text_only', 'read_only', 'edit_worktree', 'delegate', 'continue'})
 _DEVICE_NAMES = {'con', 'prn', 'aux', 'nul'} | {f'{prefix}{i}' for prefix in ('com', 'lpt') for i in range(1, 10)}
 
@@ -57,7 +57,7 @@ class Executor:
 
 def validate_instance_name(name):
     if (not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', name)
-            or name in _DEVICE_NAMES or name in BUILTIN_NAMES or name.startswith('hub-')):
+            or name in _DEVICE_NAMES or name in BUILTIN_NAMES or name in {'cursor', 'cursor_cli'} or name.startswith('hub-')):
         raise HubError('INVALID_CONFIG', 'Plugin/command instance name must be portable and not reserved')
 
 

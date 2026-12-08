@@ -4,7 +4,7 @@
 
 ## 本机状态
 
-- Cursor CLI `2026.10.01-e373342` 已安装、登录；Cursor IDE 桌面应用已安装 3.24.12；已登录，IDE MCP 界面确认 agent_hub 的 8 tools enabled；IDE 内实际任务派发未单独验收，见[安装记录](../2026-10-11-cursor-ide-installation.md)。
+- Cursor CLI `2026.10.01-e373342` 已安装、登录。
 - `@cursor/bdk@0.2.23` 已安装，bdk login 已完成；保留现有 Grok Bot.app 0.68.1。
 - Cursor 用户 `~/.cursor/mcp.json` 已注册 agent_hub，官方 list-tools 发现全部八工具。
 - Hub 私有配置保留原三执行器并加入 cursor、grokbot；无在途任务时重载。新版共享后台两个新执行器的真实冒烟均通过。
@@ -67,7 +67,7 @@ rpc 仅接受八工具和 JSON 对象，也可 `--arguments -` 从 stdin 读取�
 
 ## 远端取消追加验收
 
-2026-10-11 用户要求补齐 Grok Bot 远端取消并并行安装 Cursor IDE；Muse 仍 remote_cancel=false，本次未改变它的行为。
+2026-10-11 用户要求补齐 Grok Bot 远端取消；Muse 仍 remote_cancel=false，本次未改变它的行为。
 
 取消、期限到达、正常服务关闭走同一 Grok 清理路径：仅对已确认接收、任务状态文件仍归当前任务且会话 ID 对应的专用 Bot 尝试中断。按发送前基线回读提交原文，发现其他用户消息或 queued 回合则不中断整段会话。interrupt 单次 POST，不自动重试；成功响应记 interrupt_acknowledged=true，随后四次没有新增条目且 idle=true/inFlight=false/queued=0 才记 remote_cancelled=true。若有本任务结束标记并稳定 idle 可确认 already_idle；没有完成标记的启动前 idle 不算结束。
 

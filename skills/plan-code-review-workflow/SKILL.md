@@ -1,6 +1,6 @@
 ---
 name: plan-code-review-workflow
-description: Enforce a quota-aware Plan → Code → Review → Real-world Acceptance → Merge & Cleanup workflow across Claude Pro (controller, architecture design, hardest core code), GPT Plus (GPT-6.2 Astra for plan and core review, GPT-6.2 Sol for mid-high coding, rework and routine review), Cursor Pro (Grok 4.7 for routine and tiny edits; Other Models emergency-only) and Gemini Pro (Gemini 4 Neon for research, reviewing GPT-written code, check runs and first-pass real-world testing). Use when designing architecture, splitting and routing coding tasks, running cross-family reviews, doing real-environment acceptance, taking the small-change fast path, or merging and cleaning up Hub worktrees.
+description: Enforce a quota-aware Plan → Code → Review → Real-world Acceptance → Merge & Cleanup workflow across Claude Pro (controller, architecture design, hardest core code), GPT Plus (GPT-6.2 Astra for plan and core review, GPT-6.2 Sol for mid-high coding, rework and routine review), Grok Build (routine and tiny edits) and Gemini Pro (Gemini 4 Neon for research, reviewing GPT-written code, check runs and first-pass real-world testing). Use when designing architecture, splitting and routing coding tasks, running cross-family reviews, doing real-environment acceptance, taking the small-change fast path, or merging and cleaning up Hub worktrees.
 ---
 # Plan-Code-Review Multi-Model Workflow（四订阅分工版 v2）
 
@@ -15,10 +15,9 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | **总控** | 设计 `SPEC.md` 与 `docs/plan.md`、派发、裁决、最难的少量核心代码、合并与清理、实测复核 | Claude Opus 5.5 | 总控自己的会话（有终端和浏览器） |
 | **调研** | 读长文档、SDK 手册、旧代码库，写 `docs/research-context.md` | Gemini 4 Neon | `antigravity`，`read_only` |
 | **设计审核** | 审 `SPEC.md` 与 `docs/plan.md` | GPT-6.2 Astra | `codex`，`read_only`，`relation=review` |
-| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动 | Grok 4.7（关闭 Fast） | `cursor_cli`，`edit_worktree` |
+| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动 | Grok 4.7（关闭 Fast） | `grok_build`，`edit_worktree` |
 | **中高编码** | 复杂逻辑、状态机、跨模块联调、所有返工 | GPT-6.2 Sol | `codex_sol`，`edit_worktree` |
 | **最难核心** | 需要“改代码 → 跑测试 → 看报错 → 再修”闭环的少量核心 | Claude Opus 5.5 | 总控在自己的会话里直接做（Hub 的 `claude` 适配器不能跑终端） |
-| **救急** | Grok 连续 2 轮卡死且必须在 IDE 内改多文件时，单次调用 | Cursor Other Models | 手动，用完立即切回 Grok 4.7 |
 | **普通审核** | 审普通编码（Grok）写的代码 | GPT-6.2 Sol | `codex_sol`，`read_only`，`relation=review` |
 | **核心审核** | 审核心模块（见第 4 节）和总控写的代码，不降级 | GPT-6.2 Astra | `codex`，`read_only`，`relation=review` |
 | **GPT 代码审核** | 审 Sol / Astra 写的代码；大 PR 跨模块一致性 | Gemini 4 Neon | `antigravity`，`read_only`，`relation=review` |
@@ -26,12 +25,12 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | **实测** | 按第 5 节清单实际操作 | Gemini 4 Neon 首轮，总控复核 | 先用 `list_agents` 确认 `antigravity` 能操作浏览器；不能则改用 `muse`（`delegate`）或总控自己的浏览器 |
 
 ### 分工铁律
-1. **跨家族互审，禁止自审**：Claude 和 Cursor 写的由 GPT 审；GPT 写的由 Gemini 审。
+1. **跨家族互审，禁止自审**：Claude 和 Grok Build 写的由 GPT 审；GPT 写的由 Gemini 审。
 2. **升级规则**：同一任务低档连续 2 轮审核不过，第 3 轮升一档执行（普通编码 → 中高编码 → 最难核心）。
 3. **审核轮数上限**：设计审核和代码审核各最多 2 轮，之后由总控裁决。
 4. **审核回复要短**：只写结论 + P0/P1，不超过 15 行；P2 写进备注，不挡合并。
 5. **总控不做普通返工**：返工交给中高编码；总控只做规划、裁决和最难的少量核心。
-6. **额度保护**：计划阶段不用 Cursor；不用 Claude 写中低难度代码或无边界漫游大仓库；Other Models 每次只用一轮，并在 `docs/plan.md` 熔断表登记。
+6. **额度保护**：计划阶段不用 Grok Build；不用 Claude 写中低难度代码或无边界漫游大仓库。
 
 ## 2. 阶段 1：计划
 
@@ -73,7 +72,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 | 限制 | 固定做法 |
 | :--- | :--- |
-| `cursor_cli`（Grok）不能运行命令，也不能提交 | 总控用 `get_result` 取完整 diff 和未跟踪文件，在主仓库以 main 为基点建 `review/<task_id>` 分支，`git apply` 后提交，得到待审 SHA |
+| `grok_build`（Grok）不能运行命令，也不能提交 | 总控用 `get_result` 取完整 diff 和未跟踪文件，在主仓库以 main 为基点建 `review/<task_id>` 分支，`git apply` 后提交，得到待审 SHA |
 | `codex` 沙箱可能不能联网 | 依赖在主仓库装一次；验证任务把 `node_modules` 等依赖目录链接进工作区，并在 plan 中登记 |
 | `antigravity` 的 `read_only` 只检出 HEAD | 审核材料必须附 SHA 或完整 diff |
 | Hub 的 `claude` 适配器不能跑终端 | 需要测试闭环的核心任务由总控在自己的会话里做 |
@@ -116,7 +115,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 ## 9. 记录方式
 
 - **`SPEC.md`** 是静态契约：编码中发现假设不成立，先在 §9 登记并让总控确认，再改代码。
-- **`docs/plan.md` 只维护任务表**（状态、角色、文件范围、SHA）和 Other Models 熔断表。过程记录（谁派发、谁审核、几轮、结论）用 Hub 的 `record_activity` 和事件流，不再手填交接日志。
+- **`docs/plan.md` 只维护任务表**（状态、角色、文件范围、SHA）。过程记录（谁派发、谁审核、几轮、结论）用 Hub 的 `record_activity` 和事件流，不再手填交接日志。
 - **提交署名**：总控代为提交时，标题只写改动本身，执行者和审核者写在尾注里，便于统计：
   ```
   fix: 入库时识别 GBK 编码
@@ -144,4 +143,3 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 - **不要让设计审核去发现执行器限制**：第 6 节的做法在设计时直接写进 plan。
 - **不要把普通聊天回复当成审核通过**：审核结论必须列出实际核对过的文件。
 - **不要攒着不清理**：上一个项目结束时残留 84 个工作区、77 个 `hub/` 分支，共约 15 GB。
-- **用完 Other Models 立即切回 Grok 4.7**。

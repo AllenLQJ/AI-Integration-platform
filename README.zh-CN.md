@@ -4,7 +4,7 @@
 
 [English](README.md) | **简体中文**
 
-本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse、Cursor CLI、Grok Bot 和 Antigravity CLI。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
+本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse、Grok Build、Grok Bot 和 Antigravity CLI。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
 
 Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/AllenLQJ/AI-Integration-platform/commit/9fdd68f31001c246d061a869e1042facfbfb8db6)，并于 [10 月 10 日完成 Windows 第一版验收](https://github.com/AllenLQJ/AI-Integration-platform/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d)。
 
@@ -43,7 +43,7 @@ uv pip install --python .venv/bin/python -e .
 .venv/bin/python -m agent_hub mcp
 ```
 
-在 `~/.agent-hub/config.json` 填写自己的 Codex、Claude 和 Muse 连接器可执行文件绝对路径。CLI 类执行器（codex / claude / cursor_cli）的 `executable` 也可写成会随升级变化的形式：支持环境变量与 `~`（如 `%LOCALAPPDATA%`）、通配符（匹配多个时取修改时间最新的文件，如 Windows Codex 桌面版 `%LOCALAPPDATA%/OpenAI/Codex/bin/*/codex.exe`，可避免更新后哈希目录变化找不到），以及仅写命令名（按 PATH 查找）；每次检测和启动任务时重新解析，原绝对路径写法不变；`status` 会同时显示 `resolved_executable`。Muse、Remote 与 Cursor IDE 不走该解析逻辑，仍需填写绝对路径（或其自身约定的写法）。Muse 使用独立 Python 环境运行 `-m muse_mcp`，先按 [连接器补丁说明](vendor/muse-mcp/README.md) 安装，再验证认证。MCP 注册的 command 使用本机 `.venv/bin/python` 绝对路径，args 为 `["-m", "agent_hub", "mcp"]`。CLI 登录、Cookie 和模型密钥保留在各执行器的私有用户配置中。详细本机配置历史见 [Mac 配置记录](docs/validation/2026-10-11-macos-setup-validation.md)。
+在 `~/.agent-hub/config.json` 填写自己的 Codex、Claude 和 Muse 连接器可执行文件绝对路径。CLI 类执行器（codex / claude / grok_build）的 `executable` 也可写成会随升级变化的形式：支持环境变量与 `~`（如 `%LOCALAPPDATA%`）、通配符（匹配多个时取修改时间最新的文件，如 Windows Codex 桌面版 `%LOCALAPPDATA%/OpenAI/Codex/bin/*/codex.exe`，可避免更新后哈希目录变化找不到），以及仅写命令名（按 PATH 查找）；每次检测和启动任务时重新解析，原绝对路径写法不变；`status` 会同时显示 `resolved_executable`。Muse、Remote 不走该解析逻辑，仍需填写绝对路径（或其自身约定的写法）。Muse 使用独立 Python 环境运行 `-m muse_mcp`，先按 [连接器补丁说明](vendor/muse-mcp/README.md) 安装，再验证认证。MCP 注册的 command 使用本机 `.venv/bin/python` 绝对路径，args 为 `["-m", "agent_hub", "mcp"]`。CLI 登录、Cookie 和模型密钥保留在各执行器的私有用户配置中。详细本机配置历史见 [Mac 配置记录](docs/validation/2026-10-11-macos-setup-validation.md)。
 
 ## Windows 安装
 
@@ -57,7 +57,7 @@ uv pip install --python .venv/bin/python -e .
 
 在 `%USERPROFILE%\.agent-hub\config.json` 配置实际路径，参见 `config.example.json`。代理按实际环境填写，127.0.0.1:PORT 是网络代理，Claude 的 CCR 3456 保留在 Claude 自己的配置中。无需把 Cookie 或模型密钥写进 Hub 配置。
 
-Windows 新执行器接入与真实问候验收见 [2026-10-12 Windows 记录](docs/validation/2026-10-12-windows-executor-validation.md)。Cursor IDE 可配置 `executable` 为实际桌面程序路径，仍需在线界面 worker。Cursor CLI 可通过原生 Node 的 `executable` 与入口脚本 `args` 启动，并用 `credentials_file` 引用 BDK 的既有私有凭据；`sandbox` 默认 enabled，本轮经用户明确批准仅 Windows CLI 使用 disabled 权限白名单模式，不提供 OS 沙箱。
+Windows 新执行器接入与真实问候验收见 [2026-10-12 Windows 记录](docs/validation/2026-10-12-windows-executor-validation.md)。Grok Build 可通过原生 Node 的 `executable` 与入口脚本 `args` 启动，并用 `credentials_file` 引用 BDK 的既有私有凭据；`sandbox` 默认 enabled，本轮经用户明确批准仅 Windows CLI 使用 disabled 权限白名单模式，不提供 OS 沙箱。
 
 并发在 config.json 的 `concurrency` 中设置：`{"global":2,"per_agent":{"codex":1,"claude":1,"muse":1}}`。各额度允许 1–32 的整数；未配置的执行器默认 1。修改后在没有在途任务时停止后台，下次调用自动加载新配置。同一实际工作区始终串行。
 
@@ -158,7 +158,7 @@ python scripts/init_pcr_handoff.py --feature "<功能或重构名称>"
 
 ### 连接 Hub MCP
 
-Mac 三方入口的最新路由与验证见 [Claude/Codex/Cursor 双向接入](docs/2026-10-11-local-three-agents.md)：本机 `cursor` 默认原生 IDE 界面桥，`cursor_cli` 显式选择 CLI；项目示例里 Cursor IDE 默认 `enabled: false`（见 `config.example.json`），`cursor_cli` 单独配置。Claude、Codex 的真实总控与被调用双向复验通过。开通 Pro 后，Cursor IDE 总控调度 Claude、Hub 委托 IDE 纯文本任务和同会话续接均实测通过，Cursor CLI 读取随机文件复验通过。IDE 桥需要具备电脑控制能力的外部 worker 在线，尚无常驻无人值守驱动；IDE 编辑、取消及重开后会话定位尚未验收。
+Codex、Claude Code 和 Grok Build 可连接 Hub 作为总控。作为执行器时，Grok Build 使用 `grok_build`，配置实际可执行路径即可。升级时仍兼容原 `cursor_cli` 配置。
 
 在 Codex 的 MCP 设置中登记 `agent_hub`，command 使用本机项目虚拟环境 Python 的绝对路径，args 为 `["-m", "agent_hub", "mcp"]`。重新加载 MCP 或打开新聊天后应看到 20 个工具（含 `create_work_item`、要求 `work_item_id` 的 `submit_task`、`link_task`、`reconcile_task`、`record_activity`）。移动源码或环境后需同步修改 MCP 注册路径；Windows 测试环境的 D 盘迁移见 `docs/2026-10-10-d-drive-migration.md`，Mac 使用自己的项目路径。
 
@@ -200,7 +200,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 ## 执行器限制
 
-- Cursor CLI：read_only 使用 ask；edit_worktree 仅放行工作区文件工具，原生 resume。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；不使用 force，不开放命令。已完成本机文件、续接、取消及超时探针，未独立审计完整 OS 沙箱。
+- Grok Build：read_only 使用 ask；edit_worktree 仅放行工作区文件工具，原生 resume。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；不使用 force，不开放命令。已完成本机文件、续接、取消及超时探针，未独立审计完整 OS 沙箱。
 - Grok Bot：delegate，通过 Cursor BDK 公布的 session API 接收并回收任务；使用专用 Bot，cwd 不自动同步。续接、远端取消、期限中断和正常后台退出已实测；只有 interrupt 后独立确认回合停止，或本任务已自然完成并确认 idle，才报告 `remote_cancelled=true`，已发生操作不回滚。不确定派发或停止保留跨数据目录的私有锁，先人工核对再续发。两者总控及使用说明见 [双向接入](docs/validation/2026-10-11-cursor-grokbot-validation.md)。
 
 - Codex：read_only 使用自身 read-only 沙箱；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。可通过可选字段 `model`（例如 `"gpt-6.2-astra"`）传入 `-m <model>`，也可使用 `"kind": "codex"` 配置多模型命名实例（如 `codex_sol`）。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
@@ -243,7 +243,7 @@ Mac 2026-10-11 的记录分为 [核心验收](docs/validation/2026-10-11-macos-f
 | Codex | read_only | Codex 只读沙箱 |
 | Codex | edit_worktree | Codex workspace-write 沙箱与独立 worktree |
 | Muse | delegate | Hub 不强制只读；实际操作由 Muse 和客户端权限决定 |
-| Cursor CLI | read_only / edit_worktree | ask 或工作区文件白名单，无 Shell/MCP/WebFetch；未全面审计 OS 沙箱 |
+| Grok Build | read_only / edit_worktree | ask 或工作区文件白名单，无 Shell/MCP/WebFetch；未全面审计 OS 沙箱 |
 | Grok Bot | delegate | 云端专用 Bot，Hub 不强制只读；取消尝试远端中断，停止状态以 remote_cancelled 为准 |
 
 list_agents 的 permissions 按模式说明 enforced_by、enforced、allows_write、allows_commands、os_sandbox 及作用范围；submit_task、get_task、get_result 也返回 permissions。enforced 表示声明的模式限制由执行器强制，而非所有执行器拥有同等隔离保障。Muse 的 allows_write/commands 表示可能发生，不能据此认为已获客户端授权。
@@ -305,7 +305,7 @@ MediaFlow 以 context + acceptance 提交，通过 get_work_item / get_result.ve
 
 ## 第二阶段：工作台与总控
 
-三个 CLI（Codex、Claude、Cursor CLI）使用结构化输出映射实际过程事件；缺失工具/审批信息明确标示，进度自述不算验收证据。第二阶段当时只核实了 CLI help；之后 Cursor CLI 与 Claude CLI 的结构化输出已在自动审核阶段的真实闭环中使用并验收，但这不等于各类工具/审批事件语义都已实测。
+三个 CLI（Codex、Claude、Grok Build）使用结构化输出映射实际过程事件；缺失工具/审批信息明确标示，进度自述不算验收证据。第二阶段当时只核实了 CLI help；之后 Grok Build 与 Claude CLI 的结构化输出已在自动审核阶段的真实闭环中使用并验收，但这不等于各类工具/审批事件语义都已实测。
 
 本机工作台地址为当前独立后台的 `http://127.0.0.1:PORT/work/TASK_ID`。先由受信本机客户端向 `POST /work/TASK_ID/session` 发送 `Authorization: Bearer TOKEN`，接收绑定 TASK_ID 的 cookie（名称为 `hub_work_PORT`，按端口区分，8 小时有效；仍接受旧名称 `hub_work`）并交给同一浏览器会话；随后 GET 页面及 `/events?after_seq=N` 使用 HttpOnly cookie（页面每次尝试先渲染最近 200 条事件并显示一行摘要，点击事件展开原始 JSON，更早的事件通过 `/events?before_seq=N` 按页加载；标签页隐藏时暂停轮询，每次尝试最多保留 1000 条实时事件节点），访问其他任务路径返回 401。页面通过该任务的 events 接口及受归属校验的 attempt_id 参数读取同一尝试链，不扩大 cookie 的任务路径权限。也可直接用 Bearer 获取页面。不要把令牌加进 URL、HTML 或命令行参数。`show TASK_ID --data-dir DATA_DIR` 保留文本查看方式。
 

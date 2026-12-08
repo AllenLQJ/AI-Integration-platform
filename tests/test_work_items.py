@@ -121,9 +121,9 @@ class WorkItemProtocolTests(unittest.TestCase):
             def run(self, task, cancel, event):
                 raise AssertionError('frozen historical fixture must not execute')
 
-        self.service.adapters['cursor'] = Frozen()
+        self.service.adapters['grok_build'] = Frozen()
         self.service.adapters['grokbot'] = Frozen()
-        self.service.per_agent_concurrency['cursor'] = 0
+        self.service.per_agent_concurrency['grok_build'] = 0
         self.service.per_agent_concurrency['grokbot'] = 0
 
         def freeze(request_id, spec):
@@ -132,14 +132,14 @@ class WorkItemProtocolTests(unittest.TestCase):
             return self.service.store.get(task['id'])
 
         developer = freeze('dev-hist', dict(
-            agent='cursor', prompt='feature timeline', cwd=str(self.root), mode='edit_worktree'))
+            agent='grok_build', prompt='feature timeline', cwd=str(self.root), mode='edit_worktree'))
         reviewer = freeze('rev-hist', dict(
             agent='grokbot', prompt='review feature', cwd=str(self.root), mode='delegate',
             context={'payload': {'role': 'independent_reviewer',
                                  'developer_task_id': developer['id']}}))
         # Same feature name alone must not merge.
         stranger = freeze('stranger', dict(
-            agent='cursor', prompt='feature timeline', cwd=str(self.root), mode='edit_worktree'))
+            agent='grok_build', prompt='feature timeline', cwd=str(self.root), mode='edit_worktree'))
         self.assertEqual(developer['state'], 'succeeded')
         self.assertEqual(reviewer['state'], 'succeeded')
         projected = self.service.work_items.project_declared_review_pair(

@@ -10,14 +10,27 @@ import unittest
 import uuid
 from pathlib import Path
 from unittest.mock import patch
-from agent_hub.adapters.cursor import Cursor
+from agent_hub.adapters.grok_build import GrokBuild
 from agent_hub.adapters.grokbot import GrokBot
 from agent_hub.models import HubError
 from agent_hub.config import adapters
 from agent_hub.__main__ import main
 
 
-class CursorTests(unittest.TestCase):
+class GrokBuildTests(unittest.TestCase):
+    def test_legacy_cli_config_loads_under_new_name_and_ide_is_ignored(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td, 'config.json')
+            legacy = {'cursor': {'kind': 'ide', 'executable': 'unused-ide'},
+                      'cursor_cli': {'executable': 'legacy-cli'}}
+            path.write_text(json.dumps({'agents': legacy}))
+            configured = adapters(td)
+            self.assertEqual(set(configured), {'grok_build'})
+            self.assertEqual(configured['grok_build'].executable, 'legacy-cli')
+            legacy['grok_build'] = {'executable': 'new-cli'}
+            path.write_text(json.dumps({'agents': legacy}))
+            self.assertEqual(adapters(td)['grok_build'].executable, 'new-cli')
+
     # Bare names are resolved via PATH; keep this test independent of the host's node.exe.
     @patch('agent_hub.adapters.base.shutil.which', return_value=None)
     def test_native_node_launcher_and_existing_credentials(self, _which):
@@ -26,37 +39,37 @@ class CursorTests(unittest.TestCase):
             credentials = root / 'credentials.json'
             credentials.write_text(json.dumps({'backendUrl': 'https://api2.cursor.sh', 'apiKey': 'test-key'}))
             credentials.chmod(0o600)
-            (root / 'config.json').write_text(json.dumps({'agents': {'cursor_cli': {
+            (root / 'config.json').write_text(json.dumps({'agents': {'grok_build': {
                 'executable': 'node.exe', 'args': ['index.js'], 'credentials_file': str(credentials)}}}))
-            cursor = adapters(root)['cursor_cli']
+            cursor = adapters(root)['grok_build']
             task = dict(workspace=td, log_dir=str(root/'data/logs/task'), mode='read_only', prompt='hello')
             self.assertEqual(cursor.command(task)[:2], ['node.exe', 'index.js'])
             self.assertEqual(cursor.version_command(), ['node.exe', 'index.js', '--version'])
-            with patch('agent_hub.adapters.cursor.CLI.run', return_value={}) as run:
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
                 cursor.run(task, threading.Event(), lambda *args: None)
             isolated = run.call_args.args[0]
             self.assertEqual(isolated.command(task)[:2], ['node.exe', 'index.js'])
             self.assertEqual(isolated.env['CURSOR_API_KEY'], 'test-key')
             self.assertNotIn('test-key', (root/'config.json').read_text())
             cursor.env['CURSOR_API_KEY'] = 'explicit-key'
-            with patch('agent_hub.adapters.cursor.CLI.run', return_value={}) as run:
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
                 cursor.run(task, threading.Event(), lambda *args: None)
             self.assertEqual(run.call_args.args[0].env['CURSOR_API_KEY'], 'explicit-key')
 
     def test_allowlist_mode_requires_explicit_configuration(self):
         task = dict(workspace='workspace', mode='read_only', prompt='hello')
-        self.assertIn('enabled', Cursor('unused').command(task))
-        cursor = Cursor('node.exe', args=['index.js'], sandbox='disabled')
+        self.assertIn('enabled', GrokBuild('unused').command(task))
+        cursor = GrokBuild('node.exe', args=['index.js'], sandbox='disabled')
         self.assertIn('disabled', cursor.command(task))
         with tempfile.TemporaryDirectory() as td:
-            Path(td, 'config.json').write_text(json.dumps({'agents': {'cursor_cli': {
+            Path(td, 'config.json').write_text(json.dumps({'agents': {'grok_build': {
                 'executable': 'node.exe', 'args': ['index.js'], 'sandbox': 'disabled'}}}))
-            self.assertEqual(adapters(td)['cursor_cli'].sandbox, 'disabled')
+            self.assertEqual(adapters(td)['grok_build'].sandbox, 'disabled')
         with self.assertRaises(HubError):
-            Cursor('unused', sandbox='automatic')
+            GrokBuild('unused', sandbox='automatic')
 
     def test_only_terminal_success_is_result(self):
-        c = Cursor('unused')
+        c = GrokBuild('unused')
         result = dict(type='result', subtype='success', is_error=False, result='done', session_id='sid')
         self.assertEqual(c.parse(json.dumps(result))['answer'], 'done')
         for payload in [dict(result, is_error=True), dict(result, subtype='error'),
@@ -68,8 +81,8 @@ class CursorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             task = dict(workspace=td, log_dir=str(Path(td)/'data/logs/task-a'), mode='read_only',
                         prompt='read', resume_session='native')
-            c = Cursor('unused')
-            with patch('agent_hub.adapters.cursor.CLI.run', return_value={}) as run:
+            c = GrokBuild('unused')
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
                 c.run(task, threading.Event(), lambda *args: None)
             isolated = run.call_args.args[0]
             root = Path(isolated.env['CURSOR_CONFIG_DIR'])
@@ -79,7 +92,7 @@ class CursorTests(unittest.TestCase):
             self.assertIn('Shell(*)', permissions['deny'])
             self.assertIn('Mcp(*:*)', permissions['deny'])
             next_task = dict(task, log_dir=str(Path(td)/'data/logs/task-b'))
-            with patch('agent_hub.adapters.cursor.CLI.run', return_value={}) as next_run:
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as next_run:
                 c.run(next_task, threading.Event(), lambda *args: None)
             # 不因任务日志目录变化而丢失原生聊天。
             self.assertEqual(next_run.call_args.args[0].env['CURSOR_CONFIG_DIR'], str(root))
@@ -387,9 +400,9 @@ class EntryTests(unittest.TestCase):
             root = Path(td)
             self.assertEqual(adapters(root), {})
             (root/'config.json').write_text(json.dumps({'agents':{
-                'cursor':{'executable':'unused'},'grokbot':{'bot_name':'Hub Worker','session_id':'12345'}}}))
+                'grok_build':{'executable':'unused'},'grokbot':{'bot_name':'Hub Worker','session_id':'12345'}}}))
             loaded = adapters(root)
-            self.assertEqual(set(loaded), {'cursor','grokbot'})
+            self.assertEqual(set(loaded), {'grok_build','grokbot'})
             self.assertEqual(loaded['grokbot'].session_id,'12345')
             self.assertEqual(loaded['grokbot'].state_file,
                              GrokBot('Hub Worker',session_id='12345').state_file)

@@ -16,7 +16,7 @@ import {
 
 const api = createAPI(), state = new DashboardState(), expansion = new TimelineExpansion();
 const $ = id => document.getElementById(id);
-const agentLabels = {cursor_cli:'Cursor',cursor:'Cursor',codex:'Codex',claude:'Claude',muse:'Muse',grokbot:'Grok',grok:'Grok'};
+const agentLabels = {grok_build:'Grok Build',cursor_cli:'Grok Build',cursor:'Cursor',codex:'Codex',claude:'Claude',muse:'Muse',grokbot:'Grok',grok:'Grok'};
 const text = value => typeof value === 'string' ? value : value == null ? '未记录' : JSON.stringify(value);
 function messageIdentity(record) {
   if (record.actor || record.recipient) {

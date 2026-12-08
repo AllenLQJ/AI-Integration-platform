@@ -46,7 +46,7 @@ SSH 参数使用独立 argv，目标命令逐项引用，prompt 只走 stdin JSO
 
 完整自动回归 129 项：128 通过、1 项 Windows ACL 跳过（49.332 秒），依赖与差异检查通过。共享后台已在空闲时重载，新 PID 73396，Muse/Grok 声明原会话取消路径，五执行器已启用，排队及在途 0；没有停止用户其他任务或更改账号配置。测试日志存放私有 `~/.agent-hub/remaining-features-20261011/full-regression.log`。
 
-Muse 取消和 SSH Hub 调度的代码已实现；写本文时真实双机 SSH、严格物理休眠期间到期、自然登录过期、长时稳定性、Muse 底层浏览器动作独立审计与 Cursor IDE 实际派发尚未完成验收。Grok 同 Bot 的正常退出实际 interrupt 已补测通过，但强制期限中断仍未覆盖（再次自然结束）。DeepSeek Harness、Claude 订阅模式保持排除。
+Muse 取消和 SSH Hub 调度的代码已实现；写本文时真实双机 SSH、严格物理休眠期间到期、自然登录过期、长时稳定性与 Muse 底层浏览器动作独立审计尚未完成验收。Grok 同 Bot 的正常退出实际 interrupt 已补测通过，但强制期限中断仍未覆盖（再次自然结束）。DeepSeek Harness、Claude 订阅模式保持排除。
 
 ## 后续：Tailscale 跨网络实机（2026-10-13）
 

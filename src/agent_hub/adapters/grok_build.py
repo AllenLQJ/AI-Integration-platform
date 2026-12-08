@@ -1,4 +1,4 @@
-"""Cursor 官方 CLI；执行配置独立于总控的 MCP 配置。"""
+"""Grok Build 统一 CLI；执行配置独立于总控的 MCP 配置。"""
 import json
 import hashlib
 import os
@@ -7,22 +7,22 @@ from .base import CLI
 from ..models import HubError
 
 
-class Cursor(CLI):
+class GrokBuild(CLI):
     def __init__(self, executable, env=None, args=None, credentials_file=None, sandbox='enabled'):
         super().__init__(executable, env)
         if args is not None and (not isinstance(args, list) or any(not isinstance(v, str) for v in args)):
-            raise HubError('INVALID_CONFIG', 'Cursor args 必须为字符串列表')
+            raise HubError('INVALID_CONFIG', 'Grok Build args 必须为字符串列表')
         self.args = list(args or [])
         self.credentials_file = credentials_file
         if not isinstance(sandbox, str) or sandbox not in {'enabled', 'disabled'}:
-            raise HubError('INVALID_CONFIG', 'Cursor sandbox 必须为 enabled 或 disabled')
+            raise HubError('INVALID_CONFIG', 'Grok Build sandbox 必须为 enabled 或 disabled')
         self.sandbox = sandbox
 
     def version_command(self):
         return [self.executable, *self.args, '--version']
 
     def permission_policy(self, mode):
-        return {'enforced_by': 'cursor_cli_mode_and_permissions', 'enforced': True,
+        return {'enforced_by': 'grok_build_mode_and_permissions', 'enforced': True,
                 'allows_file_read': True, 'allows_write': mode == 'edit_worktree',
                 'allows_commands': False, 'os_sandbox': False,
                 'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
@@ -36,7 +36,7 @@ class Cursor(CLI):
         if task['mode'] == 'read_only':
             args += ['--mode', 'ask']
         elif task['mode'] != 'edit_worktree':
-            raise HubError('UNSUPPORTED_MODE', 'Cursor 不支持此模式')
+            raise HubError('UNSUPPORTED_MODE', 'Grok Build 不支持此模式')
         if task.get('resume_session'):
             args += ['--resume', task['resume_session']]
         return args + ['--', task['prompt']]
@@ -46,7 +46,7 @@ class Cursor(CLI):
         # CLI 没有 Claude 的 strict-mcp-config；拒绝加载项目级执行配置。
         for name in ('mcp.json', 'cli.json', 'hooks.json', 'plugins'):
             if (workspace / '.cursor' / name).exists():
-                raise HubError('UNSAFE_PROJECT_CONFIG', 'Cursor 执行工作区存在 .cursor/' + name + '，需先人工核对隔离配置')
+                raise HubError('UNSAFE_PROJECT_CONFIG', 'Grok Build 执行工作区存在 .cursor/' + name + '，需先人工核对隔离配置')
         # 按实际工作区与模式持久化原生聊天存储，使 resume 能找到前一回合。
         key = hashlib.sha256((task['mode'] + '\0' + str(workspace)).encode()).hexdigest()
         root = Path(task['log_dir']).parent.parent / 'cursor-executor-config' / key
@@ -74,7 +74,7 @@ class Cursor(CLI):
             env['CURSOR_API_KEY'] = GrokBot('cursor-cli-auth', self.credentials_file, env=self.env).key()
         # Resolve once here; the isolated copy receives the concrete path so its
         # command line and version probe use exactly the same executable.
-        isolated = Cursor(self.resolve_executable(), env, self.args, sandbox=self.sandbox)
+        isolated = GrokBuild(self.resolve_executable(), env, self.args, sandbox=self.sandbox)
         return CLI.run(isolated, task, cancel, event)
 
     def parse(self, output):
@@ -82,9 +82,9 @@ class Cursor(CLI):
             records = [json.loads(line) for line in output.splitlines() if line.strip()]
             result = next((r for r in reversed(records) if isinstance(r, dict) and r.get('type') == 'result'), {})
         except ValueError:
-            raise HubError('CLI_FAILED', 'Cursor 没有返回有效 JSON result') from None
+            raise HubError('CLI_FAILED', 'Grok Build 没有返回有效 JSON result') from None
         if (not isinstance(result, dict) or result.get('type') != 'result'
                 or result.get('subtype') != 'success' or result.get('is_error') is not False
                 or not isinstance(result.get('result'), str) or not result.get('session_id')):
-            raise HubError('CLI_FAILED', 'Cursor 没有返回成功的 result 与会话 ID')
+            raise HubError('CLI_FAILED', 'Grok Build 没有返回成功的 result 与会话 ID')
         return {'answer': result['result'], 'session_id': result['session_id']}

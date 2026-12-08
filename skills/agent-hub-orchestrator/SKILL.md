@@ -1,9 +1,9 @@
 ---
 name: agent-hub-orchestrator
-description: Orchestrate multi-agent tasks across Codex, Claude Code, Muse, Cursor, Grok Bot, and Antigravity using the AI-Integration-platform (HubGateway v1) MCP tools. Use when the user asks to dispatch tasks to local or remote agents, manage work items, switch executors, handle isolated Git worktree edits, pin review SHAs and run checks, run real-world acceptance with a browser executor, clean up merged Hub worktrees, recover unknown remote task states, or resume browser tasks after human intervention.
+description: Orchestrate multi-agent tasks across Codex, Claude Code, Muse, Grok Build, Grok Bot, and Antigravity using the AI-Integration-platform (HubGateway v1) MCP tools. Use when the user asks to dispatch tasks to local or remote agents, manage work items, switch executors, handle isolated Git worktree edits, pin review SHAs and run checks, run real-world acceptance with a browser executor, clean up merged Hub worktrees, recover unknown remote task states, or resume browser tasks after human intervention.
 ---
 # Agent Hub Orchestrator
-Coordinate heterogeneous AI executors (Codex, Claude Code, Muse, Cursor, Grok Bot, and Antigravity) through the HubGateway v1 MCP tools exposed by `local-agent-hub`.
+Coordinate heterogeneous AI executors (Codex, Claude Code, Muse, Grok Build, Grok Bot, and Antigravity) through the HubGateway v1 MCP tools exposed by `local-agent-hub`.
 
 > **分工以 `plan-code-review-workflow` 的「角色表」为准**（`skills/plan-code-review-workflow/SKILL.md` 第 1 节）。本 skill 只讲怎么用 Hub 工具把各角色串起来，不重复写模型名；角色对应的执行器和模型以那张表和 Hub `config.json` 为准。
 
@@ -37,7 +37,7 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 - `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD, so **dispatch by dependency graph**: submit a task only after all its prerequisites are reviewed and merged into main.
 - `delegate`: browser automation (`muse`) or remote bot workflows (`grokbot`).
 - Prompts reference `SPEC.md` and the single task in `docs/plan.md`, and state the allowed file scope.
-- Call `record_activity` at each stage change, escalation, review verdict, and Other Models use. This timeline replaces the manual handoff log in `docs/plan.md`.
+- Call `record_activity` at each stage change, escalation and review verdict. This timeline replaces the manual handoff log in `docs/plan.md`.
 
 ### 4. Wait for Completion
 - Call `wait_for_task` (0–10 s server-side long poll) until the task reaches a terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, `delivery_unknown`) or pauses at `waiting_for_user`.
@@ -47,7 +47,7 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 ### 5. Pin the SHA, Run Checks, Review
 Every review and check run targets one exact commit.
 - **Executors that can run git** (`codex`, `codex_sol`, `antigravity`): require them to commit on `hub/<task_id>` and report the SHA; verify it against `get_result`.
-- **Executors that cannot run commands** (`cursor_cli`): take the full diff and untracked files from `get_result`, create `review/<task_id>` from main in the main repo, `git apply`, commit, and use that SHA. Record the executor in commit trailers (`Executed-by:`, `Reviewed-by:`, `Task:`), keeping the subject line about the change itself.
+- **Executors that cannot run commands** (`grok_build`): take the full diff and untracked files from `get_result`, create `review/<task_id>` from main in the main repo, `git apply`, commit, and use that SHA. Record the executor in commit trailers (`Executed-by:`, `Reviewed-by:`, `Task:`), keeping the subject line about the change itself.
 - **Check run**: submit an `edit_worktree` task to the check-run role that only runs commands: `git checkout --detach <SHA>`, `git rev-parse HEAD` must equal the SHA or fail, then run the project's typecheck / lint / test / build through local entry points (`npm run …`, `npm exec -- …`, `python -m …`). If the sandbox cannot reach the network, install dependencies once in the main repo and link them into the worktree. Archive the SHA and full output.
 - **Review**: `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, the reviewer from the role table, `read_only` (or `text_only` where supported), and the exact SHA or full diff plus untracked files in the prompt. `related_task_id` does not mount the implementation worktree, and `antigravity` `read_only` only checks out HEAD.
 - Ask reviewers for verdict + P0/P1 only, at most 15 lines, listing the files actually checked. Never accept `PASS` on an empty diff, and never infer a pass from an ordinary chat reply.

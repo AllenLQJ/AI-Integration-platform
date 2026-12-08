@@ -20,7 +20,7 @@ def save(path, value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', required=True, help='新的私有证据目录')
-    parser.add_argument('--executors', nargs='*', choices=['codex', 'claude', 'cursor'], default=['codex', 'claude', 'cursor'])
+    parser.add_argument('--executors', nargs='*', choices=['codex', 'claude', 'grok_build'], default=['codex', 'claude', 'grok_build'])
     parser.add_argument('--controllers', nargs='*', choices=['codex', 'claude'], default=['codex', 'claude'])
     args = parser.parse_args()
     root = Path(args.root).resolve()
@@ -28,13 +28,11 @@ def main():
         parser.error('目录已存在，禁止复用旧验收')
     private_dir(root)
     original = json.loads((data_dir() / 'config.json').read_text())
-    selected = {name: original['agents'][name] for name in ('codex', 'claude', 'cursor')}
-    if selected['cursor'].get('kind') == 'ide':
-        selected['cursor'] = original['agents']['cursor_cli']
+    selected = {name: original['agents'][name] for name in ('codex', 'claude', 'grok_build')}
     save(root / 'config.json', {'agents': selected})
     configured = adapters(root)
     client = Client(root)
-    report = {'executors': {}, 'controllers': {}, 'cursor_ide': '未验收；CLI 结果不能代表 IDE'}
+    report = {'executors': {}, 'controllers': {}}
     names = ('list_agents', 'submit_task', 'wait_for_task', 'get_result')
     try:
         for name in args.executors:

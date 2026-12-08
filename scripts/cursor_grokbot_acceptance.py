@@ -18,7 +18,7 @@ def save(path, value):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', required=True, help='新的私有验收目录，禁止复用旧结果')
-    parser.add_argument('--agent', choices=['cursor', 'grokbot', 'both'], default='both')
+    parser.add_argument('--agent', choices=['grok_build', 'grokbot', 'both'], default='both')
     parser.add_argument('--https-proxy', default=os.environ.get('HTTPS_PROXY'), help='可选网络代理，仅用于执行器')
     args = parser.parse_args()
     root = Path(args.root).resolve()
@@ -27,8 +27,8 @@ def main():
     private_dir(root)
     agents = {}
     env = {'HTTPS_PROXY':args.https_proxy, 'HTTP_PROXY':args.https_proxy} if args.https_proxy else {}
-    if args.agent in ('cursor','both'):
-        agents['cursor'] = {'executable':str(Path.home()/'.local/bin/agent'),
+    if args.agent in ('grok_build','both'):
+        agents['grok_build'] = {'executable':str(Path.home()/'.local/bin/agent'),
                             'env':env}
     if args.agent in ('grokbot','both'):
         agents['grokbot'] = {'bot_name':'Agent Hub Worker',
@@ -46,9 +46,9 @@ def main():
         subprocess.run(['git','-C',str(repo),'-c','user.name=验收','-c','user.email=probe@localhost',
                         'commit','-qm','验收基线'],check=True)
         prompt = ('读取当前工作区 probe.txt，原样回复文件中的唯一标记。不要改文件，不运行命令。'
-                  if agent == 'cursor' else '计算 37+58，回复计算结果与本条随机标记 '+nonce+'。不要使用外部工具。')
+                  if agent == 'grok_build' else '计算 37+58，回复计算结果与本条随机标记 '+nonce+'。不要使用外部工具。')
         tasks[agent] = client.call('submit_task', dict(request_id=uuid.uuid4().hex,agent=agent,prompt=prompt,
-            cwd=str(repo),mode='read_only' if agent == 'cursor' else 'delegate',timeout_seconds=120))
+            cwd=str(repo),mode='read_only' if agent == 'grok_build' else 'delegate',timeout_seconds=120))
     report = {'nonce':nonce,'tasks':tasks,'results':{}}
     save(root/'report.json',report)
     end = time.monotonic()+140

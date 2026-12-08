@@ -55,7 +55,7 @@ export function timelineRecords(chain) {
   // Empty timeline is authoritative: do not fall back to legacy messages.
   if (Array.isArray(chain.timeline)) return chain.timeline;
   if (Array.isArray(chain.messages)) {
-    const agentLabels = {cursor_cli:'Cursor',cursor:'Cursor',codex:'Codex',claude:'Claude',muse:'Muse',grokbot:'Grok',grok:'Grok'};
+    const agentLabels = {grok_build:'Grok Build',cursor_cli:'Grok Build',cursor:'Cursor',codex:'Codex',claude:'Claude',muse:'Muse',grokbot:'Grok',grok:'Grok'};
     return chain.messages.map(message => {
       const knownRole = ['user', 'assistant', 'system', 'tool'].includes(message.role);
       const roleMissing = !knownRole;

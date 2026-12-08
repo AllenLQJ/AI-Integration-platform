@@ -41,8 +41,7 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
     审核/返修还须 relation=review|rework 与同一工作项内的 related_task_id。
-    Claude: text_only/read_only/edit_worktree；Codex、cursor_cli: read_only/edit_worktree。
-    cursor 配置 kind=ide 时为 IDE 原生界面桥，delegate/edit_worktree，需要外部 UI worker 在线。
+    Claude: text_only/read_only/edit_worktree；Codex、grok_build: read_only/edit_worktree。
     Muse、Grok Bot 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
     permissions 返回限制执行方及允许写入等信息。

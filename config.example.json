@@ -73,19 +73,10 @@
         "{request_file}"
       ]
     },
-    "cursor": {
+    "grok_build": {
       "enabled": false,
-      "kind": "ide",
-      "executable": "C:/path/to/Cursor.exe"
-    },
-    "cursor_cli": {
-      "enabled": false,
-      "executable": "C:/path/to/cursor-cli/node.exe",
-      "args": [
-        "C:/path/to/cursor-cli/index.js"
-      ],
-      "sandbox": "enabled",
-      "credentials_file": "C:/Users/your-name/.config/agent-serve/credentials.json"
+      "executable": "cursor-agent",
+      "sandbox": "enabled"
     },
     "grokbot": {
       "enabled": false,

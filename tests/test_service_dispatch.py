@@ -105,11 +105,6 @@ class ServiceDispatchTests(unittest.TestCase):
                     self.assertEqual(self.code(tool, {'task_id': ident, 'request_id': 'r', 'verifier_id': verifier}),
                                      'INVALID_ARGUMENT')
 
-    def test_cursor_bridge_tools_need_the_cursor_adapter(self):
-        for tool in ('ide_next_task', 'ide_task_update', 'ide_task_status'):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.code(tool, {}), 'AGENT_UNAVAILABLE')
-
     def test_task_reads(self):
         ident = self.finished()
         self.assertEqual(self.service.call('get_task', {'task_id': ident})['id'], ident)

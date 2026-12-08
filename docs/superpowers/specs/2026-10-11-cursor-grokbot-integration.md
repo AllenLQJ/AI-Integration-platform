@@ -27,7 +27,7 @@ Grok Bot 只提供 delegate，不承诺云端 Bot 只读，不把本机 cwd 当�
 
 ## 追加需求：Grok Bot 远端取消
 
-用户于 2026-10-11 要求增加 Grok Bot 远端取消，同时安装 Cursor IDE。Muse 本地取消语义保持不变。
+用户于 2026-10-11 要求增加 Grok Bot 远端取消。Muse 本地取消语义保持不变。
 
 - `cancel_task` 首次响应只说明取消已受理，scope 为 `remote_session`，不提前报告停止成功；终态结果提供 `interrupt_requested`、`interrupt_acknowledged` 与 `remote_cancelled`。
 - 只中断本适配器明确接收、私有状态锁仍归本任务、会话 ID 匹配的专用 Bot。取消前从任务基线核对提交原文；检测另一用户消息或排队回合时拒绝会话中断。未确认派发不自动中断或重发。

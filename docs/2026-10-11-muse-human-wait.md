@@ -24,6 +24,6 @@
 
 Cursor → Customize → MCPs，将 agent_hub 关闭再开启，刷新工具及说明。让总控遇到 needs_user=true 后提示你到 Muse 原会话接管；你处理完成并确认后再调用 resume_task，查询原任务结果。
 
-真实 Cloudflare 浏览器验证、用户登录和 Cursor IDE 提示交互尚未重新验收；本轮真实会话验收验证的是等待与恢复协议。旧 worker 不会热升级，已超时的旧任务不会自动复活。SSH 执行器人工等待透传未在本次实现。
+真实 Cloudflare 浏览器验证和用户登录尚未重新验收；本轮真实会话验收验证的是等待与恢复协议。旧 worker 不会热升级，已超时的旧任务不会自动复活。SSH 执行器人工等待透传未在本次实现。
 
 最终自动回归：`.venv/bin/python -m unittest discover -s tests -q`，155 项，154 通过、1 跳过，耗时 60.795 秒；`git diff --check` 通过。完整回归后确认无在途任务并重载共享后台。工作区保留既有及同期的 HubGateway/媒体接入改动，本次没有提交或推送。

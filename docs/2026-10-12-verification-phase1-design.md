@@ -72,7 +72,7 @@ copied 规则也会把合法重新生成的相同内容判为非证据，这是�
 
 本机 `claude --help` 和 Cursor `agent --help` 均列出 stream-json，Claude 使用 `--output-format stream-json --verbose`，Cursor CLI 使用 `--output-format stream-json`，Codex 保持 `--json`。没有发起模型调用，本轮没有验证各版本的真实在线流。结构化记录存在才映射 session、progress（初始化、turn/result 结束）、message、tool 与真实 permission_denials 的 approval；Codex tool 记录工具名和结果状态，Claude tool_result 用 tool_use_id 关联名称。message/progress 最多 1000 字，tool 不存输入、完整文件内容或完整输出。stdout/stderr 保留最终回复用于解析，工具输入和输出从日志删除；既有脱敏继续应用，并移除 URL。权限参数、工具白名单没有放宽。没有观测到的信息标为缺失，进度和模型自述不成为验收证据。Hub 实际登记产物与检查落盘另写 artifact、verification 事件。
 
-当前核实的三个 CLI 均支持流式格式；无法据此声称在线工具/审批事件已经实测。Cursor IDE、Muse、Grok Bot 不因本轮新增虚构的原生过程事件，继续使用其现有桥接/轮询事件。
+当前核实的三个 CLI 均支持流式格式；无法据此声称在线工具/审批事件已经实测。Muse、Grok Bot 不因本轮新增虚构的原生过程事件，继续使用其现有桥接/轮询事件。
 
 回环服务增加 `POST /work/<task_id>/session`，只接受原 Bearer 认证，签发独立随机 HttpOnly cookie（Path=/work、SameSite=Strict）；令牌和 cookie 不进入 URL、日志或 HTML。`GET /work/<task_id>` 接受 Bearer 或 cookie，服务端按尝试展示状态、已有消息/工具/审批事件、条件、检查结论、原因及产物逻辑 ID/哈希。内容先脱敏再 HTML 转义。`GET /work/<task_id>/events?after_seq=N` 同样认证，只查询该尝试 seq>N 的事件，最多等待 10 秒、每批最多 200 条。页面用 cookie 和游标续接，验收事件更新右侧结论；新尝试 session 事件触发一次页面重载。没有整库定时轮询，不嵌执行器原生窗口，show 仍为文本版。拒绝 Origin 与跨站请求；cookie 不可用于 /rpc 或 /shutdown。
 

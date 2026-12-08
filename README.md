@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A local Agent Hub for coordinating Codex, Claude Code, Muse, Cursor CLI, Grok Bot, and Antigravity CLI through one MCP interface. An independent daemon runs tasks, while SQLite stores their state, events, and results. Coding tasks can use isolated Git worktrees and return diffs for review. Collected edit_worktree diffs and untracked text excerpts share a 1 MiB UTF-8 budget (Workspaces.MAX_ARTIFACT_BYTES); over-budget payloads set artifact_truncated with artifact_omitted file reasons instead of returning a partial diff as complete. Path lists such as artifact_omitted and changed_files are metadata outside that byte budget; the whole result JSON is not capped.
+A local Agent Hub for coordinating Codex, Claude Code, Muse, Grok Build, Grok Bot, and Antigravity CLI through one MCP interface. An independent daemon runs tasks, while SQLite stores their state, events, and results. Coding tasks can use isolated Git worktrees and return diffs for review. Collected edit_worktree diffs and untracked text excerpts share a 1 MiB UTF-8 budget (Workspaces.MAX_ARTIFACT_BYTES); over-budget payloads set artifact_truncated with artifact_omitted file reasons instead of returning a partial diff as complete. Path lists such as artifact_omitted and changed_files are metadata outside that byte budget; the whole result JSON is not capped.
 
 Agent Hub development began with the [initial design on October 9, 2026](https://github.com/AllenLQJ/AI-Integration-platform/commit/9fdd68f31001c246d061a869e1042facfbfb8db6). The first Windows version was [validated on October 10, 2026](https://github.com/AllenLQJ/AI-Integration-platform/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d).
 
@@ -41,9 +41,9 @@ uv pip install --python .venv/bin/python -e .
 .venv/bin/python -m agent_hub mcp
 ```
 
-Configure executor paths in `~/.agent-hub/config.json`. For CLI executors (`codex`, `claude`, `cursor_cli`), `executable` supports environment variables, `~`, glob patterns, or a command resolved through `PATH`. Multiple glob matches use the newest modification time. For example, `%LOCALAPPDATA%/OpenAI/Codex/bin/*/codex.exe` accommodates changing installation directories. Paths are resolved for each diagnosis and launch; `status` includes `resolved_executable`. Absolute paths remain supported.
+Configure executor paths in `~/.agent-hub/config.json`. For CLI executors (`codex`, `claude`, `grok_build`), `executable` supports environment variables, `~`, glob patterns, or a command resolved through `PATH`. Multiple glob matches use the newest modification time. For example, `%LOCALAPPDATA%/OpenAI/Codex/bin/*/codex.exe` accommodates changing installation directories. Paths are resolved for each diagnosis and launch; `status` includes `resolved_executable`. Absolute paths remain supported.
 
-Muse, Remote, and Cursor IDE use their own path conventions rather than this CLI resolver. Muse requires a separate Python environment running `-m muse_mcp`; follow the [connector patch instructions](vendor/muse-mcp/README.md) before validating authentication. Register MCP with the absolute path to `.venv/bin/python` and arguments `["-m", "agent_hub", "mcp"]`.
+Muse and Remote use their own path conventions rather than this CLI resolver. Muse requires a separate Python environment running `-m muse_mcp`; follow the [connector patch instructions](vendor/muse-mcp/README.md) before validating authentication. Register MCP with the absolute path to `.venv/bin/python` and arguments `["-m", "agent_hub", "mcp"]`.
 
 Keep login data, cookies, and model keys in each executor's private user configuration. See the [macOS setup record](docs/validation/2026-10-11-macos-setup-validation.md) for historical details.
 
@@ -61,7 +61,7 @@ Use Python 3.10 or later and run from the source directory:
 
 Configure `%USERPROFILE%\.agent-hub\config.json` using [config.example.json](config.example.json). Replace sample paths and proxy placeholders. A network proxy such as `127.0.0.1:PORT` is separate from Claude's CCR model router on port 3456. Do not put cookies or model keys in Hub configuration.
 
-See the [Windows executor validation record](docs/validation/2026-10-12-windows-executor-validation.md). Cursor IDE needs its desktop executable and an online UI worker. Cursor CLI can use a native Node executable, entry script arguments, and a `credentials_file` referencing existing private BDK credentials. Its `sandbox` defaults to `enabled`. The recorded Windows CLI validation explicitly used a user-authorized `disabled` permission allowlist mode, which does not provide an OS sandbox.
+See the [Windows executor validation record](docs/validation/2026-10-12-windows-executor-validation.md). Grok Build can use a native Node executable, entry script arguments, and a `credentials_file` referencing existing private BDK credentials. Its `sandbox` defaults to `enabled`. The recorded Windows CLI validation explicitly used a user-authorized `disabled` permission allowlist mode, which does not provide an OS sandbox.
 
 Set concurrency with `{"concurrency":{"global":2,"per_agent":{"codex":1,"claude":1,"muse":1}}}`. Limits accept integers from 1 to 32; omitted per-executor limits default to 1. Tasks sharing the same actual workspace always run serially. Apply changes by stopping the daemon when no tasks are in flight; the next call loads the new configuration.
 
@@ -157,7 +157,7 @@ These project directories allow discovery in supported local clients working in 
 
 ### Connect Hub MCP
 
-Codex, Claude Code, and Cursor can connect to the same Hub as orchestrators. See the [three-agent setup record](docs/2026-10-11-local-three-agents.md). `cursor` with `kind=ide` selects the native IDE bridge; `cursor_cli` selects CLI execution. Example configuration disables Cursor IDE by default. Recorded IDE validation covers plain-text delegation and same-session continuation after Pro activation. An external UI-capable worker is required; no unattended resident driver is provided. IDE editing, cancellation, and session recovery after reopening remain unverified.
+Codex, Claude Code, and Grok Build can connect to Hub as orchestrators. To dispatch to Grok Build, configure `grok_build` with its executable path. Existing `cursor_cli` configurations are accepted for upgrades.
 
 Register `agent_hub` in MCP settings with the absolute environment Python path and `["-m", "agent_hub", "mcp"]`. Reload MCP or open a new chat to discover the current 20 tools (`create_work_item`, `submit_task` requiring `work_item_id`, `link_task`, `reconcile_task`, `record_activity`, …). Update registered paths when moving source or environments. The [Windows migration record](docs/2026-10-10-d-drive-migration.md) is historical; each device uses its own paths.
 
@@ -195,7 +195,7 @@ Coding uses `edit_worktree` based on committed `HEAD`. Tracked files must be cle
 
 ## Executor limitations
 
-- **Cursor CLI:** `read_only` uses ask mode; `edit_worktree` allows workspace file tools and native resume. Executor configuration is separate from orchestrator MCP; project MCP/hooks/permission configuration, force mode, and commands are not enabled. File, continuation, cancellation, and timeout probes were recorded; a full OS sandbox audit was not performed.
+- **Grok Build:** `read_only` uses ask mode; `edit_worktree` allows workspace file tools and native resume. Executor configuration is separate from orchestrator MCP; project MCP/hooks/permission configuration, force mode, and commands are not enabled. File, continuation, cancellation, and timeout probes were recorded; a full OS sandbox audit was not performed.
 - **Grok Bot:** `delegate` through the session API published with Cursor BDK. Use a dedicated Bot; local `cwd` is not synchronized. Recorded validation covers continuation, cancellation, deadline interruption, and normal daemon exit. `remote_cancelled=true` requires independent stopped-turn confirmation, or natural completion followed by confirmed idle. Prior side effects are not rolled back. Uncertain dispatch/stopping retains private cross-data-directory locks; inspect the original session before resending. See [Cursor/Grok integration](docs/validation/2026-10-11-cursor-grokbot-validation.md).
 - **Codex:** `read_only` uses Codex's read-only sandbox; `edit_worktree` uses workspace-write. User MCP configuration is not loaded. Optional `model` (for example `"gpt-6.2-astra"`) passes `-m <model>`, and additional named profiles (such as `codex_sol`) can be configured with `"kind": "codex"`. Windows defaults to MXC, used in recorded Codex 0.162.0 probes. Configure `windows_sandbox` explicitly on other devices as appropriate; do not disable sandboxing to bypass permission issues.
 - **Claude:** recorded authentication uses Windows CCR/apiKeyHelper and the macOS DeepSeek Anthropic-compatible API; subscription authentication is unverified. `text_only` has no tools; `read_only` allows Read/Glob/Grep; `edit_worktree` adds Edit/Write, without commands. Safe mode disables custom skills/plugins; empty strict MCP configuration prevents recursion.
@@ -236,7 +236,7 @@ Designs, plans, progress, and validation records live in [docs](docs). Authentic
 | Codex | `read_only` | Codex read-only sandbox |
 | Codex | `edit_worktree` | Codex workspace-write sandbox and isolated worktree |
 | Muse | `delegate` | Muse/client permissions; no Hub-enforced read-only guarantee |
-| Cursor CLI | `read_only` / `edit_worktree` | Ask or workspace-file allowlist; no Shell/MCP/WebFetch; OS sandbox not comprehensively audited |
+| Grok Build | `read_only` / `edit_worktree` | Ask or workspace-file allowlist; no Shell/MCP/WebFetch; OS sandbox not comprehensively audited |
 | Grok Bot | `delegate` | Dedicated cloud Bot; remote interruption attempted and independently checked; no Hub-enforced read-only guarantee |
 
 `list_agents` describes `enforced_by`, `enforced`, `allows_write`, `allows_commands`, `os_sandbox`, and scope per mode. `submit_task`, `get_task`, and `get_result` also return `permissions`. `enforced` refers to the stated executor restriction, not equivalent isolation across executors. Muse write/command flags describe possible actions, not client authorization.
@@ -293,7 +293,7 @@ Only in-range integers are accepted; unknown fields return `INVALID_CONFIG`. See
 
 ## Workbench and controllers (phase 2)
 
-Codex, Claude, and Cursor CLI map structured output to execution events. Missing tool/approval information stays explicit; narrated progress is not verification evidence. Initial phase-2 inspection covered CLI help only. Later recorded automatic-review chains exercised Cursor CLI and Claude structured output, without validating every tool/approval event type.
+Codex, Claude, and Grok Build map structured output to execution events. Missing tool/approval information stays explicit; narrated progress is not verification evidence. Initial phase-2 inspection covered CLI help only. Later recorded automatic-review chains exercised Grok Build and Claude structured output, without validating every tool/approval event type.
 
 The local workbench is `http://127.0.0.1:PORT/work/TASK_ID`. A trusted local client first sends `Authorization: Bearer TOKEN` to `POST /work/TASK_ID/session`, then supplies the returned task-bound HttpOnly cookie (`hub_work_PORT`, valid for 8 hours; the legacy `hub_work` name is still accepted) to the same browser session. Page and `/events?after_seq=N` requests use that cookie; the page renders each attempt's latest 200 events with one-line summaries (click an event for its raw JSON) and loads earlier pages through `/events?before_seq=N`; hidden tabs pause polling and the page keeps at most 1000 live event nodes per attempt; other task paths return 401. Validated `attempt_id` ownership allows reading the same attempt chain without widening cookie scope. Bearer authentication can also retrieve the page. Do not put tokens in URLs, HTML, or command arguments. `show TASK_ID --data-dir DATA_DIR` provides a text view.
 

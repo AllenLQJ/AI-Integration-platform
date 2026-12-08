@@ -27,7 +27,7 @@ def _preview(text, limit=180):
 
 
 _AGENT_LABELS = {
-    'cursor_cli': 'Cursor', 'cursor': 'Cursor', 'codex': 'Codex', 'claude': 'Claude',
+    'grok_build': 'Grok Build', 'cursor_cli': 'Grok Build', 'cursor': 'Cursor', 'codex': 'Codex', 'claude': 'Claude',
     'muse': 'Muse', 'grokbot': 'Grok', 'grok': 'Grok',
 }
 
@@ -205,8 +205,9 @@ def capture_coverage_for(agent, events, permissions=None):
     enforced_by = permissions.get('enforced_by') if isinstance(permissions, dict) else None
     is_local_cli = (
         enforced_by != 'remote_hub_and_executor'
-        and (agent in {'codex', 'claude', 'cursor_cli', 'cursor'}
-             or enforced_by in {'codex_sandbox', 'claude_code_tools', 'cursor_cli_mode_and_permissions'})
+        and (agent in {'codex', 'claude', 'grok_build', 'cursor_cli', 'cursor'}
+             or enforced_by in {'codex_sandbox', 'claude_code_tools',
+                                'grok_build_mode_and_permissions', 'cursor_cli_mode_and_permissions'})
     )
     # Controller-reported messages alone must not look like CLI tool observation.
     if is_local_cli:

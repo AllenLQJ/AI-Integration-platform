@@ -43,7 +43,7 @@ test('legacy messages fallback and coverage notes', () => {
   assert.equal(modern[0].kind, 'command');
   assert.deepEqual(timelineRecords({timeline: [], messages: [{id: 'a', role: 'user', text: 'hi'}]}), []);
   const unknown = timelineRecords({messages: [{id: 'u', role: 'unknown', text: 'x', task_id: 't', agent: 'cursor_cli'}]});
-  assert.equal(unknown[0].title, 'Cursor · 任务消息');
+  assert.equal(unknown[0].title, 'Grok Build · 任务消息');
   assert.equal(unknown[0].role_missing, true);
   const withActor = timelineRecords({messages: [{id: 'b', role: 'assistant', text: 'y', actor: 'ops', recipient: 'cursor'}]});
   assert.equal(withActor[0].actor, 'ops');
