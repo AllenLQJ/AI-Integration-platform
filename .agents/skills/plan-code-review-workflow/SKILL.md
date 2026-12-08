@@ -99,6 +99,18 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 3. 删除该任务的工作区和分支：`git worktree remove <路径>`、`git branch -d hub/<task_id>`（以及 `review/<task_id>`），最后 `git worktree prune`。**未合并的分支不要强删**，先问用户。
 4. 删除仓库外对应的审核快照。
 
+**整个需求结束后用 Hub 自带的 `prune` 兜底清理**（之后可定期跑）。要用安装 Hub 的那个 Python 环境，系统自带的 `python3` 通常找不到 `agent_hub`：
+
+```bash
+<Hub 目录>/.venv/bin/python -m agent_hub prune --older-than 1          # 只预览，不删除
+<Hub 目录>/.venv/bin/python -m agent_hub prune --older-than 1 --apply  # 确认后才删除
+```
+
+- 它清理 Hub 数据目录里**所有项目**的任务，不能只选某个项目。先把预览给用户看，同意后才加 `--apply`。
+- 它按整组（同一工作项、父子或审核关系）处理：工作项还在活动时，单个任务仍按上面第 3 步手动清理。
+- 会删除任务的结果文件、日志和大部分事件，需要保留的结果先另存。不处理 `review/` 分支和审核快照。
+- 详细条件见 `agent-hub-orchestrator` 第 9 步。
+
 全部交付后再检查一次：`git worktree list` 和 `git branch` 中不应残留本需求的 `hub/`、`review/` 条目。
 
 ## 9. 记录方式
