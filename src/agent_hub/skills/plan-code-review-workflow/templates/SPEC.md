@@ -1,11 +1,11 @@
 # SPEC: <Feature / Refactor Name>
 
-> **Architecture Author (Phase 1B)**: `Claude Pro (Opus 5.5 / Fable 5.2)`  
-> **Architecture Reviewer (Phase 1C)**: `GPT Plus (GPT-6.2 Astra)`  
-> **Research Input (Phase 1A)**: `docs/research-context.md` (produced by `Gemini Pro / Gemini 4 Carbon`, if applicable)  
+> **Architecture Author**: 总控  
+> **Architecture Reviewer**: 设计审核  
+> **Research Input**: `docs/research-context.md`（调研角色产出；不需要则填“不适用”）  
 > **Linked Plan**: `docs/plan.md`  
 > **Work Item ID**: `<optional Hub work_item_id>`  
-> **Spec Status**: `Draft (Claude)` | `Revision Required` | `Approved (GPT-6.2 Astra)` | `Amended`
+> **Spec Status**: `Draft` | `Revision Required` | `Approved` | `Amended`
 
 ---
 
@@ -18,11 +18,12 @@
 ## 2. 明确非目标（Non-Goals / 边界红线）
 - <明确本次不做的内容，防止 Code 阶段模型过度重构或范围蔓延>
 
-## 3. 调研结论摘要（来自 Gemini 4 Carbon）
+## 3. 调研结论摘要（来自调研角色）
 - **现有模块现状**：<关键文件路径、核心类/函数、依赖版本>
 - **第三方 SDK / 外部限制**：<配额、协议限制、已知坑点>
+- **执行器限制**：<哪些执行器不能跑命令、沙箱能否联网、依赖如何安装（见 `plan-code-review-workflow` 第 6 节）>
 
-## 4. 核心框架与模块设计（由 Claude 起草）
+## 4. 核心框架与模块设计（总控起草）
 - **核心架构 / 数据流 / 状态机**：
   - `<Step 1 -> Step 2 -> Step 3>`
 - **涉及文件清单**：
@@ -44,18 +45,20 @@
 - **失败模式与降级**：<超时、断网、空值、部分失败处理>
 - **安全与权限**：<鉴权、输入校验、敏感信息脱敏>
 
-## 7. 框架设计审核签核（Phase 1C — 由 GPT Plus / GPT-6.2 Astra 输出审核意见，总控或设计者登记签核结论）
+## 7. 设计审核签核（设计审核角色给意见，总控登记结论；最多 2 轮，之后总控裁决）
 - **审核结论**：`Pending` | `Approved` | `Revision Required`
-- **架构风险与边界意见**：<汇总 GPT-6.2 Astra 对耦合度、并发安全、接口契约及任务难度分级的审核意见>
-- **Claude 修订确认**：<若打回，记录修订要点；无阻断项则填 N/A>
+- **架构风险与边界意见**：<汇总对耦合度、并发安全、接口契约及任务分工的审核意见>
+- **修订确认**：<若打回，记录修订要点；无阻断项则填 N/A>
 
 ## 8. 验收标准（Acceptance Criteria）
-- [ ] 框架设计已由 `GPT-6.2 Astra` 审核签核（`Approved`）
+- [ ] 设计已审核签核（`Approved`）
 - [ ] 功能验收：<具体行为断言>
 - [ ] 自动化测试命令：`<例如 pytest tests/test_xxx.py -v>`
-- [ ] 跨家族代码审查通过：`GPT-6.2 Astra`（审 Cursor/Claude 代码）+ `Gemini 4`（大 PR 一致性及 GPT 所写代码交叉复核）
+- [ ] 每个任务的跨家族代码审核与代跑检查通过（按角色表）
+- [ ] 实测验收通过：<列出本项目必须实际操作的场景，至少覆盖真实时间、真实外部依赖（含失败与拒答）、真实输入文件、过程中操作、多标签页、破坏性操作之后>
+- [ ] 本需求的 `hub/`、`review/` 工作区与分支已清理
 
 ## 9. 变更记录（Spec Amendments）
 | 日期 | 变更原因 | 触发阶段/模型 | 变更摘要 |
 | :--- | :--- | :--- | :--- |
-| YYYY-MM-DD | 初版框架设计 | Plan-B / Claude | 初始架构与契约 |
+| YYYY-MM-DD | 初版设计 | 计划 / 总控 | 初始架构与契约 |
