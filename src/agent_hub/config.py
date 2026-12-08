@@ -9,7 +9,7 @@ from .adapters.muse import Muse
 from .adapters.grok_build import GrokBuild
 from .adapters.grokbot import GrokBot
 from .adapters.remote import Remote
-from .models import HubError
+from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError
 
 
 def scheduler_options(root):
@@ -18,7 +18,7 @@ def scheduler_options(root):
     limits = config.get('concurrency', {})
     if not isinstance(limits, dict):
         raise HubError('INVALID_CONFIG', 'concurrency 必须为对象')
-    global_limit = limits.get('global', 2)
+    global_limit = limits.get('global', DEFAULT_GLOBAL_CONCURRENCY)
     per_agent = limits.get('per_agent', {})
     if (type(global_limit) is not int or not 1 <= global_limit <= 32 or
             not isinstance(per_agent, dict) or

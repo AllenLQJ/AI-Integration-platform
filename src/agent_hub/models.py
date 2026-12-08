@@ -1,5 +1,8 @@
 import re
 
+DEFAULT_GLOBAL_CONCURRENCY = 10
+DEFAULT_PER_AGENT_CONCURRENCY = 5
+
 TERMINAL = frozenset({'succeeded', 'failed', 'timed_out', 'cancelled',
                       'interrupted', 'delivery_unknown'})
 

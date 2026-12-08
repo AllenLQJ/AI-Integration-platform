@@ -59,7 +59,7 @@ uv pip install --python .venv/bin/python -e .
 
 Windows 新执行器接入与真实问候验收见 [2026-10-12 Windows 记录](docs/validation/2026-10-12-windows-executor-validation.md)。Grok Build 可通过原生 Node 的 `executable` 与入口脚本 `args` 启动，并用 `credentials_file` 引用 BDK 的既有私有凭据；`sandbox` 默认 enabled，本轮经用户明确批准仅 Windows CLI 使用 disabled 权限白名单模式，不提供 OS 沙箱。
 
-并发在 config.json 的 `concurrency` 中设置：`{"global":2,"per_agent":{"codex":1,"claude":1,"muse":1}}`。各额度允许 1–32 的整数；未配置的执行器默认 1。修改后在没有在途任务时停止后台，下次调用自动加载新配置。同一实际工作区始终串行。
+调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"grokbot":1}}`。各额度允许 1–32 的整数。修改后在没有在途任务时停止后台，下次调用自动加载新配置。同一实际工作区始终串行。
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status

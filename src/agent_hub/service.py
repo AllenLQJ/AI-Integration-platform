@@ -6,7 +6,7 @@ import os
 import threading
 import time
 from pathlib import Path
-from .models import HubError, TERMINAL
+from .models import DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY, HubError, TERMINAL
 from .store import Store
 from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, workspace_key
@@ -18,7 +18,7 @@ def executor_id(agent):
 
 
 class Service:
-    def __init__(self, data_dir, adapters, concurrency=2, per_agent_concurrency=None):
+    def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None):
         self.root = Path(data_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         from .config import verification_options
@@ -818,7 +818,7 @@ class Service:
                     self.store.finish(task['id'], 'failed', {
                         'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'})
                     continue
-                if (used_agents[agent] >= self.per_agent_concurrency.get(agent, 1)
+                if (used_agents[agent] >= self.per_agent_concurrency.get(agent, DEFAULT_PER_AGENT_CONCURRENCY)
                         or workspace_id in used_workspaces):
                     continue
                 cancel = threading.Event()

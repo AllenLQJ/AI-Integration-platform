@@ -1,13 +1,13 @@
 {
   "concurrency": {
-    "global": 2,
+    "global": 10,
     "per_agent": {
-      "codex": 1,
-      "claude": 1,
-      "muse": 1,
-      "cursor": 1,
-      "grokbot": 1,
-      "antigravity": 1
+      "codex": 5,
+      "claude": 5,
+      "muse": 5,
+      "grok_build": 5,
+      "grokbot": 5,
+      "antigravity": 5
     }
   },
   "verification": {

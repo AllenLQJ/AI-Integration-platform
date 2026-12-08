@@ -478,6 +478,7 @@ class ReviewTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM verification_requests WHERE request_id LIKE 'auto-review-result:%'").fetchone()[0], 1)
 
     def test_review_tasks_respect_per_agent_concurrency(self):
+        self.service.per_agent_concurrency['claude'] = 1
         self.exec.first = b'GOOD final'
         gates = [self.gated(), self.gated()]
         first, second = self.submit(), self.submit()
@@ -611,6 +612,7 @@ class ReviewTests(unittest.TestCase):
         self.assertEqual(len(self.claude.calls), 1)
 
     def test_cancel_reviewing_attempt_with_queued_review_and_lease(self):
+        self.service.per_agent_concurrency['claude'] = 1
         self.exec.first = b'GOOD final'
         blocker_gate = self.gated()
         blocker = self.submit()

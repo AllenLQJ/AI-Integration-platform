@@ -63,7 +63,7 @@ Configure `%USERPROFILE%\.agent-hub\config.json` using [config.example.json](con
 
 See the [Windows executor validation record](docs/validation/2026-10-12-windows-executor-validation.md). Grok Build can use a native Node executable, entry script arguments, and a `credentials_file` referencing existing private BDK credentials. Its `sandbox` defaults to `enabled`. The recorded Windows CLI validation explicitly used a user-authorized `disabled` permission allowlist mode, which does not provide an OS sandbox.
 
-Set concurrency with `{"concurrency":{"global":2,"per_agent":{"codex":1,"claude":1,"muse":1}}}`. Limits accept integers from 1 to 32; omitted per-executor limits default to 1. Tasks sharing the same actual workspace always run serially. Apply changes by stopping the daemon when no tasks are in flight; the next call loads the new configuration.
+The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"grokbot":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace always run serially. Apply changes by stopping the daemon when no tasks are in flight; the next call loads the new configuration.
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
