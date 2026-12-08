@@ -79,6 +79,19 @@ Right after each task merges (not at the end of the project):
 3. Remove the task's worktree and branches: `git worktree remove <path>`, `git branch -d hub/<task_id>` and `review/<task_id>`, then `git worktree prune`. Never force-delete an unmerged branch without asking the user.
 4. Delete review snapshots for that task. Keep snapshots outside the repository (for example `~/.agent-hub/review/<project>/`); if they must live inside it, add the folder to `.gitignore` and to the test and lint excludes in the same commit.
 
+**Sweep with `prune`** once the whole work item is finished (and periodically afterwards). Run it with the Python environment the Hub is installed in (the one your MCP registration points to), for example `<hub-dir>/.venv/bin/python`; the system `python3` usually cannot import `agent_hub`.
+
+```bash
+<hub-python> -m agent_hub prune --older-than 1            # preview only, deletes nothing
+<hub-python> -m agent_hub prune --older-than 1 --apply    # delete; add --vacuum to compact the database
+```
+
+- It covers **every project** in the Hub data directory and has no per-project filter. Show the user the preview (which `cwd`s lose worktrees, what is skipped and why) and run `--apply` only after they agree.
+- It works on whole groups (linked by work item, parent, or review), so it cannot clean one task while its work item is still active; use the manual `git` steps above for that.
+- A group is skipped if any task is unfinished, was active within `--older-than` days (minimum 1), has unsettled verification, or has a worktree with uncommitted changes.
+- It removes `edit_worktree` worktrees and deletes `hub/<task_id>` with `git branch -d` (unmerged branches are kept and reported). It also deletes result files, logs, and non-state events, so save any `get_result` output you still need first.
+- It does not touch `review/` branches or review snapshots, and its `total_bytes` does not include worktree sizes.
+
 Before delivery, `git worktree list` and `git branch` should show no leftover `hub/` or `review/` entries for this work item.
 
 ## Gotchas
