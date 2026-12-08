@@ -1,16 +1,18 @@
 ---
 name: agent-hub-orchestrator
-description: Orchestrate multi-agent tasks across Codex, Claude Code, Muse, Cursor, Grok Bot, and Antigravity using the AI-Integration-platform (HubGateway v1) MCP tools. Use when the user asks to dispatch tasks to local or remote agents, manage work items, switch executors, handle isolated Git worktree edits, recover unknown remote task states, or resume browser tasks after human intervention.
+description: Orchestrate multi-agent tasks across Codex, Claude Code, Muse, Cursor, Grok Bot, and Antigravity using the AI-Integration-platform (HubGateway v1) MCP tools. Use when the user asks to dispatch tasks to local or remote agents, manage work items, switch executors, handle isolated Git worktree edits, pin review SHAs and run checks, run real-world acceptance with a browser executor, clean up merged Hub worktrees, recover unknown remote task states, or resume browser tasks after human intervention.
 ---
 # Agent Hub Orchestrator
 Coordinate heterogeneous AI executors (Codex, Claude Code, Muse, Cursor, Grok Bot, and Antigravity) through the HubGateway v1 MCP tools exposed by `local-agent-hub`.
 
-> **Model Routing & Quota Policy**: For feature development, framework design, bugfix, or refactoring workflows under the 4-subscription quota setup (**Claude Pro / GPT Plus / Cursor Pro dual-pool / Gemini Pro**), pair this protocol skill with `plan-code-review-workflow` (`skills/plan-code-review-workflow/SKILL.md`) to enforce: Gemini long-context research → Claude primary architecture design → GPT Plus architecture review → difficulty-tiered coding (Low-Mid Cursor `Cursor Models` / Mid-High GPT Plus / Highest Claude Code CLI) → mandatory cross-family code review.
+> **分工以 `plan-code-review-workflow` 的「角色表」为准**（`skills/plan-code-review-workflow/SKILL.md` 第 1 节）。本 skill 只讲怎么用 Hub 工具把各角色串起来，不重复写模型名；角色对应的执行器和模型以那张表和 Hub `config.json` 为准。
 
 ## When to Use
-- Dispatching background coding, research, or browser automation tasks to local or remote executors via `submit_task`
+- Dispatching background coding, research, review, check-run, or browser tasks to local or remote executors via `submit_task`
 - Coordinating multi-attempt or multi-agent workflows under a shared `work_item_id`
-- Performing isolated code changes in a Git worktree (`edit_worktree` mode) and reviewing diffs before merging
+- Performing isolated code changes in a Git worktree (`edit_worktree` mode), pinning the reviewed SHA, and merging
+- Running real-world acceptance with a browser-capable executor
+- Cleaning up worktrees and branches after merge
 - Handling human-in-the-loop pauses (`waiting_for_user`) for Muse browser login or CAPTCHA verification
 - Switching executors mid-stream (`switch_executor`) when one agent stalls or needs another agent's specialty
 - Recovering tasks stuck in `REMOTE_STATE_UNKNOWN` via `reconcile_task`
@@ -18,57 +20,78 @@ Coordinate heterogeneous AI executors (Codex, Claude Code, Muse, Cursor, Grok Bo
 ## Steps
 
 ### 1. Discover Available Executors and Capabilities
-Before submitting the first task in a session, inspect registered executors and protocol features so you never pass an unsupported `mode` to an agent.
-- Call `list_agents` to check which executors (`codex`, `claude`, `muse`, `cursor`, `cursor_cli`, `grokbot`, `antigravity`, named `kind: "codex"` profiles such as `codex_astra` / `codex_sol`, or external plugins) are `available: true`, which model (if configured, e.g. `gpt-6.2-astra`) each targets, and which modes (`text_only`, `read_only`, `edit_worktree`, `delegate`, `continue`) each supports.
+Before submitting the first task in a session, call `list_agents` to check which executors are `available: true`, which model each targets, and which modes (`text_only`, `read_only`, `edit_worktree`, `delegate`, `continue`) each supports. Map them onto the role table; if a role's executor is unavailable, tell the user instead of silently substituting.
+- Also confirm which executor can drive a browser for real-world acceptance (step 7).
 - Call `get_capabilities` or `list_nodes` only when targeting distributed nodes or checking HubGateway v1 static limits.
 
-### 2. Initialize a Work Item for Multi-Step or Multi-Agent Tasks
-Create a Work Item before every public submission, including single tasks: `submit_task` requires `work_item_id`.
-- Call `create_work_item` with a unique `request_id`, a clear title, and optional acceptance criteria (put the goal and `SPEC.md` / `docs/plan.md` references in the task prompt) to obtain a stable `work_item_id`.
-- After an attempt exists, call `claim_controller` with `request_id`, `task_id`, and your `controller_id` before controlled mutations or executor switches. Always pass the returned `controller_epoch` on subsequent controller operations to prevent split-brain writes.
-- Use `link_task` if an earlier standalone `task_id` needs to be retroactively attached to the `work_item_id`.
+### 2. Initialize a Work Item
+`submit_task` requires `work_item_id`, so create one before every public submission, including single tasks.
+- Call `create_work_item` with a unique `request_id`, a clear title, and optional acceptance criteria to obtain a stable `work_item_id`. One requirement = one work item; plan review, coding, review, rework, check runs and acceptance all hang under it.
+- After an attempt exists, call `claim_controller` with `request_id`, `task_id`, and your `controller_id` before controlled mutations or executor switches. Always pass the returned `controller_epoch` on subsequent controller operations.
+- Use `link_task` if an earlier standalone `task_id` needs to be attached to the `work_item_id`.
 
-### 3. Submit the Task with the Appropriate Isolation Mode & Difficulty Tier
-Choose the least-privileged `mode` advertised by the target executor in `list_agents` when calling `submit_task` (include a unique `request_id` and the `work_item_id`; the MCP tool has no `auto_start_worktree` argument):
-- Use `text_only` only on executors that advertise `text_only` in `list_agents` (for example `claude` pure reasoning or content review where file reads and shell commands are unnecessary). When dispatching architecture/spec review or diff review to `codex` (`GPT-6.2 Astra`) or `antigravity`, use `read_only` because they do not advertise `text_only`.
-- Use `read_only` for codebase exploration, framework design, architecture audit, diff review, and bug diagnosis without modifying the original workspace.
-- Use `edit_worktree` with a valid Git repository `cwd` for any code modification task. The daemon automatically creates an isolated `hub/<task_id>` Git worktree so concurrent edits never corrupt the user's working tree.
-- Use `delegate` for browser automation (`muse`) or remote bot workflows (`grokbot`).
-- **Quota & difficulty-aware executor routing** (per `plan-code-review-workflow`):
-  - **Plan**: Long docs/codebase digestion → `antigravity` / Gemini (`read_only`); primary framework design (`SPEC.md` + `docs/plan.md`) → `claude` (`read_only`); architecture review → GPT Plus / `codex` configured with `"model": "gpt-6.2-astra"` (`read_only`, `relation="review"`, `related_task_id=<design_task_id>`). Zero Cursor quota in Plan.
-  - **Code**: Low-mid difficulty → Cursor `Cursor Models` (`Composer 2.5` / `Grok 4.7` non-Fast, never `Other Models`); mid-high difficulty → GPT Plus / `codex` (`"model": "gpt-6.2-astra"` or `"gpt-6.2-sol"`, or named `kind: "codex"` profiles such as `codex_astra` / `codex_sol`); highest difficulty bugs, core refactors & terminal test loops → `claude` (`edit_worktree`).
-- Record key orchestration milestones and model-pool switches on the shared timeline using `record_activity` so the Web Dashboard stays informative.
+### 3. Submit Tasks with the Least-Privileged Mode
+Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least-privileged `mode` the target advertises (the MCP tool has no `auto_start_worktree` argument):
+- `text_only`: only on executors that advertise it (for example `claude`). `codex` and `antigravity` do not; use `read_only` for their reviews.
+- `read_only`: research, plan review, code review, diagnosis.
+- `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD, so **dispatch by dependency graph**: submit a task only after all its prerequisites are reviewed and merged into main.
+- `delegate`: browser automation (`muse`) or remote bot workflows (`grokbot`).
+- Prompts reference `SPEC.md` and the single task in `docs/plan.md`, and state the allowed file scope.
+- Call `record_activity` at each stage change, escalation, review verdict, and Other Models use. This timeline replaces the manual handoff log in `docs/plan.md`.
 
-### 4. Wait for Completion and Stream Events Efficiently
-Avoid tight polling loops with `get_task` because rapid polling wastes tokens and increases SQLite contention.
-- Call `wait_for_task` (which performs a 0 to 10 second server-side long poll) until the task reaches a terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, `delivery_unknown`) or pauses at `waiting_for_user`.
-- If the task is still `running` after `wait_for_task` returns, optionally call `get_events` with the last seen `after_seq` cursor (up to `limit: 200`) to inspect incremental progress, then call `wait_for_task` again.
-- Once the task reaches `succeeded`, call `get_result` to retrieve the final `answer`, `git diff`, `artifacts`, and `source_urls`.
+### 4. Wait for Completion
+- Call `wait_for_task` (0–10 s server-side long poll) until the task reaches a terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, `delivery_unknown`) or pauses at `waiting_for_user`.
+- If still `running`, optionally call `get_events` with the last `after_seq` (up to `limit: 200`), then `wait_for_task` again.
+- On `succeeded`, call `get_result` for the `answer`, `git diff`, `artifacts`, and `source_urls`.
 
-### 5. Handle Human-in-the-Loop Browser Interventions (`waiting_for_user`)
-When a browser executor like `muse` encounters a login wall, 2FA prompt, or CAPTCHA, `wait_for_task` returns `state: "waiting_for_user"` along with `needs_user: true` and an `intervention` object containing `intervention_id`.
-- Stop polling immediately and present the prompt or screenshot artifact (retrieved via `get_artifact`) to the user.
-- Wait for the user to confirm they have completed the action in the browser window.
-- Call `resume_task` passing a unique `request_id`, the `task_id`, and `intervention.intervention_id`, then resume monitoring with `wait_for_task`.
+### 5. Pin the SHA, Run Checks, Review
+Every review and check run targets one exact commit.
+- **Executors that can run git** (`codex`, `codex_sol`, `antigravity`): require them to commit on `hub/<task_id>` and report the SHA; verify it against `get_result`.
+- **Executors that cannot run commands** (`cursor_cli`): take the full diff and untracked files from `get_result`, create `review/<task_id>` from main in the main repo, `git apply`, commit, and use that SHA. Record the executor in commit trailers (`Executed-by:`, `Reviewed-by:`, `Task:`), keeping the subject line about the change itself.
+- **Check run**: submit an `edit_worktree` task to the check-run role that only runs commands: `git checkout --detach <SHA>`, `git rev-parse HEAD` must equal the SHA or fail, then run the project's typecheck / lint / test / build through local entry points (`npm run …`, `npm exec -- …`, `python -m …`). If the sandbox cannot reach the network, install dependencies once in the main repo and link them into the worktree. Archive the SHA and full output.
+- **Review**: `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, the reviewer from the role table, `read_only` (or `text_only` where supported), and the exact SHA or full diff plus untracked files in the prompt. `related_task_id` does not mount the implementation worktree, and `antigravity` `read_only` only checks out HEAD.
+- Ask reviewers for verdict + P0/P1 only, at most 15 lines, listing the files actually checked. Never accept `PASS` on an empty diff, and never infer a pass from an ordinary chat reply.
+- P0/P1 → `submit_task(..., relation="rework", related_task_id=<review_or_target_task_id>)` to the role the escalation rule names. After two review rounds, the controller decides.
 
-### 6. Continue Sessions, Review, Switch Executors, or Verify Results
-After an attempt finishes, decide whether to iterate in-place, run a cross-family review, escalate to another executor, or finalize verification:
-- **Same-agent follow-up**: If the executor supports `continue` and returned a valid `session_id`, call `continue_task` to send follow-up instructions while preserving the native session context and worktree.
-- **Architecture / code review & rework (`submit_task`)**: For Step 1C architecture review or Step 3A/3B cross-family code review, call `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, and the reviewer's least-privileged mode (`read_only` for `codex` / `antigravity`; `text_only` or `read_only` for `claude`). Use `relation="rework"` with `related_task_id=<review_or_target_task_id>` when dispatching review-driven fixes so the Dashboard renders the review/rework chain accurately and `review` tasks do not inherit coding acceptance criteria.
-- **Cross-agent implementation escalation (`switch_executor`)**: When escalating or handing off a **terminal** implementation attempt (for example, escalating a failed/cancelled/finished `cursor_cli` or `codex` coding attempt to `claude`; if a task is still running, call `cancel_task` and wait for a terminal state first), call `switch_executor` with `request_id`, `task_id`, `agent`, `mode`, `prompt` (referencing `SPEC.md` and `docs/plan.md`), and any controller lease fields (`controller_id`, `controller_epoch`) to spawn a `relation="switch"` child attempt under the new agent while preserving work item history and handoff summary (`switch_executor` does not take a `relation` argument).
-- **Verification**: For `edit_worktree` tasks, call `verify_task` to run the configured acceptance checks on a succeeded attempt; inspect the returned verification state and evidence before presenting the final result.
-- **Remote state recovery**: If a remote executor task reports `REMOTE_STATE_UNKNOWN`, call `reconcile_task` before retrying so you never duplicate an unconfirmed remote submission.
+### 6. Continue, Escalate, or Verify
+- **Same-agent follow-up**: if the executor supports `continue` and returned a `session_id`, call `continue_task`.
+- **Escalation** (`switch_executor`): for a **terminal** attempt (cancel a running one with `cancel_task` and wait for `cancelled` first), call `switch_executor` with `request_id`, `task_id`, `agent`, `mode`, `prompt` (referencing `SPEC.md` and `docs/plan.md`), and controller lease fields. It spawns a `relation="switch"` child with a handoff summary; it takes no `relation` argument. Never pass an old agent's `session_id` to another adapter.
+- **Hardest core work** that needs a run-tests-fix loop: the Hub `claude` adapter has no terminal, so the controller does it in its own session instead of dispatching it.
+- **Verification**: for `edit_worktree` tasks, call `verify_task` to run configured acceptance checks; inspect the state and evidence before presenting the result.
+- **Remote state recovery**: on `REMOTE_STATE_UNKNOWN`, call `reconcile_task` before any retry.
+
+### 7. Real-World Acceptance
+After all tasks are merged, run the acceptance checklist in `plan-code-review-workflow` §5 (production build, real clock, real model/API including failures and refusals, real files and encodings, actions mid-operation, multiple tabs, state after destructive actions, target devices).
+- Dispatch to the first-pass tester from the role table. If `list_agents` shows it cannot drive a browser, use `muse` with `delegate`, or the controller's own browser.
+- Require "steps → actual result" per item with screenshots (`get_artifact`).
+- Route fixes through the small-change fast path when they qualify; re-test only the affected items. The controller spot-checks before declaring delivery.
+
+### 8. Handle Human-in-the-Loop Browser Interventions (`waiting_for_user`)
+When a browser executor such as `muse` hits a login wall, 2FA prompt, or CAPTCHA, `wait_for_task` returns `state: "waiting_for_user"` with `needs_user: true` and an `intervention` containing `intervention_id`.
+- Stop polling and show the prompt or screenshot (via `get_artifact`) to the user.
+- Wait for the user to confirm they finished the action in the browser.
+- Call `resume_task` with a unique `request_id`, the `task_id`, and `intervention.intervention_id`, then continue with `wait_for_task`.
+
+### 9. Merge and Clean Up
+Right after each task merges (not at the end of the project):
+1. Merge into main and confirm the check run passed on that SHA.
+2. Mark the task `[x]` with the merged SHA in `docs/plan.md`.
+3. Remove the task's worktree and branches: `git worktree remove <path>`, `git branch -d hub/<task_id>` and `review/<task_id>`, then `git worktree prune`. Never force-delete an unmerged branch without asking the user.
+4. Delete review snapshots for that task. Keep snapshots outside the repository (for example `~/.agent-hub/review/<project>/`); if they must live inside it, add the folder to `.gitignore` and to the test and lint excludes in the same commit.
+
+Before delivery, `git worktree list` and `git branch` should show no leftover `hub/` or `review/` entries for this work item.
 
 ## Gotchas
-- **Never tight-loop `get_task`**: Always prefer `wait_for_task` for blocking waits. Use `get_task` only for non-blocking status snapshots across multiple tasks.
-- **Never retry `REMOTE_STATE_UNKNOWN` blindly**: Remote executors (`grokbot`, remote sessions) may still be running. Always call `reconcile_task` first to probe remote state.
-- **Never pass an unsupported mode**: Always check `list_agents` capabilities first (`codex` and `antigravity` use `read_only`, not `text_only`).
-- **Respect `continue` capability boundaries**: `switch_executor` intentionally starts a clean native session on the target agent while inheriting Work Item context; do not pass an old agent's native `session_id` to a different executor adapter.
-- **Enforce cross-family review & quota walls**: Never skip GPT Plus review of Claude's architecture design, never burn Claude rolling quota on low-mid CRUD or Cursor `Other Models` on routine work, and never let the same model family self-approve its own `relation=review` task.
-- **Clean cancellation**: When aborting a runaway task, call `cancel_task` and verify the state transitions to `cancelled` before starting a replacement attempt in the same directory.
+- **Never tight-loop `get_task`**: use `wait_for_task` for blocking waits; `get_task` only for non-blocking snapshots across tasks.
+- **Never retry `REMOTE_STATE_UNKNOWN` blindly**: call `reconcile_task` first.
+- **Never pass an unsupported mode**: check `list_agents` first (`codex` and `antigravity` use `read_only`, not `text_only`).
+- **Never review or check an unpinned commit**: every review and check run names one SHA.
+- **Never let a model family approve its own code**; follow the role table.
+- **Clean cancellation**: after `cancel_task`, confirm `cancelled` before starting a replacement attempt in the same directory.
+- **Clean up as you go**: worktrees under `~/.agent-hub/worktrees` are full checkouts; one finished project left 84 of them (about 15 GB).
 
 ## Current API details
 - Use a stable unique `request_id` for idempotent mutations; reuse it only when retrying the same request.
-- `get_events` returns `next_seq`; carry it forward. `wait_for_task` also returns `has_more` for pagination. `wait_for_task` waits for terminal state, human intervention, or timeout even if events arrive.
-- Declare `relation=review` or `relation=rework` and `related_task_id` on `submit_task` (or `link_task`) for those task roles under the same `work_item_id`.
-- Executor success is distinct from acceptance passing; never infer a passed review from an ordinary chat response.
+- `get_events` returns `next_seq`; carry it forward. `wait_for_task` also returns `has_more`. `wait_for_task` waits for a terminal state, human intervention, or timeout even if events arrive.
+- Declare `relation=review` or `relation=rework` and `related_task_id` on `submit_task` (or `link_task`) for those roles under the same `work_item_id`.
+- Executor success is distinct from acceptance passing.
