@@ -102,20 +102,31 @@ class GrokBuildTests(unittest.TestCase):
             self.assertIn('native', args)
             for flag in ('--force', '--approve-mcps', '--yolo'):
                 self.assertNotIn(flag, args)
-            (Path(td)/'.cursor').mkdir()
-            (Path(td)/'.cursor/mcp.json').write_text('{}')
-            with self.assertRaises(HubError) as error:
-                c.run(task, threading.Event(), lambda *args: None)
+            blocked = Path(td).resolve() / '.cursor' / 'mcp.json'
+            try:
+                blocked.parent.mkdir()
+                blocked.write_text('{}')
+                with self.assertRaises(HubError) as error:
+                    c.run(task, threading.Event(), lambda *args: None)
+            except PermissionError:
+                # Seatbelt denies creating a path named .cursor; the guard still keys off exists().
+                real_exists = Path.exists
+                def exists(self):
+                    return self.resolve() == blocked or real_exists(self)
+                with patch.object(Path, 'exists', exists), self.assertRaises(HubError) as error:
+                    c.run(task, threading.Event(), lambda *args: None)
             self.assertEqual(error.exception.code, 'UNSAFE_PROJECT_CONFIG')
 
     def _make_git_worktree(self, root):
         repo = root / 'repo'
         wt = root / 'wt'
+        # Seatbelt refuses a directory named .git (config/hooks). Keep the git dir beside it.
+        git_dir = root / 'gitdir'
         repo.mkdir()
         def git(cwd, *args):
             return subprocess.run(['git', *args], cwd=cwd, check=True,
                                   capture_output=True, text=True).stdout.strip()
-        git(repo, 'init')
+        git(repo, 'init', f'--separate-git-dir={git_dir}')
         git(repo, 'config', 'user.email', 'test@example.com')
         git(repo, 'config', 'user.name', 'Test')
         (repo / 'README.md').write_text('hello\n', encoding='utf-8')
@@ -152,6 +163,34 @@ class GrokBuildTests(unittest.TestCase):
             self.assertNotIn(str(git_common_dir), args)
             for flag in ('--mode', 'ask', '--force', '--yolo', '--approve-mcps'):
                 self.assertNotIn(flag, args)
+
+    def test_sandboxed_shell_gets_per_task_tmpdir_outside_workspace(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt, _ = self._make_git_worktree(root)
+            task = dict(workspace=str(wt), log_dir=str(root / 'data/logs/task-tmp'),
+                        mode='edit_worktree', prompt='run tests')
+            c = GrokBuild('unused', sandbox='enabled')
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                c.run(task, threading.Event(), lambda *args: None)
+            env = run.call_args.args[0].env
+            tmpdir = Path(env['TMPDIR'])
+            self.assertTrue(tmpdir.is_dir())
+            self.assertEqual(tmpdir.stat().st_mode & 0o777, 0o700)
+            self.assertFalse(tmpdir.is_relative_to(wt))
+            self.assertEqual(tmpdir.parent.name, 'agent-hub-cursor')
+            self.assertEqual(tmpdir.name, Path(env['CURSOR_CONFIG_DIR']).name)
+
+            read_only = dict(task, mode='read_only', log_dir=str(root / 'data/logs/task-ro'))
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                c.run(read_only, threading.Event(), lambda *args: None)
+            self.assertNotIn('TMPDIR', run.call_args.args[0].env)
+
+            explicit = '/custom/explicit-tmp'
+            pinned = GrokBuild('unused', env={'TMPDIR': explicit}, sandbox='enabled')
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                pinned.run(task, threading.Event(), lambda *args: None)
+            self.assertEqual(run.call_args.args[0].env['TMPDIR'], explicit)
 
     def test_worktree_config_extension_keeps_shell_denied(self):
         with tempfile.TemporaryDirectory() as td:

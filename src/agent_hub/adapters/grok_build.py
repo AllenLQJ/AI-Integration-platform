@@ -3,6 +3,7 @@ import json
 import hashlib
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 from .base import CLI
 from ..models import HubError
@@ -39,6 +40,30 @@ class GrokBuild(CLI):
         if result.returncode == 1 and not result.stdout.strip():
             return False
         return result.stdout.strip() != 'false'
+
+    @staticmethod
+    def _user_temp_dir():
+        # macOS user temp (getconf DARWIN_USER_TEMP_DIR) is writable inside Seatbelt;
+        # Python's tempfile falls back to /tmp when TMPDIR is unset, and /tmp is not.
+        base = ''
+        try:
+            base = os.confstr('CS_DARWIN_USER_TEMP_DIR') or ''
+        except ValueError:
+            # CPython's confstr_names omits this key; Darwin libc still serves 65537.
+            try:
+                base = os.confstr(65537) or ''
+            except (AttributeError, OSError, ValueError):
+                base = ''
+        except (AttributeError, OSError):
+            base = ''
+        return base or tempfile.gettempdir()
+
+    @staticmethod
+    def _sandboxed_shell_tmpdir(key):
+        path = Path(GrokBuild._user_temp_dir()) / 'agent-hub-cursor' / key
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.chmod(0o700)
+        return path
 
     def permission_policy(self, mode):
         allows_commands = self._allows_sandboxed_shell(mode)
@@ -81,7 +106,9 @@ class GrokBuild(CLI):
         root.chmod(0o700)
         allow = ['Read(' + str(workspace) + '/**)']
         deny = ['Mcp(*:*)', 'WebFetch(*)']
-        if self._allows_sandboxed_shell(task['mode']) and not self._worktree_config_enabled(workspace):
+        sandboxed_shell = (self._allows_sandboxed_shell(task['mode'])
+                           and not self._worktree_config_enabled(workspace))
+        if sandboxed_shell:
             # Do not add Shell(*) to allow: Cursor CLI treats explicit Shell(*) allow
             # as bypassing Seatbelt writes; leaving Shell out of deny lets --sandbox enabled
             # execute sandboxed shell commands within the workspace without opening .git.
@@ -102,6 +129,8 @@ class GrokBuild(CLI):
             temporary.write_text(json.dumps(payload), encoding='utf-8')
             os.replace(temporary, path)
         env = dict(self.env, CURSOR_CONFIG_DIR=str(root))
+        if sandboxed_shell and 'TMPDIR' not in self.env:
+            env['TMPDIR'] = str(self._sandboxed_shell_tmpdir(key))
         if self.credentials_file:
             from .grokbot import GrokBot
             # Reuse the officially stored key without copying it into Hub config.
