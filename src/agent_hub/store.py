@@ -12,6 +12,10 @@ from .models import HubError, TERMINAL, redact
 
 DEFAULT_BUSY_TIMEOUT_MS = max(0, int(os.environ.get('AGENT_HUB_SQLITE_BUSY_TIMEOUT_MS', '5000')))
 
+# States an execute() worker must still hold. verifying/reviewing are verification
+# rows owned by the review and verification workers, not task states.
+WORKER_HELD_STATES = frozenset({'running', 'waiting_for_user', 'cancelling'})
+
 
 class Store:
     def __init__(self, path):
@@ -593,6 +597,6 @@ class Store:
         return dict(events=events, next_seq=events[-1]['seq'] if events else 0, has_more=len(rows) > limit)
 
     def recover(self):
-        for task in self.list({'running', 'waiting_for_user', 'cancelling'}):
+        for task in self.list(WORKER_HELD_STATES):
             self.update(task['id'], workspace_quarantined=True)
             self.finish(task['id'], 'interrupted', {'error': '服务重启，执行状态无法确认；未自动重发'})

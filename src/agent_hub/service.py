@@ -10,7 +10,7 @@ import traceback
 from pathlib import Path
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
                      DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL, redact)
-from .store import Store
+from .store import WORKER_HELD_STATES, Store
 from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, task_isolation, workspace_key
 from .verification import Verification, validate
@@ -25,6 +25,37 @@ EXECUTION_LOST_GRACE_SECONDS = 5.0
 DEFAULT_STALL_WARN_SECONDS = 600.0
 DIAGNOSTICS_LIMIT = 8192
 EXECUTION_LOST_ERROR = '执行线程已丢失，任务未得到确认的结果；工作区状态不确定'
+
+
+def _utf8_prefix(text, limit):
+    """Cut text to at most `limit` UTF-8 bytes without splitting a codepoint."""
+    raw = text.encode('utf-8')
+    if len(raw) <= limit:
+        return text
+    raw = raw[:max(limit, 0)]
+    while raw:
+        try:
+            return raw.decode('utf-8')
+        except UnicodeDecodeError:
+            raw = raw[:-1]
+    return ''
+
+
+def _bound_diagnostics(parts, limit):
+    """Keep the innermost frames whose redacted UTF-8 fits in `limit` bytes."""
+    kept = []
+    used = 0
+    for part in reversed(parts):
+        redacted = redact(part)
+        size = len(redacted.encode('utf-8'))
+        if used + size <= limit:
+            kept.append(redacted)
+            used += size
+            continue
+        if not kept:
+            kept.append(_utf8_prefix(redacted, limit - used))
+        break
+    return ''.join(reversed(kept))
 
 
 def _positive_seconds(value, label):
@@ -911,10 +942,18 @@ class Service:
     def _dispatch_tasks(self):
         """Start queued tasks within global, per-agent and per-workspace limits."""
         with self.lock:
-            self._watch_executions()
+            try:
+                self._watch_executions()
+                # In-flight rows whose runner already left `active` still occupy
+                # the workspace until isolation is durable. A failed scan cannot
+                # prove that set, so this round starts nothing.
+                pending_isolation = self._workspaces_pending_isolation()
+            except Exception:
+                logging.getLogger(__name__).exception('任务看门狗扫描失败，本轮暂停派发新任务')
+                return
             from collections import Counter
             used_agents = Counter(a['agent'] for a in self.active.values())
-            used_workspaces = {a['workspace'] for a in self.active.values()}
+            used_workspaces = {a['workspace'] for a in self.active.values()} | pending_isolation
             queued = self.store.list({'queued'}) if len(self.active) < self.concurrency else []
             # Skip quarantine lookup when idle or concurrency is already full.
             quarantined = set()
@@ -1057,7 +1096,8 @@ class Service:
                 with self.lock:
                     try:
                         self._quarantine_uncertain_workspace(task, state, evidence)
-                        self.store.finish(task['id'], state, evidence)
+                        if self.store.finish(task['id'], state, evidence):
+                            self._notify_review_parent(task)
                     finally:
                         self._release_execution_slot(task)
             except Exception:
@@ -1068,8 +1108,6 @@ class Service:
     def _release_execution_slot(self, task):
         with self.lock:
             if self.active.pop(task['id'], None) is not None:
-                if isinstance(task.get('review_of'), dict) and task['review_of'].get('task_id'):
-                    self.review_pending.add(task['review_of']['task_id'])
                 self.scheduler_wakeup.set()
             try:
                 terminal = self.store.get(task['id'])['state'] in TERMINAL
@@ -1083,12 +1121,12 @@ class Service:
         self._stall_warned_at.pop(task_id, None)
 
     def _watch_executions(self):
-        """Caller holds self.lock. Lost runners fail closed; silence only warns."""
-        try:
-            running = self.store.list({'running'})
-        except Exception:
-            logging.getLogger(__name__).exception('任务看门狗无法读取运行中任务')
-            return
+        """Caller holds self.lock. Lost runners fail closed; silence only warns.
+
+        Listing in-flight tasks is part of the scan: a failure propagates so
+        the dispatcher starts nothing this round.
+        """
+        running = self.store.list(WORKER_HELD_STATES)
         seen = set()
         for task in running:
             seen.add(task['id'])
@@ -1114,7 +1152,7 @@ class Service:
         if current['state'] in TERMINAL:
             self._release_execution_slot(current)
             return
-        if current['state'] != 'running':
+        if current['state'] not in WORKER_HELD_STATES:
             return
         active = self.active.get(task_id)
         if active is not None:
@@ -1152,13 +1190,49 @@ class Service:
 
     def _fail_execution_lost(self, task, thread):
         evidence = {'error_code': 'EXECUTION_LOST', 'error': EXECUTION_LOST_ERROR}
-        self.store.event(task['id'], 'execution_lost', {
-            'error_code': 'EXECUTION_LOST',
-            'diagnostics': self._thread_diagnostics(thread),
-        })
+        try:
+            self.store.event(task['id'], 'execution_lost', {
+                'error_code': 'EXECUTION_LOST',
+                'diagnostics': self._thread_diagnostics(thread),
+            })
+        except Exception:
+            logging.getLogger(__name__).exception('无法记录执行丢失事件：%s', task.get('id'))
         self._quarantine_uncertain_workspace(task, 'failed', evidence)
-        self.store.finish(task['id'], 'failed', evidence)
+        if self.store.finish(task['id'], 'failed', evidence):
+            self._notify_review_parent(task)
         self._release_execution_slot(task)
+
+    def _notify_review_parent(self, task):
+        """Wake the parent review after this subtask's terminal state has committed.
+
+        Idempotent and independent of whether the execution slot is still active.
+        Caller holds self.lock. Must not run before the terminal write commits.
+        """
+        origin = task.get('review_of')
+        if not isinstance(origin, dict):
+            return
+        parent_id = origin.get('task_id')
+        if not parent_id:
+            return
+        self.review_pending.add(parent_id)
+        self.scheduler_wakeup.set()
+
+    def _isolation_workspace(self, task):
+        """Workspace used for occupancy and quarantine. Planned edit_worktree path, never the source checkout."""
+        return self.workspaces.planned_workspace(task, isolation=self._resolved_task_isolation(task))
+
+    def _workspaces_pending_isolation(self):
+        """Workspaces of in-flight tasks whose runner is already gone.
+
+        Held until isolation is persisted. Tasks still in `active` are counted
+        from that map by the dispatcher.
+        """
+        held = set()
+        for task in self.store.list(WORKER_HELD_STATES):
+            if task['id'] in self.active:
+                continue
+            held.add(workspace_key(self._isolation_workspace(task)))
+        return held
 
     def _warn_if_stalled(self, task, thread):
         progress_at = self._latest_progress_at(task)
@@ -1206,16 +1280,13 @@ class Service:
         return mtimes
 
     def _thread_diagnostics(self, thread):
-        text = '无活动线程'
         ident = getattr(thread, 'ident', None) if thread is not None else None
         if ident is not None and self._thread_alive(thread):
             frame = sys._current_frames().get(ident)
             if frame is not None:
-                text = ''.join(traceback.format_stack(frame))
-        text = redact(text)
-        if len(text) > DIAGNOSTICS_LIMIT:
-            text = text[:DIAGNOSTICS_LIMIT]
-        return text
+                text = _bound_diagnostics(traceback.format_stack(frame), DIAGNOSTICS_LIMIT)
+                return text or '无活动线程'
+        return _utf8_prefix(redact('无活动线程'), DIAGNOSTICS_LIMIT)
 
     def _recover_workspace_lineage(self, task):
         """Recover missing workspace_gitdir/workspace_commondir/workspace_branch from ancestor chain."""
@@ -1277,7 +1348,7 @@ class Service:
             self._mark_workspace_quarantined(task)
 
     def _mark_workspace_quarantined(self, task):
-        self.store.update(task['id'], workspace=task.get('workspace') or task['cwd'],
+        self.store.update(task['id'], workspace=self._isolation_workspace(task),
                           workspace_quarantined=True)
 
     def _quarantine_changed_refs(self, task, result):
@@ -1548,7 +1619,8 @@ class Service:
                 task_fields['ref_integrity'] = self.store.safe(ref_summary)
             if task_fields:
                 self.store.update(ident, **task_fields)
-            self.store.finish(ident, state, stored_result)
+            if self.store.finish(ident, state, stored_result):
+                self._notify_review_parent(task)
             try:
                 self.verification.track(self.store.get(ident))
                 self.verification.ensure(self.store.get(ident))

@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 from agent_hub.models import HubError
 from agent_hub.service import DIAGNOSTICS_LIMIT, Service
+from agent_hub.store import WORKER_HELD_STATES
+from agent_hub.workspaces import workspace_key
 from hub_fixtures import Fake, PausedServiceTestCase, with_work_item
 
 
@@ -78,6 +80,53 @@ class WatchdogServiceTests(unittest.TestCase):
             self.assertNotEqual((done.get('result') or {}).get('error_code'), 'EXECUTION_LOST')
         finally:
             threading.excepthook = hook
+
+    def test_lost_before_workspace_persist_quarantines_planned_path(self):
+        repo = self.root / 'repo'
+        repo.mkdir()
+        lost = {}
+        original_prepare = self.service.workspaces.prepare
+        original_update = self.service.store.update
+
+        def prepare(task):
+            if task.get('mode') == 'edit_worktree':
+                path = self.service.workspaces.planned_workspace(task)
+                lost['id'] = task['id']
+                lost['path'] = path
+                return {'workspace': path, 'baseline': 'b', 'workspace_branch': 'hub/x'}
+            return original_prepare(task)
+
+        def update(task_id, **fields):
+            if task_id == lost.get('id') and fields.get('workspace') and not fields.get('workspace_quarantined'):
+                raise WorkerAbort(1)
+            return original_update(task_id, **fields)
+
+        self.service.workspaces.prepare = prepare
+        self.service.store.update = update
+        hook = threading.excepthook
+
+        def quiet(args):
+            if isinstance(args.exc_value, WorkerAbort):
+                return
+            hook(args)
+        threading.excepthook = quiet
+        try:
+            task = self.submit(request_id='lost-wt', cwd=str(repo), mode='edit_worktree')
+            current = self.wait_state(task['id'], {'failed'})
+            self.assertEqual(current['state'], 'failed')
+            self.assertEqual(current['result']['error_code'], 'EXECUTION_LOST')
+            self.assertTrue(current['workspace_quarantined'])
+            self.assertEqual(workspace_key(current['workspace']), workspace_key(lost['path']))
+            self.assertNotEqual(workspace_key(current['workspace']), workspace_key(repo))
+            self.service.workspaces.prepare = original_prepare
+            self.service.store.update = original_update
+            follow = self.submit(request_id='healthy-same-repo', cwd=str(repo), mode='read_only')
+            done = self.wait_state(follow['id'], {'succeeded', 'failed', 'interrupted'})
+            self.assertEqual(done['state'], 'succeeded')
+        finally:
+            threading.excepthook = hook
+            self.service.workspaces.prepare = original_prepare
+            self.service.store.update = original_update
 
     def test_successful_task_is_not_lost(self):
         task = self.submit(request_id='ok')
@@ -241,6 +290,266 @@ class WatchdogInjectionTests(PausedServiceTestCase):
     def _stalled(self, task_id):
         return [event for event in self.service.store.events(task_id)['events'] if event['kind'] == 'stalled']
 
+    def _stop_scheduler(self):
+        self.service.stopping.set()
+        self.service.scheduler_wakeup.set()
+        self.service.thread.join(5)
+        self.assertFalse(self.service.thread.is_alive())
+
+    def _allow_dispatch(self):
+        self.service.concurrency = 5
+        self.service.per_agent_concurrency['fake'] = 5
+
+    def _age(self, task_id, seconds=60):
+        with self.service.store.connection(write=True) as db:
+            db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - seconds, task_id))
+
+    def _arm_same_workspace_pair(self, lost_request, queued_request):
+        self._stop_scheduler()
+        self._allow_dispatch()
+        started = []
+        self.service.adapters['fake'].run = lambda task, cancel, event: started.append(task['id']) or {'answer': 'x'}
+        lost = self.service.store.create(lost_request, self.spec())
+        self.service.store.update(lost['id'], state='running')
+        self._age(lost['id'])
+        queued = self.service.store.create(queued_request, self.spec())
+        return lost, queued, started
+
+    def test_scan_failure_pauses_dispatch_of_same_workspace(self):
+        lost, queued, started = self._arm_same_workspace_pair('lost-scan', 'queued-scan')
+        original = self.service.store.list
+
+        def flaky(states=None):
+            if states == WORKER_HELD_STATES:
+                raise RuntimeError('injected scan failure')
+            return original(states)
+
+        with self.assertLogs('agent_hub.service', level='ERROR') as logs:
+            with patch.object(self.service.store, 'list', flaky):
+                self.service._dispatch_tasks()
+        self.assertTrue(any('暂停派发' in line for line in logs.output))
+        self.assertEqual(self.service.store.get(lost['id'])['state'], 'running')
+        self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+        self.assertNotIn(queued['id'], self.service.active)
+        self.assertEqual(started, [])
+        self.service._dispatch_tasks()
+        self.assertEqual(self.service.store.get(lost['id'])['state'], 'failed')
+        self.assertEqual(self.service.store.get(lost['id'])['result']['error_code'], 'EXECUTION_LOST')
+        self.assertTrue(self.service.store.get(lost['id'])['workspace_quarantined'])
+        self.assertNotEqual(self.service.store.get(queued['id'])['state'], 'running')
+        self.assertNotIn(queued['id'], self.service.active)
+        self.assertEqual(started, [])
+
+    def test_event_failure_still_quarantines_before_same_workspace_starts(self):
+        lost, queued, started = self._arm_same_workspace_pair('lost-event', 'queued-event')
+        original_event = self.service.store.event
+
+        def event(task_id, kind, data):
+            if kind == 'execution_lost':
+                self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+                self.assertNotIn(queued['id'], self.service.active)
+                raise RuntimeError('injected event failure')
+            return original_event(task_id, kind, data)
+
+        with patch.object(self.service.store, 'event', event):
+            self.service._dispatch_tasks()
+        current = self.service.store.get(lost['id'])
+        self.assertEqual(current['state'], 'failed')
+        self.assertEqual(current['result']['error_code'], 'EXECUTION_LOST')
+        self.assertTrue(current['workspace_quarantined'])
+        self.assertEqual([item for item in self.service.store.events(lost['id'])['events']
+                          if item['kind'] == 'execution_lost'], [])
+        self.assertNotEqual(self.service.store.get(queued['id'])['state'], 'running')
+        self.assertNotIn(queued['id'], self.service.active)
+        self.assertEqual(started, [])
+
+    def test_quarantine_write_failure_holds_workspace_until_persisted(self):
+        lost, queued, started = self._arm_same_workspace_pair('lost-q', 'queued-q')
+        original_update = self.service.store.update
+
+        def update(task_id, **fields):
+            if fields.get('workspace_quarantined'):
+                self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+                self.assertNotIn(queued['id'], self.service.active)
+                raise RuntimeError('injected quarantine failure')
+            return original_update(task_id, **fields)
+
+        with patch.object(self.service.store, 'update', update):
+            self.service._dispatch_tasks()
+            self.assertEqual(self.service.store.get(lost['id'])['state'], 'running')
+            self.assertFalse(self.service.store.get(lost['id']).get('workspace_quarantined'))
+            self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+            self.service._dispatch_tasks()
+            self.assertEqual(self.service.store.get(lost['id'])['state'], 'running')
+            self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+            self.assertEqual(started, [])
+        self.service._dispatch_tasks()
+        self.assertEqual(self.service.store.get(lost['id'])['state'], 'failed')
+        self.assertTrue(self.service.store.get(lost['id'])['workspace_quarantined'])
+        self.assertNotEqual(self.service.store.get(queued['id'])['state'], 'running')
+        self.assertNotIn(queued['id'], self.service.active)
+        self.assertEqual(started, [])
+
+    def test_cancelling_and_waiting_threads_are_reaped_only_when_lost(self):
+        release = threading.Event()
+
+        def park():
+            release.wait(5)
+        live = threading.Thread(target=park, daemon=True)
+        live.start()
+        try:
+            with self.service.lock:
+                cancelling = self.service.store.create('cancel-lost', self.spec())
+                self.service.store.update(cancelling['id'], state='cancelling')
+                self._age(cancelling['id'])
+                dead = threading.Thread(target=lambda: None)
+                dead.start()
+                dead.join()
+                self.service.active[cancelling['id']] = dict(
+                    agent='fake', workspace=str(self.root), cancel=threading.Event(),
+                    thread=dead, launched_at=time.monotonic() - 30)
+                self.service._watch_executions()
+                current = self.service.store.get(cancelling['id'])
+                self.assertEqual(current['state'], 'failed')
+                self.assertEqual(current['result']['error_code'], 'EXECUTION_LOST')
+                self.assertTrue(current['workspace_quarantined'])
+
+                waiting_lost = self.service.store.create('wait-lost', self.spec())
+                self.service.store.update(waiting_lost['id'], state='waiting_for_user')
+                self._age(waiting_lost['id'])
+                self.service._watch_executions()
+                current = self.service.store.get(waiting_lost['id'])
+                self.assertEqual(current['state'], 'failed')
+                self.assertEqual(current['result']['error_code'], 'EXECUTION_LOST')
+                self.assertTrue(current['workspace_quarantined'])
+
+                fresh = self.service.store.create('wait-grace', self.spec())
+                self.service.store.update(fresh['id'], state='waiting_for_user')
+                self.service._watch_executions()
+                fresh_now = self.service.store.get(fresh['id'])
+                self.assertEqual(fresh_now['state'], 'waiting_for_user')
+                self.assertFalse(fresh_now.get('workspace_quarantined'))
+
+                living = self.service.store.create('wait-live', self.spec())
+                self.service.store.update(living['id'], state='waiting_for_user')
+                self._age(living['id'])
+                self.service.active[living['id']] = dict(
+                    agent='fake', workspace=str(self.root / 'live-wait'), cancel=threading.Event(),
+                    thread=live, launched_at=time.monotonic() - 30)
+                self.service._watch_executions()
+                self.service._watch_executions()
+                current = self.service.store.get(living['id'])
+                self.assertEqual(current['state'], 'waiting_for_user')
+                self.assertFalse(current.get('workspace_quarantined'))
+                kinds = {event['kind'] for event in self.service.store.events(living['id'])['events']}
+                self.assertNotIn('execution_lost', kinds)
+                self.service.active.pop(living['id'], None)
+        finally:
+            release.set()
+            live.join(2)
+
+    def test_review_parent_is_woken_after_execution_lost_commits(self):
+        self._stop_scheduler()
+        run = 'rev-lost'
+        parent = self.service.store.create('parent-rev', dict(
+            agent='fake', prompt='p', cwd=str(self.root), workspace=str(self.root),
+            mode='read_only', timeout_seconds=1800,
+            acceptance={'criteria': [{'id': 'quality', 'kind': 'content_review', 'description': '必须通过'}],
+                        'review': {'agent': 'fake', 'timeout_seconds': 60}}))
+        self.service.store.finish(parent['id'], 'succeeded', {'answer': 'ok'})
+        reviewer = self.service.store.create('auto-review:' + run, dict(
+            agent='fake', prompt='review', cwd=str(self.root), workspace=str(self.root / 'review-ws'),
+            mode='text_only', timeout_seconds=60,
+            review_of={'task_id': parent['id'], 'review_run_id': run, 'verification_run_id': run}))
+        self.service.store.update(reviewer['id'], state='running')
+        self._age(reviewer['id'])
+        data = {
+            'checks': [{'criterion_id': 'quality', 'outcome': 'inconclusive',
+                        'reason': '等待审核', 'review_deferred': True}],
+            'verification_run_id': run,
+            'review': {
+                'state': 'running', 'review_run_id': run, 'verification_run_id': run,
+                'agent': 'fake', 'timeout_seconds': 60, 'controller_epoch': None,
+                'task_id': reviewer['id'],
+            },
+        }
+        with self.service.store.connection(write=True) as db:
+            db.execute('INSERT INTO verifications(task_id,state,data) VALUES (?,?,?)',
+                       (parent['id'], 'reviewing', json.dumps(data)))
+        with self.service.lock:
+            self.service.active[reviewer['id']] = dict(
+                agent='fake', workspace=str(self.root / 'review-ws'), cancel=threading.Event(),
+                thread=threading.Thread(target=lambda: None), launched_at=time.monotonic())
+            self.service._release_execution_slot(self.service.store.get(reviewer['id']))
+        self.assertNotIn(parent['id'], self.service.review_pending)
+        self.assertEqual(self.service.store.get(reviewer['id'])['state'], 'running')
+        self.service.review_pending.add(parent['id'])
+        saw = threading.Event()
+        done = threading.Event()
+        original = self.service.store.by_request
+        phase = {'arm': True}
+
+        def by_request(request_id):
+            task = original(request_id)
+            if phase['arm'] and task and task['id'] == reviewer['id'] and task['state'] == 'running':
+                phase['arm'] = False
+                saw.set()
+                self.assertTrue(done.wait(5), 'watchdog did not publish the lost terminal state')
+                self.assertEqual(original(request_id)['state'], 'failed')
+                return task
+            return task
+
+        self.service.store.by_request = by_request
+        errors = []
+
+        def run_parent():
+            try:
+                self.service.verify(parent['id'], review_only=True)
+            except Exception as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=run_parent)
+        thread.start()
+        self.assertTrue(saw.wait(5), 'parent review did not observe the running subtask')
+        self.assertNotIn(parent['id'], self.service.review_pending)
+        with self.service.lock:
+            self.service._watch_executions()
+        self.assertEqual(self.service.store.get(reviewer['id'])['result']['error_code'], 'EXECUTION_LOST')
+        self.assertIn(parent['id'], self.service.review_pending)
+        done.set()
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        summary = self.service.verification.summary(self.service.store.get(parent['id']), infer=False)
+        self.assertEqual(summary['state'], 'reviewing')
+        self.assertIn(parent['id'], self.service.review_pending)
+        self.service.store.by_request = original
+        self.service.verify(parent['id'], review_only=True)
+        summary = self.service.verification.summary(self.service.store.get(parent['id']), infer=False)
+        self.assertNotEqual(summary['state'], 'reviewing')
+        self.assertEqual(summary['review']['state'], 'unavailable')
+        self.assertIn('failed', summary['review']['reason'])
+        self.assertIn('EXECUTION_LOST', summary['review']['reason'])
+
+    def test_diagnostics_keep_innermost_frames_within_utf8_bytes(self):
+        current = threading.current_thread()
+        outer = 'OUTER-FRAME\n' * 2000
+        inner = 'INNER-NECESSARY\n'
+        with patch('agent_hub.service.traceback.format_stack', return_value=[outer, inner]):
+            text = self.service._thread_diagnostics(current)
+        self.assertLessEqual(len(text.encode('utf-8')), DIAGNOSTICS_LIMIT)
+        self.assertIn('INNER-NECESSARY', text)
+        self.assertNotIn('OUTER-FRAME', text)
+        blob = '栈' * 4000
+        self.assertGreater(len(blob.encode('utf-8')), DIAGNOSTICS_LIMIT)
+        self.assertNotEqual(DIAGNOSTICS_LIMIT % 3, 0)
+        with patch('agent_hub.service.traceback.format_stack', return_value=[blob]):
+            clipped = self.service._thread_diagnostics(current)
+        raw = clipped.encode('utf-8')
+        self.assertLessEqual(len(raw), DIAGNOSTICS_LIMIT)
+        self.assertEqual(len(raw), DIAGNOSTICS_LIMIT - (DIAGNOSTICS_LIMIT % 3))
+        self.assertTrue(clipped.endswith('栈'))
+
 
 class WatchdogConfigTests(unittest.TestCase):
     def test_invalid_stall_warn_seconds_rejects_startup(self):
@@ -267,3 +576,28 @@ class WatchdogConfigTests(unittest.TestCase):
         self.addCleanup(service.close)
         self.assertEqual(service._stall_threshold({'agent': 'fake'}), 42.5)
         self.assertEqual(service.stall_warn_default, 600.0)
+
+    def test_executor_stall_warn_overrides_top_level(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / 'config.json').write_text(json.dumps({
+            'stall_warn_seconds': 80,
+            'agents': {'fake': {'stall_warn_seconds': 15}},
+        }), encoding='utf-8')
+        service = Service(root, {'fake': Fake()})
+        self.addCleanup(service.close)
+        self.assertEqual(service.stall_warn_default, 80.0)
+        self.assertEqual(service._stall_threshold({'agent': 'fake'}), 15.0)
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        root = Path(other.name)
+        (root / 'config.json').write_text(json.dumps({
+            'stall_warn_seconds': {'fake': 100, 'other': 7},
+            'agents': {'fake': {'stall_warn_seconds': 12.5}},
+        }), encoding='utf-8')
+        service = Service(root, {'fake': Fake()})
+        self.addCleanup(service.close)
+        self.assertEqual(service.stall_warn_default, 600.0)
+        self.assertEqual(service._stall_threshold({'agent': 'fake'}), 12.5)
+        self.assertEqual(service._stall_threshold({'agent': 'other'}), 7.0)
