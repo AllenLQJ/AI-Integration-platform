@@ -56,26 +56,40 @@ and verifies every canonical skill file in the wheel.
 
 ## Workspace Git Hardening
 
-All Hub git invocations outside the executor sandbox (`workspaces.py` and `prune.py`)
-route through a shared hardened helper (`run_safe_git` / `popen_safe_git`):
+All Hub git invocations outside the executor sandbox (`workspaces.py`, `prune.py`,
+`adapters/antigravity.py`, and `adapters/grok_build.py`) route through a shared hardened
+helper (`run_safe_git` / `popen_safe_git`):
 
-- **Safe config and isolated environment**: Every call injects `-c core.fsmonitor=false`,
-  `-c core.hooksPath=<os.devnull>`, `-c core.pager=cat`, `-c diff.external=`,
+- **Safe config, filter neutralization, and isolated environment**: Every call injects
+  `-c core.fsmonitor=false`, `-c core.hooksPath=<os.devnull>`,
+  `-c core.attributesFile=<os.devnull>`, `-c core.pager=cat`, `-c diff.external=`,
   `-c core.sshCommand=false`, `-c core.askPass=`, `-c credential.helper=`, and adds
-  `--no-ext-diff --no-textconv` on `diff` commands. Inherited `GIT_*` environment
-  variables are stripped, and `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=<os.devnull>`,
-  and `GIT_TERMINAL_PROMPT=0` are forced.
+  `--no-ext-diff --no-textconv` on `diff` commands. For non-`config` commands, Hub first
+  reads `git config --name-only --null --get-regexp '^filter\.'` safely and appends
+  `-c filter.<name>.clean= -c filter.<name>.smudge= -c filter.<name>.process= -c filter.<name>.required=false`
+  for every configured filter driver (verified on git 2.50.1 to prevent clean/smudge/process
+  execution). Inherited `GIT_*` environment variables are stripped, and
+  `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=<os.devnull>`, and `GIT_TERMINAL_PROMPT=0`
+  are forced.
 - **Worktree pointer verification**: `prepare()` records the expected `workspace_gitdir`
-  (`<main common dir>/worktrees/<name>`) and `workspace_commondir`. Before running git
-  against a task worktree (`artifacts()`, resumed `prepare()`, `prune`), Hub validates
-  that `<workspace>/.git`, `<gitdir>/commondir`, and `<gitdir>/gitdir` are regular files
-  matching the recorded gitdir and main common dir. Because git ignores
-  `-c extensions.worktreeConfig=false` once enabled in the shared repo config, Hub
-  refuses any `config.worktree` (or `config`) file inside the worktree gitdir. Any
-  mismatch aborts before invoking git with `WORKSPACE_GIT_TAMPERED`, emits a `system`
-  event, and quarantines the workspace (`workspace_quarantined=True`).
+  (`<main common dir>/worktrees/<name>`) and `workspace_commondir`. Pointer files (`.git`,
+  `<gitdir>/commondir`, `<gitdir>/gitdir`) are parsed with strict git-consistent byte
+  semantics: only a single trailing LF/CRLF is stripped, `.git` must start with `gitdir: `,
+  and any NUL byte, non-UTF-8, extra line, or leading/trailing whitespace ambiguity is
+  rejected with `WORKSPACE_GIT_TAMPERED`. Hub also refuses any `config.worktree` (or
+  `config`) file inside the worktree gitdir. Any mismatch aborts before invoking git,
+  emits a `system` event, and quarantines the workspace (`workspace_quarantined=True`).
+- **Finalize ordering and prune protection**: When executor stop state is uncertain
+  (`local_process_stopped=False`, unconfirmed remote cancel, `interrupted`, or
+  `delivery_unknown`), Hub quarantines the workspace without reading the workspace or
+  running git, skipping artifact collection and ref comparison. `prune.plan()` skips
+  quarantined task groups; `prune.apply()` re-verifies each worktree against its expected
+  `workspace_gitdir` before deletion and persists `workspace_quarantined=True` on mismatch.
 - **Branch ref integrity**: `prepare()` snapshots `refs/heads/*` (including packed refs)
-  via hardened `git for-each-ref`, and task finalization compares against an end snapshot.
-  Changes outside the task's own `hub/<task_id>` (or inherited worktree branch) are
-  reported in `result['ref_integrity'] = {'changed': [...]}` and a `system` event without
-  auto-rollback.
+  via hardened `git for-each-ref`, and finalization compares against an end snapshot once
+  the writer is confirmed stopped. Legacy tasks missing `workspace_branch`/`workspace_gitdir`
+  recover them from the `parent_id` lineage or the `hub/<creator_task_id>` naming rule;
+  if unrecoverable, ref integrity is marked `not_checked` without false positives. Changes
+  outside the task's own branch are reported in `result['ref_integrity']` and a `system`
+  event on a report-only basis (no blame, no auto-rollback; concurrent task branches or
+  controller merges also appear in the diff).

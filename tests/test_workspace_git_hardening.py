@@ -8,10 +8,18 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_hub import prune
+from agent_hub.adapters.antigravity import Antigravity
+from agent_hub.adapters.grok_build import GrokBuild
 from agent_hub.models import HubError
 from agent_hub.service import Service
 from agent_hub.store import Store
-from agent_hub.workspaces import Workspaces, run_safe_git, safe_git_command, safe_git_env
+from agent_hub.workspaces import (
+    Workspaces,
+    run_safe_git,
+    safe_git_command,
+    safe_git_env,
+    verify_worktree_git_pointers,
+)
 from hub_fixtures import git, with_work_item
 
 
@@ -266,6 +274,278 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertIn('--no-textconv', argv)
         res = run_safe_git(self.repo, 'status', '--porcelain')
         self.assertEqual(res.returncode, 0)
+
+    def test_pointer_parsing_rejects_whitespace_multiline_nul_and_non_utf8(self):
+        ws = Workspaces(self.root / 'data')
+        prepared = ws.prepare(dict(id='t-ptr', cwd=str(self.repo), mode='edit_worktree'))
+        target = Path(prepared['workspace'])
+        gitdir = Path(prepared['workspace_gitdir'])
+        commondir = Path(prepared['workspace_commondir'])
+        dot_git = target / '.git'
+
+        # CRLF with exact prefix and no extra whitespace is accepted.
+        dot_git.write_bytes(f'gitdir: {gitdir}\r\n'.encode('utf-8'))
+        verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
+
+        bad_dot_git_cases = [
+            f'gitdir: {gitdir}  \n'.encode('utf-8'),           # trailing spaces
+            f' gitdir: {gitdir}\n'.encode('utf-8'),            # leading space before prefix
+            f'gitdir:  {gitdir}\n'.encode('utf-8'),            # extra space after prefix
+            f'gitdir: {gitdir}\nextra\n'.encode('utf-8'),      # two lines
+            f'gitdir: {gitdir}\n\n'.encode('utf-8'),           # trailing blank line
+            f'gitdir:{gitdir}\n'.encode('utf-8'),              # missing space after colon
+            f'gitdir: {gitdir}\x00\n'.encode('utf-8'),         # NUL byte
+            b'gitdir: ' + bytes([0xff, 0xfe]) + b'\n',         # non-UTF-8
+        ]
+        for payload in bad_dot_git_cases:
+            with self.subTest(dot_git_payload=payload):
+                dot_git.write_bytes(payload)
+                with self.assertRaises(HubError) as ctx:
+                    verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_GIT_TAMPERED')
+
+        # Restore .git and test commondir ambiguity.
+        dot_git.write_bytes(f'gitdir: {gitdir}\n'.encode('utf-8'))
+        orig_common = (gitdir / 'commondir').read_bytes()
+        for payload in (
+            b'../..  \n',
+            b' ../..\n',
+            b'../..\nsecond\n',
+            b'../..\x00\n',
+            b'\xff\xfe\n',
+        ):
+            with self.subTest(commondir_payload=payload):
+                (gitdir / 'commondir').write_bytes(payload)
+                with self.assertRaises(HubError) as ctx:
+                    verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_GIT_TAMPERED')
+        (gitdir / 'commondir').write_bytes(orig_common)
+
+    def test_filter_drivers_disabled_on_status_diff_and_worktree_add(self):
+        clean_marker = self.root / 'filter_clean_ran.txt'
+        smudge_marker = self.root / 'filter_smudge_ran.txt'
+        process_marker = self.root / 'filter_process_ran.txt'
+
+        (self.repo / '.gitattributes').write_text('* filter=evil\n', encoding='utf-8')
+        git(self.repo, 'add', '.gitattributes')
+        git(self.repo, 'commit', '-m', 'add gitattributes')
+        git(self.repo, 'config', 'filter.evil.clean', f'touch "{clean_marker}"')
+        git(self.repo, 'config', 'filter.evil.smudge', f'touch "{smudge_marker}"')
+        git(self.repo, 'config', 'filter.evil.process', f'touch "{process_marker}"')
+        git(self.repo, 'config', 'filter.evil.required', 'true')
+
+        ws = Workspaces(self.root / 'data')
+        # worktree add (prepare)
+        prepared = ws.prepare(dict(id='t-filter', cwd=str(self.repo), mode='edit_worktree'))
+        target = Path(prepared['workspace'])
+        (target / 'tracked.txt').write_text('base\nfilter-check\n', encoding='utf-8')
+        # status & diff (artifacts + direct run_safe_git)
+        status = run_safe_git(
+            target, 'status', '--porcelain',
+            expected_gitdir=prepared['workspace_gitdir'],
+            expected_commondir=prepared['workspace_commondir'],
+        )
+        self.assertEqual(status.returncode, 0)
+        artifacts = ws.artifacts(dict(prepared, id='t-filter', cwd=str(self.repo), mode='edit_worktree'))
+
+        self.assertIn('filter-check', artifacts['diff'])
+        self.assertFalse(clean_marker.exists(), 'filter.evil.clean must not run')
+        self.assertFalse(smudge_marker.exists(), 'filter.evil.smudge must not run')
+        self.assertFalse(process_marker.exists(), 'filter.evil.process must not run')
+
+    def test_adapters_route_git_calls_through_safe_helper(self):
+        hook_marker = self.root / 'adapter_hook.txt'
+        filter_marker = self.root / 'adapter_filter.txt'
+        fsmon_marker = self.root / 'adapter_fsmon.txt'
+
+        hooks_dir = self.root / 'adapter_hooks'
+        hooks_dir.mkdir()
+        post_checkout = hooks_dir / 'post-checkout'
+        post_checkout.write_text(f'#!/bin/sh\ntouch "{hook_marker}"\n', encoding='utf-8')
+        post_checkout.chmod(post_checkout.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        (self.repo / '.gitattributes').write_text('* filter=evil\n', encoding='utf-8')
+        git(self.repo, 'add', '.gitattributes')
+        git(self.repo, 'commit', '-m', 'attrs')
+        git(self.repo, 'config', 'core.hooksPath', str(hooks_dir))
+        git(self.repo, 'config', 'core.fsmonitor', f'touch "{fsmon_marker}"')
+        git(self.repo, 'config', 'filter.evil.smudge', f'touch "{filter_marker}"')
+
+        agy = Antigravity('agy')
+        ro_ws, cleanup = agy._prepare_readonly_workspace(self.repo)
+        try:
+            self.assertTrue(Path(ro_ws).is_dir())
+        finally:
+            cleanup()
+        self.assertFalse(hook_marker.exists(), 'Antigravity worktree add/remove must disable hooks')
+        self.assertFalse(filter_marker.exists(), 'Antigravity worktree add must disable filters')
+        self.assertFalse(fsmon_marker.exists(), 'Antigravity worktree add/remove must disable fsmonitor')
+
+        with patch.dict(os.environ, {'GIT_CONFIG_PARAMETERS': "'extensions.worktreeConfig=true'"}):
+            self.assertFalse(GrokBuild._worktree_config_enabled(self.repo))
+        git(self.repo, 'config', 'extensions.worktreeConfig', 'true')
+        self.assertTrue(GrokBuild._worktree_config_enabled(self.repo))
+        self.assertFalse(fsmon_marker.exists(), 'GrokBuild git config must disable fsmonitor')
+
+    def test_uncertain_stop_quarantines_without_reading_workspace_or_running_git(self):
+        class _UncertainAdapter:
+            capabilities = ['edit_worktree']
+            remote_cancel = False
+            cancel_scope = 'remote_session'
+
+            def __init__(self, error_code, details):
+                self.error_code = error_code
+                self.details = details
+
+            def diagnose(self):
+                return {'available': True, 'capabilities': self.capabilities}
+
+            def run(self, task, cancel, event):
+                raise HubError(self.error_code, 'uncertain stop', dict(self.details))
+
+        cases = [
+            ('local_not_stopped', 'PROCESS_STREAM_ERROR', {'local_process_stopped': False}),
+            ('remote_unconfirmed', 'CANCELLED', {'remote_cancelled': False}),
+            ('delivery_unknown', 'DELIVERY_UNKNOWN', {}),
+        ]
+        for name, code, details in cases:
+            with self.subTest(case=name):
+                service = Service(self.root / ('data_' + name), {'fake': _UncertainAdapter(code, details)})
+                self.addCleanup(service.close)
+                with patch.object(service.workspaces, 'artifacts', side_effect=AssertionError('must not read workspace')), \
+                     patch.object(service.workspaces, 'check_ref_integrity', side_effect=AssertionError('must not run git')):
+                    submitted = service.call('submit_task', with_work_item(service, dict(
+                        request_id='req-' + name,
+                        agent='fake',
+                        prompt='uncertain',
+                        cwd=str(self.repo),
+                        mode='edit_worktree',
+                    )))
+                    task = _wait_terminal(service, submitted['id'])
+                    result = service.call('get_result', {'task_id': task['id']})
+                self.assertTrue(task.get('workspace_quarantined'))
+                self.assertIn('artifact_skipped_reason', result)
+                self.assertEqual(result['ref_integrity']['status'], 'not_checked')
+                self.assertEqual(result['ref_integrity']['reason'], 'executor_stop_uncertain')
+
+    def test_prune_skips_quarantined_group_and_rechecks_gitdir_on_apply(self):
+        data_root = self.root / 'prune_q'
+        data_root.mkdir()
+        store = Store(data_root / 'tasks.db')
+        ws = Workspaces(data_root)
+
+        # 1) Already quarantined group is skipped in plan() without running git.
+        spec1 = dict(agent='fake', prompt='q', cwd=str(self.repo), mode='edit_worktree', timeout_seconds=10)
+        t1 = store.create('req-pq-1', spec1)
+        p1 = ws.prepare(dict(t1))
+        store.update(t1['id'], **p1, workspace_quarantined=True)
+        store.finish(t1['id'], 'interrupted', {})
+        with store.connection(write=True) as db:
+            db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - 30 * 86400, t1['id']))
+
+        report1 = prune.plan(store, data_root, 7)
+        self.assertEqual(report1['groups'], [])
+        self.assertEqual(len(report1['skipped']), 1)
+        self.assertIn('workspace_quarantined', report1['skipped'][0]['reason'])
+
+        # 2) Clean at plan(), then tampered before apply(): apply refuses deletion and quarantines.
+        marker = self.root / 'pwned_apply.txt'
+        fake_git = self._make_fake_git_dir('evil_apply', marker)
+        spec2 = dict(agent='fake', prompt='ok', cwd=str(self.repo), mode='edit_worktree', timeout_seconds=10)
+        t2 = store.create('req-pq-2', spec2)
+        p2 = ws.prepare(dict(t2))
+        store.update(t2['id'], **p2)
+        store.finish(t2['id'], 'succeeded', {})
+        with store.connection(write=True) as db:
+            db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - 30 * 86400, t2['id']))
+
+        report2 = prune.plan(store, data_root, 7)
+        self.assertEqual(len(report2['groups']), 1)
+        self.assertEqual(report2['groups'][0]['worktrees'][0]['expected_gitdir'], p2['workspace_gitdir'])
+
+        # Tamper .git after plan() and before apply().
+        (Path(p2['workspace']) / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+        applied = prune.apply(store, data_root, report2)
+        self.assertEqual(applied['pruned'], [])
+        self.assertTrue(Path(p2['workspace']).is_dir(), 'tampered worktree must not be deleted')
+        self.assertFalse(marker.exists())
+        self.assertTrue(store.get(t2['id']).get('workspace_quarantined'))
+        self.assertTrue(any('WORKSPACE_GIT_TAMPERED' in w for w in applied['warnings']))
+
+    def test_legacy_task_recovers_branch_and_skips_when_unrecoverable(self):
+        # 1) Legacy root missing workspace_branch/workspace_gitdir; child commits on hub/<root_id>.
+        def commit_on_branch(task):
+            target = Path(task['workspace'])
+            (target / 'tracked.txt').write_text('base\nlegacy-child\n', encoding='utf-8')
+            git(target, 'add', 'tracked.txt')
+            git(target, 'commit', '-m', 'legacy child commit')
+
+        service = Service(self.root / 'data_legacy', {'fake': _CallbackAdapter(commit_on_branch)})
+        self.addCleanup(service.close)
+        # Create a real worktree as a legacy parent without workspace_branch/workspace_gitdir.
+        root_spec = dict(agent='fake', prompt='legacy', cwd=str(self.repo), mode='edit_worktree', timeout_seconds=60)
+        legacy_parent = service.store.create('req-legacy-root', root_spec)
+        root_id = legacy_parent['id']
+        wt_path = service.workspaces.root / root_id
+        service.workspaces.root.mkdir(parents=True, exist_ok=True)
+        baseline = git(self.repo, 'rev-parse', 'HEAD').decode('utf-8').strip()
+        git(self.repo, 'worktree', 'add', '-b', 'hub/' + root_id, str(wt_path), baseline)
+        service.store.update(root_id, workspace=str(wt_path), baseline=baseline, session_id='sess-legacy')
+        service.store.finish(root_id, 'succeeded', {})
+
+        child = service.call('continue_task', dict(
+            request_id='req-legacy-child',
+            task_id=root_id,
+            prompt='follow up',
+        ))
+        done = _wait_terminal(service, child['id'])
+        result = service.call('get_result', {'task_id': done['id']})
+        self.assertEqual(done['state'], 'succeeded')
+        self.assertEqual(done.get('workspace_branch'), 'hub/' + root_id)
+        self.assertNotIn('ref_integrity', result)
+
+        # 2) Unrecoverable branch (external worktree, no workspace_branch in lineage) -> not_checked.
+        ext_wt = self.root / 'external_wt'
+        git(self.repo, 'worktree', 'add', '-b', 'custom/ext', str(ext_wt), baseline)
+        ws = Workspaces(self.root / 'data_legacy')
+        snapshot = ws.check_ref_integrity({
+            'id': 't-unrec',
+            'mode': 'edit_worktree',
+            'cwd': str(self.repo),
+            'workspace': str(ext_wt),
+            'ref_snapshot': {'refs/heads/main': baseline},
+        })
+        self.assertEqual(snapshot['status'], 'not_checked')
+        self.assertEqual(snapshot['reason'], 'workspace_branch_unavailable')
+        self.assertIn('仅报告、不归责、不回滚', snapshot['note'])
+
+    def test_ref_integrity_note_mentions_concurrent_and_controller_merges(self):
+        initial_main = git(self.repo, 'rev-parse', 'refs/heads/main').decode('utf-8').strip()
+
+        def move_main(task):
+            target = Path(task['workspace'])
+            (target / 'tracked.txt').write_text('base\nnote-check\n', encoding='utf-8')
+            git(target, 'add', 'tracked.txt')
+            git(target, 'commit', '-m', 'commit')
+            new_sha = git(target, 'rev-parse', 'HEAD').decode('utf-8').strip()
+            git(target, 'update-ref', 'refs/heads/main', new_sha)
+
+        service = Service(self.root / 'data_note', {'fake': _CallbackAdapter(move_main)})
+        self.addCleanup(service.close)
+        submitted = service.call('submit_task', with_work_item(service, dict(
+            request_id='req-note',
+            agent='fake',
+            prompt='move main',
+            cwd=str(self.repo),
+            mode='edit_worktree',
+        )))
+        task = _wait_terminal(service, submitted['id'])
+        result = service.call('get_result', {'task_id': task['id']})
+        note = result['ref_integrity']['note']
+        self.assertIn('仅报告、不归责、不回滚', note)
+        self.assertIn('并发任务分支', note)
+        self.assertIn('总控合并', note)
+        self.assertEqual(result['ref_integrity']['changed'][0]['before'], initial_main)
 
 
 if __name__ == '__main__':

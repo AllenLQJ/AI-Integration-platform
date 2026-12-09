@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .base import CLI
 from ..models import HubError
+from ..workspaces import run_safe_git
 
 
 def _load_agy_env(path):
@@ -156,19 +157,19 @@ class Antigravity(CLI):
         git_dir = original / '.git'
         if git_dir.exists():
             try:
-                subprocess.run(
-                    ['git', 'worktree', 'add', '--detach', str(tmp), 'HEAD'],
-                    cwd=str(original), check=True, capture_output=True, text=True, timeout=60,
+                run_safe_git(
+                    original, 'worktree', 'add', '--detach', str(tmp), 'HEAD',
+                    timeout=60, check=True,
                 )
-            except (OSError, subprocess.SubprocessError) as error:
+            except (HubError, OSError, subprocess.SubprocessError) as error:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise HubError('INVALID_WORKSPACE', 'Antigravity read_only worktree failed: ' + str(error)) from None
 
             def cleanup():
-                subprocess.run(
-                    ['git', 'worktree', 'remove', '--force', str(tmp)],
-                    cwd=str(original), capture_output=True, text=True, timeout=60,
-                )
+                try:
+                    run_safe_git(original, 'worktree', 'remove', '--force', str(tmp), timeout=60)
+                except (HubError, OSError, subprocess.SubprocessError):
+                    pass
                 shutil.rmtree(tmp, ignore_errors=True)
             return str(tmp), cleanup
 

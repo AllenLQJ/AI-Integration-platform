@@ -11,6 +11,7 @@ _POINTER_MAX_BYTES = 4096
 _SAFE_GIT_CONFIG = (
     '-c', 'core.fsmonitor=false',
     '-c', f'core.hooksPath={os.devnull}',
+    '-c', f'core.attributesFile={os.devnull}',
     '-c', 'core.pager=cat',
     '-c', 'diff.external=',
     '-c', 'core.sshCommand=false',
@@ -43,8 +44,44 @@ def safe_git_env(base_env=None):
     return env
 
 
+def _filter_disable_config(cwd):
+    """Discover configured filter.<name>.* drivers safely and return -c overrides to disable them."""
+    try:
+        result = subprocess.run(
+            ['git', *_SAFE_GIT_CONFIG, '-C', str(cwd), 'config', '--name-only', '--null', '--get-regexp', r'^filter\.'],
+            capture_output=True,
+            encoding='utf-8',
+            errors='replace',
+            timeout=10,
+            env=safe_git_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ()
+    if result.returncode != 0 or not result.stdout:
+        return ()
+    drivers = set()
+    for entry in result.stdout.split('\0'):
+        if not entry.startswith('filter.'):
+            continue
+        rest = entry[len('filter.'):]
+        if '.' not in rest:
+            continue
+        driver, _ = rest.rsplit('.', 1)
+        if driver:
+            drivers.add(driver)
+    overrides = []
+    for driver in sorted(drivers):
+        overrides.extend((
+            '-c', f'filter.{driver}.clean=',
+            '-c', f'filter.{driver}.smudge=',
+            '-c', f'filter.{driver}.process=',
+            '-c', f'filter.{driver}.required=false',
+        ))
+    return tuple(overrides)
+
+
 def safe_git_command(cwd, *args):
-    """Construct a hardened git argv with safe -c overrides and diff protections."""
+    """Construct a hardened git argv with safe -c overrides, filter disables, and diff protections."""
     normalized = list(args)
     if normalized and normalized[0] == 'diff':
         extra = []
@@ -54,14 +91,20 @@ def safe_git_command(cwd, *args):
             extra.append('--no-textconv')
         if extra:
             normalized = [normalized[0], *extra, *normalized[1:]]
-    return ['git', *_SAFE_GIT_CONFIG, '-C', str(cwd), *normalized]
+    filter_overrides = () if (normalized and normalized[0] == 'config') else _filter_disable_config(cwd)
+    return ['git', *_SAFE_GIT_CONFIG, *filter_overrides, '-C', str(cwd), *normalized]
 
 
 def _same_path(left, right):
     return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
 
 
-def _read_pointer_file(path, label):
+def _read_pointer_file(path, label, prefix=None):
+    """Read a git pointer file (.git / commondir / gitdir) using strict git-consistent byte semantics.
+
+    Strips only a single trailing LF or CRLF; rejects NUL bytes, non-UTF-8, multiple lines,
+    missing required prefix, empty values, or any leading/trailing whitespace ambiguity.
+    """
     path = Path(path)
     if path.is_symlink():
         raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 为符号链接，已拒绝执行 git')
@@ -79,14 +122,27 @@ def _read_pointer_file(path, label):
         raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 无法读取，已拒绝执行 git') from None
     if b'\x00' in raw:
         raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 含非法空字节，已拒绝执行 git')
+    if raw.endswith(b'\r\n'):
+        body = raw[:-2]
+    elif raw.endswith(b'\n'):
+        body = raw[:-1]
+    else:
+        body = raw
+    if b'\n' in body or b'\r' in body:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 含多行或非法换行，已拒绝执行 git')
     try:
-        text = raw.decode('utf-8')
+        text = body.decode('utf-8')
     except UnicodeDecodeError:
         raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 编码无效，已拒绝执行 git') from None
-    lines = [line for line in text.splitlines() if line.strip()]
-    if len(lines) != 1:
-        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 格式异常，已拒绝执行 git')
-    return lines[0].strip()
+    if prefix is not None:
+        if not text.startswith(prefix):
+            raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 缺少预期前缀 {prefix!r}，已拒绝执行 git')
+        value = text[len(prefix):]
+    else:
+        value = text
+    if not value or value != value.strip():
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 存在首尾空白或为空，已拒绝执行 git')
+    return value
 
 
 def verify_worktree_git_pointers(workspace, expected_gitdir=None, expected_commondir=None):
@@ -101,12 +157,7 @@ def verify_worktree_git_pointers(workspace, expected_gitdir=None, expected_commo
         raise HubError('WORKSPACE_GIT_TAMPERED', '工作区目录不存在，已拒绝执行 git')
     ws_resolved = ws.resolve()
     dot_git = ws_resolved / '.git'
-    line = _read_pointer_file(dot_git, '.git')
-    if not line.startswith('gitdir:'):
-        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 .git 缺少 gitdir 指针，已拒绝执行 git')
-    raw_gitdir = line[len('gitdir:'):].strip()
-    if not raw_gitdir:
-        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 .git 的 gitdir 为空，已拒绝执行 git')
+    raw_gitdir = _read_pointer_file(dot_git, '.git', prefix='gitdir: ')
     gitdir_path = Path(raw_gitdir) if Path(raw_gitdir).is_absolute() else (ws_resolved / raw_gitdir)
     if gitdir_path.is_symlink() or not gitdir_path.is_dir():
         raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 gitdir 不存在或为符号链接，已拒绝执行 git')
@@ -279,7 +330,12 @@ class Workspaces:
                     )
                     preserved['workspace_gitdir'] = str(actual_gitdir)
                     preserved['workspace_commondir'] = str(actual_common)
-                    preserved['ref_snapshot'] = snapshot_refs(cwd)
+                    ref_snapshot = snapshot_refs(cwd)
+                    preserved['ref_snapshot'] = ref_snapshot
+                    if not preserved.get('workspace_branch') and _same_path(workspace.resolve().parent, self.root):
+                        candidate = 'hub/' + workspace.resolve().name
+                        if ('refs/heads/' + candidate) in ref_snapshot:
+                            preserved['workspace_branch'] = candidate
             return preserved
         if task['mode'] in {'read_only', 'text_only', 'delegate'}:
             return {'workspace': str(cwd)}
@@ -459,18 +515,32 @@ class Workspaces:
         before = task.get('ref_snapshot')
         cwd = task.get('cwd')
         if not isinstance(before, dict) or not cwd:
+            if task.get('workspace'):
+                return {
+                    'status': 'not_checked',
+                    'reason': 'ref_snapshot_unavailable',
+                    'changed': [],
+                    'note': '缺少起始引用快照，已跳过引用完整性比对（仅报告、不归责、不回滚）',
+                }
             return None
-        after = snapshot_refs(cwd)
-        allowed = set()
-        if task.get('id'):
-            allowed.add('refs/heads/hub/' + task['id'])
         branch = task.get('workspace_branch')
-        if isinstance(branch, str) and branch:
-            allowed.add(branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch)
+        if not isinstance(branch, str) or not branch:
+            return {
+                'status': 'not_checked',
+                'reason': 'workspace_branch_unavailable',
+                'changed': [],
+                'note': '无法恢复工作区所属分支，已跳过引用完整性比对（仅报告、不归责、不回滚）',
+            }
+        after = snapshot_refs(cwd)
+        allowed = {branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch}
         changed = compare_ref_snapshots(before, after, allowed_refs=allowed)
         if not changed:
             return None
-        return {'changed': changed}
+        return {
+            'status': 'changed',
+            'changed': changed,
+            'note': '仅报告、不归责、不回滚；其他并发任务分支或总控合并也会出现在差异中',
+        }
 
     def artifacts(self, task):
         if task['mode'] != 'edit_worktree':

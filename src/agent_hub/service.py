@@ -506,6 +506,8 @@ class Service:
             for k in ('excluded_untracked_files', 'workspace_gitdir', 'workspace_commondir', 'workspace_branch')
             if k in parent
         }
+        for key, value in self._recover_workspace_lineage(parent).items():
+            workspace_metadata.setdefault(key, value)
         # Explicit acceptance override applies only to the new child; default inherits parent.
         if acceptance is not None:
             validate(acceptance)
@@ -604,6 +606,8 @@ class Service:
                               'workspace_gitdir', 'workspace_commondir', 'workspace_branch')
                     if k in parent
                 }
+                for key, value in self._recover_workspace_lineage(parent).items():
+                    workspace_metadata.setdefault(key, value)
             wid, work_relation, related = self.work_items.inherit_from_parent(parent)
             if wid:
                 workspace_metadata['work_item_id'] = wid
@@ -951,19 +955,55 @@ class Service:
                     self.review_pending.add(task['review_of']['task_id'])
                 self.scheduler_wakeup.set()
 
-    def _quarantine_uncertain_workspace(self, task, state, result):
-        if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
-                or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'):
-            self.store.update(task['id'], workspace=task.get('workspace') or task['cwd'],
-                              workspace_quarantined=True)
-            return
+    def _recover_workspace_lineage(self, task):
+        """Recover missing workspace_gitdir/workspace_commondir/workspace_branch from ancestor chain."""
+        workspace = task.get('workspace')
+        if task.get('mode') != 'edit_worktree' or not workspace:
+            return {}
+        target_key = workspace_key(workspace)
+        needed = ('workspace_gitdir', 'workspace_commondir', 'workspace_branch')
+        recovered = {k: task[k] for k in needed if task.get(k)}
+        if len(recovered) == len(needed):
+            return {}
+        visited = set()
+        current = task
+        while current and current.get('id') not in visited:
+            visited.add(current.get('id'))
+            cur_ws = current.get('workspace')
+            if not cur_ws or workspace_key(cur_ws) != target_key:
+                break
+            for key in needed:
+                if key not in recovered and current.get(key):
+                    recovered[key] = current[key]
+            if len(recovered) == len(needed):
+                break
+            parent_id = current.get('parent_id')
+            if not parent_id:
+                break
+            try:
+                current = self.store.get(parent_id)
+            except HubError:
+                break
+        return {k: v for k, v in recovered.items() if not task.get(k)}
+
+    def _writer_stop_uncertain(self, task, state, result):
+        if result.get('cancel_scope') == 'not_started':
+            return False
+        if result.get('local_process_stopped') is False:
+            return True
+        if state in {'interrupted', 'delivery_unknown'}:
+            return True
         adapter = self.adapters[executor_id(task['agent'])]
         remote = (not adapter.remote_cancel or
                   getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'})
-        if (state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}
-                and result.get('cancel_scope') != 'not_started'
-                and (result.get('local_process_stopped') is False
-                     or (remote and result.get('remote_cancelled') is not True))):
+        if state in {'cancelled', 'timed_out'} and remote and result.get('remote_cancelled') is not True:
+            return True
+        return False
+
+    def _quarantine_uncertain_workspace(self, task, state, result):
+        if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
+                or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'
+                or self._writer_stop_uncertain(task, state, result)):
             # Called under Service.lock before terminal publication/slot release.
             # Persist the reservation so both queued work and new submissions see it.
             self.store.update(task['id'], workspace=task.get('workspace') or task['cwd'],
@@ -993,6 +1033,9 @@ class Service:
         if not task.get("acceptance"):
             timer.start()
         try:
+            recovered = self._recover_workspace_lineage(task)
+            if recovered:
+                task.update(recovered)
             prepared = self.workspaces.prepare(task)
             task.update(prepared, deadline=deadline, log_dir=str(self.root / 'logs' / ident),
                         media_artifact_root=str(self.gateway.artifact_root))
@@ -1051,8 +1094,9 @@ class Service:
             media_entries = result.get('media_artifacts', [])
             result['media_artifacts'] = self.gateway.register(ident, media_entries)
             self.verification.media(task, media_entries, result['media_artifacts'])
-            result['artifacts'] = dict(result.get('artifacts', {}), **self.workspaces.artifacts(task))
             state = 'timed_out' if timed_out.is_set() else 'cancelled' if cancel.is_set() else 'succeeded'
+            if not self._writer_stop_uncertain(task, state, result):
+                result['artifacts'] = dict(result.get('artifacts', {}), **self.workspaces.artifacts(task))
         except HubError as error:
             if error.code == 'VERIFICATION_STOPPED' and self.stopping.is_set():
                 # 停机时保留在途状态，由 recover 标 interrupted 并隔离工作区。
@@ -1083,34 +1127,59 @@ class Service:
 
     def _finish_execution(self, task, state, result, timed_out):
         ident = task['id']
-        if state != 'succeeded' and task.get('workspace') and task['mode'] == 'edit_worktree':
-            if result.get('error_code') != 'WORKSPACE_GIT_TAMPERED':
-                try:
-                    result['artifacts'] = dict(result.get('artifacts', {}), **self.workspaces.artifacts(task))
-                except HubError as error:
-                    result['artifact_error'] = str(error)
-                    if error.code == 'WORKSPACE_GIT_TAMPERED':
-                        result['artifact_error_code'] = error.code
-        if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
-                or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'):
-            self.store.event(ident, 'system', {
-                'event': 'workspace_git_tampered',
-                'error_code': 'WORKSPACE_GIT_TAMPERED',
-                'message': result.get('artifact_error') or result.get('error') or '工作区 Git 指针被篡改，已隔离工作区',
-            })
-        if task.get('mode') == 'edit_worktree' and task.get('ref_snapshot') is not None:
-            try:
-                ref_integrity = self.workspaces.check_ref_integrity(task)
-            except HubError as error:
-                ref_integrity = {'error': str(error), 'changed': []}
-            if ref_integrity:
-                result['ref_integrity'] = ref_integrity
-                self.store.event(ident, 'system', {
-                    'event': 'ref_integrity_warning',
-                    'code': 'REF_INTEGRITY_CHANGED',
-                    'changed': ref_integrity.get('changed', []),
-                    **({'error': ref_integrity['error']} if 'error' in ref_integrity else {}),
+        uncertain = self._writer_stop_uncertain(task, state, result)
+        if uncertain:
+            result.setdefault(
+                'workspace_quarantine_reason',
+                '执行器停止状态不确定，已隔离工作区并跳过工作区读取与 Git 操作',
+            )
+            if task.get('mode') == 'edit_worktree':
+                result.setdefault(
+                    'artifact_skipped_reason',
+                    '执行器停止状态不确定，已隔离工作区并跳过产物采集',
+                )
+                result.setdefault('ref_integrity', {
+                    'status': 'not_checked',
+                    'reason': 'executor_stop_uncertain',
+                    'changed': [],
+                    'note': '执行器停止状态不确定，已隔离工作区并跳过引用快照比对（仅报告、不归责、不回滚）',
                 })
+        else:
+            if state != 'succeeded' and task.get('workspace') and task['mode'] == 'edit_worktree':
+                if result.get('error_code') != 'WORKSPACE_GIT_TAMPERED':
+                    try:
+                        result['artifacts'] = dict(result.get('artifacts', {}), **self.workspaces.artifacts(task))
+                    except HubError as error:
+                        result['artifact_error'] = str(error)
+                        if error.code == 'WORKSPACE_GIT_TAMPERED':
+                            result['artifact_error_code'] = error.code
+            if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
+                    or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'):
+                self.store.event(ident, 'system', {
+                    'event': 'workspace_git_tampered',
+                    'error_code': 'WORKSPACE_GIT_TAMPERED',
+                    'message': result.get('artifact_error') or result.get('error') or '工作区 Git 指针被篡改，已隔离工作区',
+                })
+            if task.get('mode') == 'edit_worktree' and (task.get('workspace') or task.get('ref_snapshot') is not None):
+                try:
+                    ref_integrity = self.workspaces.check_ref_integrity(task)
+                except HubError as error:
+                    ref_integrity = {
+                        'status': 'error',
+                        'error': str(error),
+                        'changed': [],
+                        'note': '引用快照比对失败（仅报告、不归责、不回滚）',
+                    }
+                if ref_integrity:
+                    result['ref_integrity'] = ref_integrity
+                    if ref_integrity.get('status') != 'not_checked':
+                        self.store.event(ident, 'system', {
+                            'event': 'ref_integrity_warning',
+                            'code': 'REF_INTEGRITY_CHANGED',
+                            'changed': ref_integrity.get('changed', []),
+                            **({'note': ref_integrity['note']} if 'note' in ref_integrity else {}),
+                            **({'error': ref_integrity['error']} if 'error' in ref_integrity else {}),
+                        })
         if result.get('cancel_scope') == 'not_started':
             pass
         elif not self.adapters[executor_id(task['agent'])].remote_cancel and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:

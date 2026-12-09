@@ -580,7 +580,7 @@ class ResultPublicationTests(unittest.TestCase):
                 service.store.update(task['id'], state='running', workspace=td, session_id='existing-session')
                 task = service.store.get(task['id'])
                 with self.assertLogs('agent_hub.service', level='ERROR'), patch.object(
-                        service.workspaces, 'artifacts', side_effect=OSError('synthetic collection failure')):
+                        service, 'permissions', side_effect=OSError('synthetic postprocessing failure')):
                     service.execute(task, threading.Event())
                 final = service.store.get(task['id'])
                 self.assertEqual(final['state'], 'interrupted')

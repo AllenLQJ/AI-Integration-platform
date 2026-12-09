@@ -3,6 +3,7 @@
 Task rows, state events, verification records and idempotency receipts are kept,
 so history and replayed requests keep working. Nothing runs unless the user asks.
 """
+import json
 import shutil
 import sqlite3
 import time
@@ -10,7 +11,7 @@ from pathlib import Path
 from .models import HubError, TERMINAL
 from .store import Store
 from .verification import Verification
-from .workspaces import git_common_dir, run_safe_git
+from .workspaces import git_common_dir, run_safe_git, verify_worktree_git_pointers, workspace_key
 
 # Verification states that need no further action; anything else keeps the group.
 SETTLED_VERIFICATION = frozenset({'passed', 'failed', 'superseded', 'not_requested'})
@@ -98,12 +99,36 @@ def _worktree(root, task):
     return path
 
 
-def _worktree_problem(path, task=None):
+def _recover_group_workspace_meta(tasks, task):
+    """Recover missing workspace_gitdir/workspace_commondir/workspace_branch within the task group."""
+    ws = task.get('workspace')
+    if not ws:
+        return {}
+    target_key = workspace_key(ws)
+    by_id = {t['id']: t for t in tasks}
+    needed = ('workspace_gitdir', 'workspace_commondir', 'workspace_branch')
+    found = {k: task[k] for k in needed if task.get(k)}
+    visited = set()
+    cur = task
+    while cur and cur.get('id') not in visited and len(found) < len(needed):
+        visited.add(cur.get('id'))
+        cur_ws = cur.get('workspace')
+        if not cur_ws or workspace_key(cur_ws) != target_key:
+            break
+        for k in needed:
+            if k not in found and cur.get(k):
+                found[k] = cur[k]
+        cur = by_id.get(cur.get('parent_id'))
+    return found
+
+
+def _worktree_problem(path, task=None, meta=None):
     """Why this worktree must be kept, or None when it is clean (or already gone)."""
     if not path.is_dir():
         return None
-    expected_gitdir = task.get('workspace_gitdir') if isinstance(task, dict) else None
-    expected_commondir = task.get('workspace_commondir') if isinstance(task, dict) else None
+    source = meta if isinstance(meta, dict) else (task if isinstance(task, dict) else {})
+    expected_gitdir = source.get('workspace_gitdir')
+    expected_commondir = source.get('workspace_commondir')
     if expected_commondir is None and isinstance(task, dict) and task.get('cwd'):
         try:
             expected_commondir = str(git_common_dir(task['cwd']))
@@ -138,6 +163,8 @@ def plan(store, root, older_than_days, now=None):
             reason = '有未结束的任务'
         elif max(task['updated'] for task in tasks) >= cutoff:
             reason = '最近仍有活动'
+        elif any(task.get('workspace_quarantined') for task in tasks):
+            reason = '工作区已隔离（workspace_quarantined）'
         else:
             for task in tasks:
                 state = Verification.summary_from_row(task, verifications.get(task['id']))['state']
@@ -150,11 +177,25 @@ def plan(store, root, older_than_days, now=None):
                 path = _worktree(root, task)
                 if path is None:
                     continue
-                problem = _worktree_problem(path, task)
+                meta = _recover_group_workspace_meta(tasks, task)
+                problem = _worktree_problem(path, task, meta=meta)
                 if problem:
                     reason = problem + '：' + task['id']
                     break
-                worktrees.append(dict(task_id=task['id'], path=str(path), cwd=task['cwd']))
+                expected_commondir = meta.get('workspace_commondir')
+                if expected_commondir is None and task.get('cwd'):
+                    try:
+                        expected_commondir = str(git_common_dir(task['cwd']))
+                    except HubError:
+                        expected_commondir = None
+                worktrees.append(dict(
+                    task_id=task['id'],
+                    path=str(path),
+                    cwd=task['cwd'],
+                    expected_gitdir=meta.get('workspace_gitdir'),
+                    expected_commondir=expected_commondir,
+                    workspace_branch=meta.get('workspace_branch'),
+                ))
         if reason:
             skipped.append(dict(root_task_id=label, tasks=len(tasks), reason=reason))
             continue
@@ -175,15 +216,63 @@ def plan(store, root, older_than_days, now=None):
                 total_bytes=sum(group['bytes'] for group in selected))
 
 
-def _remove_worktree(item):
+def _persist_quarantine(store, task_id, workspace_path):
+    """Persist workspace_quarantined=True even on terminal tasks (Store.update ignores TERMINAL)."""
+    with store.connection(write=True) as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT data FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if not row:
+            return
+        data = json.loads(row['data'])
+        data['workspace'] = str(workspace_path)
+        data['workspace_quarantined'] = True
+        db.execute(
+            'UPDATE tasks SET data=?, updated=?, workspace_quarantined=1 WHERE id=?',
+            (json.dumps(data, ensure_ascii=False), time.time(), task_id),
+        )
+
+
+def _remove_worktree(item, store=None):
     path = Path(item['path'])
+    if store is not None:
+        try:
+            task = store.get(item['task_id'])
+        except HubError:
+            task = None
+        if task and task.get('workspace_quarantined'):
+            return '移除 worktree 失败：工作区已隔离（workspace_quarantined）'
     if path.is_dir():
+        expected_gitdir = item.get('expected_gitdir')
+        expected_commondir = item.get('expected_commondir')
+        if expected_commondir is None and item.get('cwd'):
+            try:
+                expected_commondir = str(git_common_dir(item['cwd']))
+            except HubError:
+                return '移除 worktree 失败：worktree 所属主仓库无法读取'
+        try:
+            verify_worktree_git_pointers(
+                path,
+                expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir,
+            )
+        except HubError as error:
+            if error.code == 'WORKSPACE_GIT_TAMPERED':
+                if store is not None:
+                    _persist_quarantine(store, item['task_id'], path)
+                    store.event(item['task_id'], 'system', {
+                        'event': 'workspace_git_tampered',
+                        'error_code': 'WORKSPACE_GIT_TAMPERED',
+                        'message': str(error),
+                    })
+                return '移除 worktree 失败：worktree Git 指针异常（WORKSPACE_GIT_TAMPERED）'
+            return '移除 worktree 失败：' + str(error)[:200]
         removed = _git(item['cwd'], 'worktree', 'remove', str(path))
         if removed.returncode:
             return '移除 worktree 失败：' + removed.stderr.strip()[:200]
     # The branch only holds the baseline unless the agent committed; -d refuses unmerged work.
-    branch = _git(item['cwd'], 'branch', '-d', 'hub/' + item['task_id'])
-    return None if not branch.returncode else '保留分支 hub/' + item['task_id'] + '：' + branch.stderr.strip()[:200]
+    branch_name = item.get('workspace_branch') or ('hub/' + item['task_id'])
+    branch = _git(item['cwd'], 'branch', '-d', branch_name)
+    return None if not branch.returncode else '保留分支 ' + branch_name + '：' + branch.stderr.strip()[:200]
 
 
 def _delete(path):
@@ -204,7 +293,7 @@ def apply(store, root, report):
     for group in report['groups']:
         blocked = None
         for item in group['worktrees']:
-            message = _remove_worktree(item)
+            message = _remove_worktree(item, store=store)
             if message and message.startswith('移除'):
                 blocked = message
                 break

@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from .base import CLI
 from ..models import HubError
+from ..workspaces import run_safe_git
 
 
 class GrokBuild(CLI):
@@ -31,10 +32,9 @@ class GrokBuild(CLI):
         # only reads when extensions.worktreeConfig is on; then Hub's own git calls outside the
         # sandbox would honour task-written config, so keep Shell denied (fail closed).
         try:
-            result = subprocess.run(['git', '-C', str(workspace), 'config', '--bool', '--get',
-                                     'extensions.worktreeConfig'],
-                                    capture_output=True, text=True, timeout=10)
-        except (OSError, subprocess.SubprocessError):
+            result = run_safe_git(workspace, 'config', '--bool', '--get',
+                                  'extensions.worktreeConfig', timeout=10)
+        except (HubError, OSError, subprocess.SubprocessError):
             return True
         if result.returncode == 1 and not result.stdout.strip():
             return False
