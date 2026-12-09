@@ -93,6 +93,11 @@ class AcceptanceDashboardTests(unittest.TestCase):
         result = service.call('wait_for_task', dict(task_id=task['id'], timeout_seconds=10))
         self.assertEqual(result['state'], 'succeeded')
         self.assertEqual(service.call('get_result', dict(task_id=task['id']))['answer'], 'hi')
+        with self.assertRaises(HubError) as err:
+            service.call('verify_task', dict(request_id='run-verify', task_id=task['id']))
+        self.assertEqual(err.exception.code, 'INVALID_STATE')
+        fields = service.verification.fields(service.store.get(task['id']))
+        self.assertEqual(fields['verification']['state'], 'not_requested')
 
     def test_conversation_no_extra_and_hub_verifier_rejected(self):
         wid = ensure_work_item(self.service, 'wi-chat2', acceptance=conversation_acceptance())

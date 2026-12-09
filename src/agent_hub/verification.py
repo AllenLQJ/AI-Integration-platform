@@ -610,7 +610,7 @@ class Verification:
     def run(self, task_id, request_id=None, automatic=False):
         with self.task_lock(task_id):
             task = self.store.get(task_id)
-            if task['state'] != 'succeeded' or not task.get('acceptance'):
+            if task['state'] != 'succeeded' or not has_verifiable_acceptance(task):
                 raise HubError('INVALID_STATE', '只有成功且请求验收的任务可以重验')
             current = self.summary(task, infer=False)
             run_id = uuid.uuid4().hex
