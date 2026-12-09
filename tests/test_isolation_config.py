@@ -78,17 +78,22 @@ class IsolationConfigTests(unittest.TestCase):
         self.assertEqual(loaded['codex'].isolation, 'worktree')
         self.assertEqual(loaded['cmd_tool'].isolation, 'worktree')
 
-    def test_clone_rejected_as_not_yet_implemented(self):
+    def test_clone_accepted_for_supported_adapters(self):
         _write_config(self.root, {
             'agents': {
                 'codex': {'executable': sys.executable, 'isolation': 'clone'},
+                'claude': {'executable': sys.executable, 'isolation': 'clone'},
+                'grok_build': {'executable': sys.executable, 'isolation': 'clone'},
+                'antigravity': {'executable': sys.executable, 'isolation': 'clone'},
+                'cmd_tool': {
+                    'kind': 'command', 'args': ['-c', 'print("ok")'],
+                    'modes': ['edit_worktree'], 'isolation': 'clone',
+                },
             }
         })
-        with self.assertRaises(HubError) as ctx:
-            adapters(self.root)
-        self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
-        self.assertIn('clone', str(ctx.exception))
-        self.assertIn('尚未实现', str(ctx.exception))
+        loaded = adapters(self.root)
+        for name in ('codex', 'claude', 'grok_build', 'antigravity', 'cmd_tool'):
+            self.assertEqual(loaded[name].isolation, 'clone')
 
     def test_container_rejected_as_not_implemented(self):
         _write_config(self.root, {
@@ -191,7 +196,7 @@ class IsolationConfigTests(unittest.TestCase):
             self.assertEqual(loaded['custom'].isolation, 'worktree')
 
             calls.clear()
-            for bad in (None, 'clone', 'container', '', 1):
+            for bad in (None, 'container', '', 1):
                 with self.subTest(bad=bad):
                     _write_config(self.root, {
                         'agents': {'custom': {'kind': 'plugin', 'plugin': 'echo', 'isolation': bad}},
@@ -200,6 +205,15 @@ class IsolationConfigTests(unittest.TestCase):
                         adapters(self.root)
                     self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
                     self.assertEqual(calls, [])
+
+            # Plugin declaring only worktree still rejects isolation=clone after load.
+            _write_config(self.root, {
+                'agents': {'custom': {'kind': 'plugin', 'plugin': 'echo', 'isolation': 'clone'}},
+            })
+            with self.assertRaises(HubError) as ctx:
+                adapters(self.root)
+            self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+            self.assertIn('不支持', str(ctx.exception))
 
     def test_disabled_agent_is_skipped(self):
         _write_config(self.root, {
@@ -285,27 +299,14 @@ class WorkspaceIsolationDispatchTests(unittest.TestCase):
         self.assertEqual(str(gitdir), legacy_task['workspace_gitdir'])
         self.assertEqual(str(commondir), legacy_task['workspace_commondir'])
 
-    def test_clone_placeholder_backend_raises_explicit_error_on_all_ops(self):
+    def test_clone_cleanup_still_raises_not_implemented_in_t2(self):
         ws = Workspaces(self.root / 'data')
-        clone_task = {
-            'id': 'c1',
-            'cwd': str(self.repo),
-            'workspace': str(self.root / 'data' / 'clones' / 'c1'),
-            'mode': 'edit_worktree',
-            'workspace_isolation': 'clone',
-        }
-        for op in (
-            lambda: ws.prepare(clone_task),
-            lambda: ws.artifacts(clone_task),
-            lambda: ws.verify(clone_task),
-            lambda: ws.check_ref_integrity(clone_task),
-            lambda: ws.cleanup({'task_id': 'c1', 'path': clone_task['workspace'],
-                                'cwd': str(self.repo), 'workspace_isolation': 'clone'}),
-        ):
-            with self.assertRaises(HubError) as ctx:
-                op()
-            self.assertEqual(ctx.exception.code, 'ISOLATION_NOT_IMPLEMENTED')
-            self.assertIn('clone', str(ctx.exception))
+        clone_path = str(self.root / 'data' / 'clones' / 'c1')
+        with self.assertRaises(HubError) as ctx:
+            ws.cleanup({'task_id': 'c1', 'path': clone_path,
+                        'cwd': str(self.repo), 'workspace_isolation': 'clone'})
+        self.assertEqual(ctx.exception.code, 'ISOLATION_NOT_IMPLEMENTED')
+        self.assertIn('clone', str(ctx.exception))
 
     def test_container_and_unknown_workspace_isolation_fail_closed(self):
         ws = Workspaces(self.root / 'data')

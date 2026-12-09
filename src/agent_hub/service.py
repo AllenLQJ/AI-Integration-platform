@@ -6,7 +6,8 @@ import os
 import threading
 import time
 from pathlib import Path
-from .models import DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY, HubError, TERMINAL
+from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
+                     DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL)
 from .store import Store
 from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, workspace_key
@@ -37,6 +38,7 @@ class Service:
         self.verification_join_seconds = verification_config['join_seconds']
         self.max_auto_rework = verification_config['max_auto_rework']
         self.workspaces = Workspaces(self.root)
+        self.workspaces.cleanup_orphan_partials()
         self.adapters = adapters
         self.concurrency = concurrency
         self.per_agent_concurrency = dict(per_agent_concurrency or {})
@@ -496,7 +498,10 @@ class Service:
             raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态')
         task = self.store.create(request_id, spec)
         policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(task)
-        self.store.update(task['id'], permissions=policy)
+        updates = {'permissions': policy}
+        if 'workspace_isolation' not in task and not task.get('workspace'):
+            updates['workspace_isolation'] = getattr(adapter, 'isolation', None) or DEFAULT_WORKSPACE_ISOLATION
+        self.store.update(task['id'], **updates)
         task = self.store.get(task['id'])
         self.verification.track(task)
         if task.get('parent_id') and task.get('acceptance'):
@@ -813,6 +818,14 @@ class Service:
             except Exception:
                 logging.getLogger(__name__).debug('无法记录验收发现失败事件', exc_info=True)
 
+    def _resolved_task_isolation(self, task):
+        if 'workspace_isolation' in task:
+            return task['workspace_isolation']
+        if task.get('workspace'):
+            return None
+        adapter = self.adapters.get(executor_id(task['agent']))
+        return getattr(adapter, 'isolation', None) or DEFAULT_WORKSPACE_ISOLATION
+
     def _dispatch_tasks(self):
         """Start queued tasks within global, per-agent and per-workspace limits."""
         with self.lock:
@@ -829,8 +842,14 @@ class Service:
             for task in queued:
                 if len(self.active) >= self.concurrency:
                     break
-                actual_workspace = task.get('workspace') or (
-                    str(self.workspaces.root / task['id']) if task['mode'] == 'edit_worktree' else task['cwd'])
+                agent = executor_id(task['agent'])
+                try:
+                    actual_workspace = self.workspaces.planned_workspace(
+                        task, isolation=self._resolved_task_isolation(task))
+                except HubError as err:
+                    self.store.finish(task['id'], 'failed', {
+                        'error_code': err.code, 'error': str(err)})
+                    continue
                 workspace_id = workspace_key(actual_workspace)
                 if workspace_id in quarantined:
                     self.store.update(task['id'], workspace=actual_workspace, workspace_quarantined=True)
@@ -838,7 +857,6 @@ class Service:
                         'error_code': 'WORKSPACE_UNCERTAIN',
                         'error': '工作区旧执行状态不确定，排队任务未启动；请人工核对后使用新工作区'})
                     continue
-                agent = executor_id(task['agent'])
                 if agent not in self.adapters:
                     self.store.finish(task['id'], 'failed', {
                         'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'})
@@ -1089,6 +1107,8 @@ class Service:
             recovered = self._recover_workspace_lineage(task)
             if recovered:
                 task.update(recovered)
+            if 'workspace_isolation' not in task and not task.get('workspace'):
+                task['workspace_isolation'] = self._resolved_task_isolation(task)
             prepared = self.workspaces.prepare(task)
             task.update(prepared, deadline=deadline, log_dir=str(self.root / 'logs' / ident),
                         media_artifact_root=str(self.gateway.artifact_root))

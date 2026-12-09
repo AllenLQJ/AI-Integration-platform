@@ -108,8 +108,7 @@ def adapters(root):
             continue
         if item.get('kind') == 'plugin':
             # Type, enum, and unimplemented isolation must fail before plugin create().
-            if _configured_isolation(name, item) == 'clone':
-                raise HubError('INVALID_CONFIG', 'clone 尚未实现，由后续任务提供')
+            _configured_isolation(name, item)
             result[name] = load_plugin(name, item, root)
         elif item.get('kind') == 'command':
             from .adapters.command import Command
@@ -186,8 +185,8 @@ def _configured_isolation(name, item):
     """Return an explicit isolation string, or None when the key is absent.
 
     Explicit null and any non-string fail closed. Container is rejected here so
-    plugin create() is not reached; clone is rejected by the caller before create
-    and again after the adapter supported_isolation check.
+    plugin create() is not reached; adapter supported_isolation is checked in
+    resolve_agent_isolation().
     """
     if 'isolation' not in item:
         return None
@@ -213,8 +212,6 @@ def resolve_agent_isolation(name, item, adapter):
         raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
     if isolation not in supported_isolation:
         raise HubError('INVALID_CONFIG', f'执行器 {name} 不支持 isolation={isolation}')
-    if isolation == 'clone':
-        raise HubError('INVALID_CONFIG', 'clone 尚未实现，由后续任务提供')
     return isolation
 
 

@@ -44,11 +44,11 @@ def safe_git_env(base_env=None):
     return env
 
 
-def _filter_disable_config(cwd):
+def _filter_disable_config(cwd, extra_config=()):
     """Discover configured filter.<name>.* drivers safely and return -c overrides to disable them."""
     try:
         result = subprocess.run(
-            ['git', *_SAFE_GIT_CONFIG, '-C', str(cwd), 'config', '--name-only', '--null', '--get-regexp', r'^filter\.'],
+            ['git', *_SAFE_GIT_CONFIG, *extra_config, '-C', str(cwd), 'config', '--name-only', '--null', '--get-regexp', r'^filter\.'],
             capture_output=True,
             encoding='utf-8',
             errors='replace',
@@ -80,7 +80,7 @@ def _filter_disable_config(cwd):
     return tuple(overrides)
 
 
-def safe_git_command(cwd, *args):
+def safe_git_command(cwd, *args, extra_config=()):
     """Construct a hardened git argv with safe -c overrides, filter disables, and diff protections."""
     normalized = list(args)
     if normalized and normalized[0] == 'diff':
@@ -91,12 +91,43 @@ def safe_git_command(cwd, *args):
             extra.append('--no-textconv')
         if extra:
             normalized = [normalized[0], *extra, *normalized[1:]]
-    filter_overrides = () if (normalized and normalized[0] == 'config') else _filter_disable_config(cwd)
-    return ['git', *_SAFE_GIT_CONFIG, *filter_overrides, '-C', str(cwd), *normalized]
+    filter_overrides = () if (normalized and normalized[0] == 'config') else _filter_disable_config(cwd, extra_config=extra_config)
+    return ['git', *_SAFE_GIT_CONFIG, *extra_config, *filter_overrides, '-C', str(cwd), *normalized]
 
 
 def _same_path(left, right):
     return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+
+
+def _is_under_dir(path, root):
+    """Return True if path (lexically or after resolve) sits inside root."""
+    root_raw = Path(os.path.normpath(str(root)))
+    root_res = Path(root).resolve()
+    target_raw = Path(os.path.normpath(str(path)))
+    try:
+        target_res = Path(path).resolve()
+    except OSError:
+        target_res = target_raw
+    for candidate, base in (
+        (target_raw, root_raw),
+        (target_res, root_res),
+        (target_raw, root_res),
+        (target_res, root_raw),
+    ):
+        if candidate != base and candidate.is_relative_to(base):
+            return True
+    return False
+
+
+def _check_workspace_backend_match(workspace, backend_name, data_dir):
+    """Reject records whose workspace directory belongs to a different isolation backend."""
+    if not workspace:
+        return
+    data_dir = Path(data_dir)
+    if backend_name == 'worktree' and _is_under_dir(workspace, data_dir / 'clones'):
+        raise HubError('INVALID_WORKSPACE', '工作区位于 clones 目录，与 worktree 隔离类型不匹配')
+    if backend_name == 'clone' and _is_under_dir(workspace, data_dir / 'worktrees'):
+        raise HubError('INVALID_WORKSPACE', '工作区位于 worktrees 目录，与 clone 隔离类型不匹配')
 
 
 def _read_pointer_file(path, label, prefix=None):
@@ -217,13 +248,13 @@ def verify_worktree_git_pointers(workspace, expected_gitdir=None, expected_commo
     return actual_gitdir, actual_common
 
 
-def run_safe_git(cwd, *args, timeout=30, check=False, expected_gitdir=None, expected_commondir=None):
+def run_safe_git(cwd, *args, timeout=30, check=False, expected_gitdir=None, expected_commondir=None, extra_config=()):
     """Run git outside the sandbox with hardened config, isolated env, and optional pointer check."""
     if expected_gitdir is not None or expected_commondir is not None:
         verify_worktree_git_pointers(cwd, expected_gitdir=expected_gitdir,
                                      expected_commondir=expected_commondir)
     result = subprocess.run(
-        safe_git_command(cwd, *args),
+        safe_git_command(cwd, *args, extra_config=extra_config),
         capture_output=True,
         encoding='utf-8',
         errors='replace',
@@ -235,14 +266,14 @@ def run_safe_git(cwd, *args, timeout=30, check=False, expected_gitdir=None, expe
     return result
 
 
-def popen_safe_git(cwd, *args, expected_gitdir=None, expected_commondir=None, **popen_kwargs):
+def popen_safe_git(cwd, *args, expected_gitdir=None, expected_commondir=None, extra_config=(), **popen_kwargs):
     """Launch a hardened git subprocess with isolated env and optional pointer check."""
     if expected_gitdir is not None or expected_commondir is not None:
         verify_worktree_git_pointers(cwd, expected_gitdir=expected_gitdir,
                                      expected_commondir=expected_commondir)
     popen_kwargs = dict(popen_kwargs)
     popen_kwargs['env'] = safe_git_env(popen_kwargs.get('env'))
-    return subprocess.Popen(safe_git_command(cwd, *args), **popen_kwargs)
+    return subprocess.Popen(safe_git_command(cwd, *args, extra_config=extra_config), **popen_kwargs)
 
 
 def git(cwd, *args, expected_gitdir=None, expected_commondir=None):
@@ -331,108 +362,50 @@ class IsolationBackend:
         raise NotImplementedError
 
     def check_ref_integrity(self, task):
-        raise NotImplementedError
-
-    def cleanup(self, item):
-        raise NotImplementedError
-
-
-class WorktreeBackend(IsolationBackend):
-    name = 'worktree'
-
-    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
-        super().__init__(data_dir, max_artifact_bytes=max_artifact_bytes)
-        self.root = self.data_dir / 'worktrees'
-
-    def prepare(self, task):
-        cwd = Path(task['cwd']).resolve()
-        if not cwd.is_dir():
-            raise HubError('INVALID_WORKSPACE', '目录不存在')
-        if task.get('workspace'):
-            workspace = Path(task['workspace'])
-            if not workspace.is_dir():
-                raise HubError('INVALID_WORKSPACE', '原工作区已不存在')
-            preserved = {
-                k: task[k]
-                for k in ('workspace', 'baseline', 'excluded_untracked_files',
-                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch',
-                          'workspace_isolation')
-                if k in task
+        if task.get('mode') != 'edit_worktree':
+            return None
+        before = task.get('ref_snapshot')
+        cwd = task.get('cwd')
+        if not isinstance(before, dict) or not cwd:
+            if task.get('workspace'):
+                return {
+                    'status': 'not_checked',
+                    'reason': 'ref_snapshot_unavailable',
+                    'changed': [],
+                    'note': '缺少起始引用快照，已跳过引用完整性比对（仅报告、不归责、不回滚）',
+                }
+            return None
+        branch = task.get('workspace_branch')
+        if not isinstance(branch, str) or not branch:
+            return {
+                'status': 'not_checked',
+                'reason': 'workspace_branch_unavailable',
+                'changed': [],
+                'note': '无法恢复工作区所属分支，已跳过引用完整性比对（仅报告、不归责、不回滚）',
             }
-            preserved['workspace_isolation'] = task_isolation(preserved, default=self.name)
-            if task['mode'] == 'edit_worktree':
-                managed = (
-                    'workspace_gitdir' in preserved
-                    or 'workspace_commondir' in preserved
-                    or _same_path(workspace.resolve().parent, self.root)
-                )
-                if managed:
-                    expected_commondir = preserved.get('workspace_commondir') or str(git_common_dir(cwd))
-                    actual_gitdir, actual_common = verify_worktree_git_pointers(
-                        workspace,
-                        expected_gitdir=preserved.get('workspace_gitdir'),
-                        expected_commondir=expected_commondir,
-                    )
-                    preserved['workspace_gitdir'] = str(actual_gitdir)
-                    preserved['workspace_commondir'] = str(actual_common)
-                    ref_snapshot = snapshot_refs(cwd)
-                    preserved['ref_snapshot'] = ref_snapshot
-                    if not preserved.get('workspace_branch') and _same_path(workspace.resolve().parent, self.root):
-                        candidate = 'hub/' + workspace.resolve().name
-                        if ('refs/heads/' + candidate) in ref_snapshot:
-                            preserved['workspace_branch'] = candidate
-            return preserved
-        if task['mode'] in {'read_only', 'text_only', 'delegate'}:
-            return {'workspace': str(cwd), 'workspace_isolation': self.name}
-        if git(cwd, 'status', '--porcelain', '--untracked-files=no').strip():
-            raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
-        excluded = list(filter(None, git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
-        baseline = git(cwd, 'rev-parse', 'HEAD').strip()
-        expected_commondir = git_common_dir(cwd)
-        self.root.mkdir(parents=True, exist_ok=True)
-        target = self.root / task['id']
-        branch = 'hub/' + task['id']
-        git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
-        actual_gitdir, actual_common = verify_worktree_git_pointers(
-            target, expected_commondir=expected_commondir)
-        ref_snapshot = snapshot_refs(cwd)
+        after = snapshot_refs(cwd)
+        allowed = {branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch}
+        changed = compare_ref_snapshots(before, after, allowed_refs=allowed)
+        if not changed:
+            return {
+                'status': 'unchanged',
+                'changed': [],
+                'merge_blocked': False,
+            }
         return {
-            'workspace': str(target),
-            'baseline': baseline,
-            'excluded_untracked_files': excluded,
-            'workspace_gitdir': str(actual_gitdir),
-            'workspace_commondir': str(actual_common),
-            'workspace_branch': branch,
-            'ref_snapshot': ref_snapshot,
-            'workspace_isolation': self.name,
+            'status': 'changed',
+            'changed': changed,
+            'merge_blocked': True,
+            'note': (
+                '其他分支在任务期间被改动，可能是任务所为，也可能是同期的正常操作如总控合并 main'
+                '或其他任务建分支；合并前需人工核对，Hub 不回滚'
+            ),
         }
 
-    def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
-        return verify_worktree_git_pointers(
-            workspace, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
-
     def cleanup(self, item):
-        path = Path(item['path'])
-        if path.is_symlink():
-            raise HubError('WORKSPACE_GIT_TAMPERED', '工作区目录为符号链接，已拒绝清理')
-        if path.is_dir():
-            expected_gitdir = item.get('expected_gitdir')
-            expected_commondir = item.get('expected_commondir')
-            if expected_commondir is None and item.get('cwd'):
-                expected_commondir = str(git_common_dir(item['cwd']))
-            self.verify(
-                path,
-                expected_gitdir=expected_gitdir,
-                expected_commondir=expected_commondir,
-            )
-            removed = run_safe_git(item['cwd'], 'worktree', 'remove', str(path), timeout=60)
-            if removed.returncode:
-                return '移除 worktree 失败：' + removed.stderr.strip()[:200]
-        branch_name = item.get('workspace_branch') or ('hub/' + item['task_id'])
-        branch = run_safe_git(item['cwd'], 'branch', '-d', branch_name, timeout=60)
-        return None if not branch.returncode else '保留分支 ' + branch_name + '：' + branch.stderr.strip()[:200]
+        raise NotImplementedError
 
-    def _bounded_diff(self, cwd, baseline, budget, expected_gitdir=None, expected_commondir=None):
+    def _bounded_diff_with(self, baseline, budget, popen_fn, git_fn):
         """Stream git diff under a byte budget; kill before any blocking stderr EOF on overflow.
 
         Accumulates raw stdout bytes and decodes UTF-8 once (errors=replace) so codepoints
@@ -444,11 +417,7 @@ class WorktreeBackend(IsolationBackend):
         import threading
         import time as _time
 
-        process = popen_safe_git(
-            cwd, 'diff', baseline, '--',
-            expected_gitdir=expected_gitdir,
-            expected_commondir=expected_commondir,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = popen_fn('diff', baseline, '--', stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         chunks, size = [], 0
         truncated = False
         timed_out = False
@@ -557,11 +526,7 @@ class WorktreeBackend(IsolationBackend):
         if code and not truncated:
             raise HubError('INVALID_WORKSPACE', 'Git 操作失败：' + stderr[:500])
         if truncated:
-            names = [line for line in git(
-                cwd, 'diff', '--name-only', baseline, '--',
-                expected_gitdir=expected_gitdir,
-                expected_commondir=expected_commondir,
-            ).splitlines() if line]
+            names = [line for line in git_fn('diff', '--name-only', baseline, '--').splitlines() if line]
             omitted = [{'path': name, 'reason': 'diff_budget_exceeded'} for name in names]
             return '', 0, True, omitted
         # Decode once after the full bounded byte buffer is collected.
@@ -571,76 +536,15 @@ class WorktreeBackend(IsolationBackend):
         # Replacement chars are 3 UTF-8 bytes; if expansion exceeds the documented UTF-8
         # budget, treat as truncated rather than returning an over-budget "complete" diff.
         if used > budget:
-            names = [line for line in git(
-                cwd, 'diff', '--name-only', baseline, '--',
-                expected_gitdir=expected_gitdir,
-                expected_commondir=expected_commondir,
-            ).splitlines() if line]
+            names = [line for line in git_fn('diff', '--name-only', baseline, '--').splitlines() if line]
             omitted = [{'path': name, 'reason': 'diff_budget_exceeded'} for name in names]
             return '', 0, True, omitted
         return text, used, False, []
 
-    def check_ref_integrity(self, task):
-        if task.get('mode') != 'edit_worktree':
-            return None
-        before = task.get('ref_snapshot')
-        cwd = task.get('cwd')
-        if not isinstance(before, dict) or not cwd:
-            if task.get('workspace'):
-                return {
-                    'status': 'not_checked',
-                    'reason': 'ref_snapshot_unavailable',
-                    'changed': [],
-                    'note': '缺少起始引用快照，已跳过引用完整性比对（仅报告、不归责、不回滚）',
-                }
-            return None
-        branch = task.get('workspace_branch')
-        if not isinstance(branch, str) or not branch:
-            return {
-                'status': 'not_checked',
-                'reason': 'workspace_branch_unavailable',
-                'changed': [],
-                'note': '无法恢复工作区所属分支，已跳过引用完整性比对（仅报告、不归责、不回滚）',
-            }
-        after = snapshot_refs(cwd)
-        allowed = {branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch}
-        changed = compare_ref_snapshots(before, after, allowed_refs=allowed)
-        if not changed:
-            return {
-                'status': 'unchanged',
-                'changed': [],
-                'merge_blocked': False,
-            }
-        return {
-            'status': 'changed',
-            'changed': changed,
-            'merge_blocked': True,
-            'note': (
-                '其他分支在任务期间被改动，可能是任务所为，也可能是同期的正常操作如总控合并 main'
-                '或其他任务建分支；合并前需人工核对，Hub 不回滚'
-            ),
-        }
-
-    def artifacts(self, task):
-        if task['mode'] != 'edit_worktree':
-            return {}
-        cwd = task['workspace']
-        expected_gitdir = task.get('workspace_gitdir')
-        expected_commondir = task.get('workspace_commondir')
-        if expected_commondir is None and task.get('cwd'):
-            expected_commondir = str(git_common_dir(task['cwd']))
-        actual_gitdir, actual_common = verify_worktree_git_pointers(
-            cwd, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
-        expected_gitdir = str(actual_gitdir)
-        expected_commondir = str(actual_common)
+    def _collect_artifacts_with(self, task, cwd, popen_fn, git_fn):
         budget = self.max_artifact_bytes
-        diff, used, truncated, omitted = self._bounded_diff(
-            cwd, task['baseline'], budget,
-            expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
-        untracked = git(
-            cwd, 'ls-files', '--others', '--exclude-standard', '-z',
-            expected_gitdir=expected_gitdir, expected_commondir=expected_commondir,
-        ).split('\0')
+        diff, used, truncated, omitted = self._bounded_diff_with(task['baseline'], budget, popen_fn, git_fn)
+        untracked = git_fn('ls-files', '--others', '--exclude-standard', '-z').split('\0')
         # Include untracked files in the review record without staging them.
         for name in filter(None, untracked):
             file = Path(cwd) / name
@@ -710,11 +614,8 @@ class WorktreeBackend(IsolationBackend):
             used += piece_bytes
         result = {'workspace': cwd, 'baseline': task['baseline'],
                   'excluded_untracked_files': task.get('excluded_untracked_files', []),
-                  'changed_files': git(
-                      cwd, 'status', '--porcelain',
-                      expected_gitdir=expected_gitdir,
-                      expected_commondir=expected_commondir,
-                  ), 'diff': diff,
+                  'changed_files': git_fn('status', '--porcelain'),
+                  'diff': diff,
                   'artifact_budget_bytes': budget}
         if truncated:
             result['artifact_truncated'] = True
@@ -724,8 +625,143 @@ class WorktreeBackend(IsolationBackend):
         return result
 
 
+class WorktreeBackend(IsolationBackend):
+    name = 'worktree'
+
+    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
+        super().__init__(data_dir, max_artifact_bytes=max_artifact_bytes)
+        self.root = self.data_dir / 'worktrees'
+
+    def prepare(self, task):
+        cwd = Path(task['cwd']).resolve()
+        if not cwd.is_dir():
+            raise HubError('INVALID_WORKSPACE', '目录不存在')
+        if task.get('workspace'):
+            _check_workspace_backend_match(task['workspace'], self.name, self.data_dir)
+            workspace = Path(task['workspace'])
+            if not workspace.is_dir():
+                raise HubError('INVALID_WORKSPACE', '原工作区已不存在')
+            preserved = {
+                k: task[k]
+                for k in ('workspace', 'baseline', 'excluded_untracked_files',
+                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch',
+                          'workspace_isolation')
+                if k in task
+            }
+            preserved['workspace_isolation'] = task_isolation(preserved, default=self.name)
+            if task['mode'] == 'edit_worktree':
+                managed = (
+                    'workspace_gitdir' in preserved
+                    or 'workspace_commondir' in preserved
+                    or _same_path(workspace.resolve().parent, self.root)
+                )
+                if managed:
+                    expected_commondir = preserved.get('workspace_commondir') or str(git_common_dir(cwd))
+                    actual_gitdir, actual_common = verify_worktree_git_pointers(
+                        workspace,
+                        expected_gitdir=preserved.get('workspace_gitdir'),
+                        expected_commondir=expected_commondir,
+                    )
+                    preserved['workspace_gitdir'] = str(actual_gitdir)
+                    preserved['workspace_commondir'] = str(actual_common)
+                    ref_snapshot = snapshot_refs(cwd)
+                    preserved['ref_snapshot'] = ref_snapshot
+                    if not preserved.get('workspace_branch') and _same_path(workspace.resolve().parent, self.root):
+                        candidate = 'hub/' + workspace.resolve().name
+                        if ('refs/heads/' + candidate) in ref_snapshot:
+                            preserved['workspace_branch'] = candidate
+            return preserved
+        if task['mode'] in {'read_only', 'text_only', 'delegate'}:
+            return {'workspace': str(cwd), 'workspace_isolation': self.name}
+        if git(cwd, 'status', '--porcelain', '--untracked-files=no').strip():
+            raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
+        excluded = list(filter(None, git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
+        baseline = git(cwd, 'rev-parse', 'HEAD').strip()
+        expected_commondir = git_common_dir(cwd)
+        self.root.mkdir(parents=True, exist_ok=True)
+        target = self.root / task['id']
+        branch = 'hub/' + task['id']
+        git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
+        actual_gitdir, actual_common = verify_worktree_git_pointers(
+            target, expected_commondir=expected_commondir)
+        ref_snapshot = snapshot_refs(cwd)
+        return {
+            'workspace': str(target),
+            'baseline': baseline,
+            'excluded_untracked_files': excluded,
+            'workspace_gitdir': str(actual_gitdir),
+            'workspace_commondir': str(actual_common),
+            'workspace_branch': branch,
+            'ref_snapshot': ref_snapshot,
+            'workspace_isolation': self.name,
+        }
+
+    def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
+        _check_workspace_backend_match(workspace, self.name, self.data_dir)
+        return verify_worktree_git_pointers(
+            workspace, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
+
+    def cleanup(self, item):
+        _check_workspace_backend_match(item.get('path'), self.name, self.data_dir)
+        path = Path(item['path'])
+        if path.is_symlink():
+            raise HubError('WORKSPACE_GIT_TAMPERED', '工作区目录为符号链接，已拒绝清理')
+        if path.is_dir():
+            expected_gitdir = item.get('expected_gitdir')
+            expected_commondir = item.get('expected_commondir')
+            if expected_commondir is None and item.get('cwd'):
+                expected_commondir = str(git_common_dir(item['cwd']))
+            self.verify(
+                path,
+                expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir,
+            )
+            removed = run_safe_git(item['cwd'], 'worktree', 'remove', str(path), timeout=60)
+            if removed.returncode:
+                return '移除 worktree 失败：' + removed.stderr.strip()[:200]
+        branch_name = item.get('workspace_branch') or ('hub/' + item['task_id'])
+        branch = run_safe_git(item['cwd'], 'branch', '-d', branch_name, timeout=60)
+        return None if not branch.returncode else '保留分支 ' + branch_name + '：' + branch.stderr.strip()[:200]
+
+    def _bounded_diff(self, cwd, baseline, budget, expected_gitdir=None, expected_commondir=None):
+        return self._bounded_diff_with(
+            baseline,
+            budget,
+            lambda *args, **kw: popen_safe_git(
+                cwd, *args, expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir, **kw),
+            lambda *args: git(
+                cwd, *args, expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir),
+        )
+
+    def artifacts(self, task):
+        if task['mode'] != 'edit_worktree':
+            return {}
+        cwd = task['workspace']
+        _check_workspace_backend_match(cwd, self.name, self.data_dir)
+        expected_gitdir = task.get('workspace_gitdir')
+        expected_commondir = task.get('workspace_commondir')
+        if expected_commondir is None and task.get('cwd'):
+            expected_commondir = str(git_common_dir(task['cwd']))
+        actual_gitdir, actual_common = verify_worktree_git_pointers(
+            cwd, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
+        expected_gitdir = str(actual_gitdir)
+        expected_commondir = str(actual_common)
+        return self._collect_artifacts_with(
+            task,
+            cwd,
+            lambda *args, **kw: popen_safe_git(
+                cwd, *args, expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir, **kw),
+            lambda *args: git(
+                cwd, *args, expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir),
+        )
+
+
 class CloneBackend(IsolationBackend):
-    """Placeholder for git-clone workspace isolation (implemented in T2/T3/T6)."""
+    """Shared git-clone workspace isolation backend (prepare/verify/config in T2; retrieval in T3; prune in T6)."""
     name = 'clone'
 
     def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
@@ -738,17 +774,117 @@ class CloneBackend(IsolationBackend):
             f'clone 工作区隔离后端尚未实现（{operation}），由后续任务提供',
         )
 
-    def prepare(self, task):
-        self._not_implemented('prepare')
+    def cleanup_orphan_partials(self):
+        from .isolation_clone import cleanup_orphan_partials
+        return cleanup_orphan_partials(self.root)
 
-    def artifacts(self, task):
-        self._not_implemented('artifacts')
+    def prepare(self, task):
+        from .isolation_clone import (
+            check_baseline_exists,
+            overwrite_clone_git_config,
+            prepare_clone_workspace,
+            verify_clone_identity,
+        )
+        cwd = Path(task['cwd']).resolve()
+        if not cwd.is_dir():
+            raise HubError('INVALID_WORKSPACE', '目录不存在')
+        if task.get('workspace'):
+            _check_workspace_backend_match(task['workspace'], self.name, self.data_dir)
+            workspace = Path(task['workspace'])
+            preserved = {
+                k: task[k]
+                for k in ('workspace', 'baseline', 'excluded_untracked_files',
+                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch',
+                          'workspace_dev', 'workspace_ino', 'workspace_isolation')
+                if k in task
+            }
+            preserved['workspace_isolation'] = task_isolation(preserved, default=self.name)
+            if preserved['workspace_isolation'] != self.name:
+                raise HubError('INVALID_WORKSPACE', f'工作区隔离类型不匹配: {preserved["workspace_isolation"]!r}')
+            if task['mode'] == 'edit_worktree':
+                check_baseline_exists(cwd, preserved.get('baseline'))
+                expected_commondir = preserved.get('workspace_commondir') or str(git_common_dir(cwd))
+                actual_gitdir, actual_common, dev, ino = verify_clone_identity(
+                    workspace,
+                    expected_commondir=expected_commondir,
+                    expected_dev=preserved.get('workspace_dev'),
+                    expected_ino=preserved.get('workspace_ino'),
+                )
+                overwrite_clone_git_config(workspace)
+                preserved['workspace_gitdir'] = str(actual_gitdir)
+                preserved['workspace_commondir'] = str(actual_common)
+                preserved['workspace_dev'] = dev
+                preserved['workspace_ino'] = ino
+                preserved['ref_snapshot'] = snapshot_refs(cwd)
+            elif not workspace.is_dir():
+                raise HubError('INVALID_WORKSPACE', '原工作区已不存在')
+            return preserved
+        if task['mode'] in {'read_only', 'text_only', 'delegate'}:
+            return {'workspace': str(cwd), 'workspace_isolation': self.name}
+        return prepare_clone_workspace(self.root, task)
 
     def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
-        self._not_implemented('verify')
+        from .isolation_clone import verify_clone_identity
+        _check_workspace_backend_match(workspace, self.name, self.data_dir)
+        exp_common = expected_commondir
+        exp_dev = None
+        exp_ino = None
+        if isinstance(task, dict):
+            if exp_common is None:
+                exp_common = task.get('workspace_commondir')
+            if exp_common is None and task.get('cwd'):
+                exp_common = str(git_common_dir(task['cwd']))
+            exp_dev = task.get('workspace_dev')
+            exp_ino = task.get('workspace_ino')
+        actual_gitdir, actual_common, _, _ = verify_clone_identity(
+            workspace,
+            expected_commondir=exp_common,
+            expected_dev=exp_dev,
+            expected_ino=exp_ino,
+        )
+        return actual_gitdir, actual_common
 
-    def check_ref_integrity(self, task):
-        self._not_implemented('check_ref_integrity')
+    def artifacts(self, task):
+        from .isolation_clone import (
+            overwrite_clone_git_config,
+            popen_clone_git,
+            run_clone_git,
+            verify_clone_identity,
+        )
+        if task['mode'] != 'edit_worktree':
+            return {}
+        cwd = task['workspace']
+        _check_workspace_backend_match(cwd, self.name, self.data_dir)
+        expected_commondir = task.get('workspace_commondir')
+        if expected_commondir is None and task.get('cwd'):
+            expected_commondir = str(git_common_dir(task['cwd']))
+        expected_dev = task.get('workspace_dev')
+        expected_ino = task.get('workspace_ino')
+        verify_clone_identity(
+            cwd,
+            expected_commondir=expected_commondir,
+            expected_dev=expected_dev,
+            expected_ino=expected_ino,
+        )
+        overwrite_clone_git_config(cwd)
+        return self._collect_artifacts_with(
+            task,
+            cwd,
+            lambda *args, **kw: popen_clone_git(
+                cwd, *args,
+                expected_commondir=expected_commondir,
+                expected_dev=expected_dev,
+                expected_ino=expected_ino,
+                **kw),
+            lambda *args: run_clone_git(
+                cwd, *args,
+                expected_commondir=expected_commondir,
+                expected_dev=expected_dev,
+                expected_ino=expected_ino,
+                timeout=30,
+                check=True,
+            ).stdout,
+        )
 
     def cleanup(self, item):
         self._not_implemented('cleanup')
@@ -775,12 +911,33 @@ class Workspaces:
 
     def backend_for(self, task_or_name):
         name = task_isolation(task_or_name)
+        if isinstance(task_or_name, dict):
+            ws_path = task_or_name.get('workspace') or task_or_name.get('path')
+            _check_workspace_backend_match(ws_path, name, self.data_dir)
         backend = self._backends.get(name)
         if backend is None:
             if name == 'container':
                 raise HubError('ISOLATION_NOT_IMPLEMENTED', 'container 工作区隔离后端尚未实现')
             raise HubError('INVALID_WORKSPACE', f'未注册的工作区隔离后端: {name}')
         return backend
+
+    def planned_workspace(self, task, isolation=None):
+        """Return the concrete workspace path used for scheduling occupancy and quarantine checks."""
+        if task.get('workspace'):
+            return task['workspace']
+        if task.get('mode') != 'edit_worktree':
+            return task['cwd']
+        backend = self.backend_for(isolation if isolation is not None else task)
+        return str(backend.root / task['id'])
+
+    def cleanup_orphan_partials(self):
+        """Scan and remove orphan *.partial clone directories at startup."""
+        removed = []
+        for backend in self._backends.values():
+            hook = getattr(backend, 'cleanup_orphan_partials', None)
+            if callable(hook):
+                removed.extend(hook())
+        return removed
 
     def prepare(self, task):
         return self.backend_for(task).prepare(task)
