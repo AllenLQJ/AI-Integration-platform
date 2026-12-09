@@ -8,7 +8,7 @@ import urllib.request
 from pathlib import Path
 from agent_hub.daemon import make_server
 from agent_hub.service import Service
-from test_service import Fake
+from hub_fixtures import Fake
 
 
 class DaemonTests(unittest.TestCase):

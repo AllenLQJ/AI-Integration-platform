@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from agent_hub.adapters.muse import Muse
+from agent_hub.models import HubError
 
 
 class MuseCancelTests(unittest.TestCase):
@@ -114,3 +115,46 @@ class MuseCancelTests(unittest.TestCase):
         Path(self.temp.name, 'muse-owned-messages.json').write_text(json.dumps(expected))
         self.history = [dict(seq=5+i, role='user', text=text) for i, text in enumerate(expected)]
         self.assertFalse(self.execute(foreign=True)['remote_cancelled'])
+
+
+class MuseOutputCleanupTests(unittest.TestCase):
+    def test_unconfirmed_local_stop_does_not_open_a_second_remote_consumer(self):
+        with tempfile.TemporaryDirectory() as td:
+            task = dict(id='muse-unknown',prompt='question',workspace=td,log_dir=td,deadline=time.time()+4)
+            def fake_process(*args, **kwargs):
+                args[6]('accepted', {'session_id':'original-session','baseline':4})
+                raise HubError('CANCELLED','stop unconfirmed', {'local_process_stopped':False})
+            bot = Muse('fixture',env={'HUB_MUSE_STATE_DIR':td})
+            with patch('agent_hub.adapters.muse.run_process',side_effect=fake_process) as run:
+                with self.assertRaises(HubError) as error:
+                    bot.run(task,threading.Event(),lambda *_:None)
+            self.assertEqual(run.call_count,1)
+            self.assertFalse(error.exception.details['remote_cancelled'])
+            self.assertFalse(error.exception.details['local_process_stopped'])
+
+    def test_cancel_uses_the_observed_acceptance_without_rereading_the_full_stdout(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); logs = root/'logs'; logs.mkdir()
+            context = {'session_id':'original-session','baseline':4}
+            (logs/'stdout.log').write_text(json.dumps({'hub_event':{'kind':'accepted','data':context}})+'\n')
+            task = dict(id='muse-cleanup',prompt='question',workspace=td,log_dir=str(logs),deadline=time.time()+4)
+            cleanup = []
+            def fake_process(argv, cwd, env, cancel, deadline, log_dir, event, **kwargs):
+                if 'agent_hub.adapters.muse_worker' in argv:
+                    event('accepted',context)
+                    raise HubError('CANCELLED','stopped')
+                request = json.loads(Path(argv[-1]).read_text(encoding='utf-8'))
+                cleanup.append(request['cancel_context'])
+                return 0,json.dumps({'hub_result':{'remote_cancelled':True}}),'',{}
+            original = Path.read_text
+            def no_full_log_read(path, *args, **kwargs):
+                if path.name == 'stdout.log':
+                    raise AssertionError('cancellation must not load the entire stdout log')
+                return original(path,*args,**kwargs)
+            bot = Muse('fixture',env={'HUB_MUSE_STATE_DIR':td})
+            with patch('agent_hub.adapters.muse.run_process',side_effect=fake_process), patch.object(Path,'read_text',no_full_log_read):
+                with self.assertRaises(HubError) as error:
+                    bot.run(task,threading.Event(),lambda *_:None)
+            self.assertEqual(error.exception.code,'CANCELLED')
+            self.assertTrue(error.exception.details['remote_cancelled'])
+            self.assertEqual(cleanup,[context])

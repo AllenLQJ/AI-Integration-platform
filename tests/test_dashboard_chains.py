@@ -1,5 +1,6 @@
 import json
 import tempfile
+import tracemalloc
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -10,6 +11,8 @@ from agent_hub.dashboard_chains import DashboardChains
 from agent_hub.models import HubError
 from agent_hub.store import Store
 from agent_hub.verification import Verification
+from agent_hub.work_items import WorkItems
+from hub_fixtures import trace_queries
 
 
 class DashboardChainsTests(unittest.TestCase):
@@ -252,6 +255,69 @@ class DashboardChainsTests(unittest.TestCase):
             self.chains.detail('missing')
         self.assertEqual(caught.exception.code, 'TASK_NOT_FOUND')
 
+
+class DashboardReadBudgetTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / 'tasks.db')
+        self.verification = Verification(self.store, None)
+        self.items = WorkItems(self.store)
+        self.service = SimpleNamespace(store=self.store, verification=self.verification, adapters={})
+        self.service.call = lambda tool, args: self.store.get(args['task_id']).get('result', {})
+        self.dashboard = Dashboard(self.service)
+        self.chains = DashboardChains(self.dashboard)
+
+    def seed(self, count, title='Visible container', agent='coder'):
+        item = self.items.create('item-' + str(count) + title, title=title)
+        with self.store.connection(write=True) as db:
+            for i in range(count):
+                ident = item['work_item_id'] + str(i)
+                data = json.dumps(dict(agent=agent, prompt='ordinary prompt', mode='read_only', result={'answer': 'done'}))
+                db.execute('INSERT INTO tasks(id,request_id,digest,state,data,created,updated) VALUES (?,?,?,?,?,?,?)',
+                           (ident, ident, 'd', 'succeeded', data, i, i))
+                db.execute('INSERT INTO work_item_members VALUES (?,?,?,?,?,?)',
+                           (item['work_item_id'], ident, 'development', None, i, ident))
+        return item['work_item_id']
+
+    def test_chain_detail_uses_bounded_batch_queries(self):
+        wid = self.seed(50)
+        queries = []
+        with trace_queries(self.store, queries, ('SELECT',)):
+            detail = self.chains.detail(wid)
+        self.assertEqual(len(detail['nodes']), 50)
+        self.assertEqual(sum(m['text'] == 'done' for m in detail['messages']), 50)
+        self.assertLessEqual(len(queries), 16, 'chain reads must not grow by several SELECTs per node')
+
+    def test_chain_projection_releases_history_before_global_trimming(self):
+        wid = self.seed(10)
+        payload = json.dumps({'message': 'x' * 10000, 'role': 'assistant'})
+        with self.store.connection(write=True) as db:
+            ids = [row['id'] for row in db.execute('SELECT id FROM tasks')]
+            db.executemany('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
+                           [(ident, 'message', payload, i) for ident in ids for i in range(50)])
+        tracemalloc.start()
+        try:
+            detail = self.chains.detail(wid)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertLessEqual(sum(len(m['text']) for m in detail['messages']), 1000000)
+        self.assertLess(peak, 12 * 1024 * 1024, 'bounded output must not retain all raw and projected histories')
+
+    def test_visible_title_is_searchable_literal_and_respects_member_filters(self):
+        wid = self.seed(2, 'Release 100%_done')
+        self.seed(1, 'Release 100XXdone', agent='reviewer')
+        found = self.chains.chains(q='100%_done', state='succeeded', agent='coder')['items']
+        self.assertEqual([item['id'] for item in found], [wid])
+        self.assertEqual(self.chains.chains(q='100%_done', agent='reviewer')['items'], [])
+
+    def test_work_item_title_is_redacted_before_returning_to_browser(self):
+        wid = self.seed(1, 'Release api_key=DEMO_SECRET C:\\private\\source.txt')
+        title = self.chains.detail(wid)['chain']['title']
+        self.assertNotIn('DEMO_SECRET', title)
+        self.assertNotIn('private', title)
+        self.assertIn('[REDACTED]', title)
 
 if __name__ == '__main__':
     unittest.main()

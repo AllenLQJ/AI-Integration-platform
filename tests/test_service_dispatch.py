@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from agent_hub.models import HubError
 from agent_hub.service import Service
-from test_service import Fake
+from hub_fixtures import Fake
 
 CONTROLLED = ('continue_task', 'cancel_task', 'verify_task', 'record_verification', 'switch_executor',
               'record_external_verification', 'record_activity', 'link_task', 'reconcile_task', 'claim_controller')

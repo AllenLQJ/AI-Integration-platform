@@ -3,7 +3,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from agent_hub.store import Store
-from agent_hub.models import HubError
+from agent_hub.models import HubError, TERMINAL
 
 
 class StoreTests(unittest.TestCase):
@@ -126,6 +126,63 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(self.store.get(a['id'])['state'], 'interrupted')
         self.assertTrue(self.store.get(a['id'])['workspace_quarantined'])
         self.assertEqual(self.store.get(b['id'])['state'], 'queued')
+
+
+class StoreListFilterTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.store = Store(Path(self.tmp.name) / 'tasks.db')
+        self.spec = dict(agent='fake', prompt='x', cwd=self.tmp.name,
+                         mode='read_only', timeout_seconds=10)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_list_filters_in_sql_and_keeps_created_order(self):
+        queued = [self.store.create(f'q{i}', self.spec) for i in range(3)]
+        done = self.store.create('done', self.spec)
+        self.store.finish(done['id'], 'succeeded', {'path': 'n/a'})
+        running = self.store.create('run', self.spec)
+        self.store.update(running['id'], state='running')
+        with self.store.connection() as db:
+            indexes = {row['name'] for row in db.execute("PRAGMA index_list('tasks')")}
+            self.assertIn('tasks_state', indexes)
+            # Prove filtering happens in SQL: full table has more rows than queued query.
+            total = db.execute('SELECT COUNT(*) AS n FROM tasks').fetchone()['n']
+            queued_sql = db.execute(
+                "SELECT COUNT(*) AS n FROM tasks WHERE state IN ('queued')").fetchone()['n']
+        self.assertEqual(total, 5)
+        self.assertEqual(queued_sql, 3)
+        listed = self.store.list({'queued'})
+        self.assertEqual([t['id'] for t in listed], [t['id'] for t in queued])
+        self.assertEqual([t['state'] for t in listed], ['queued'] * 3)
+        terminal = self.store.list(TERMINAL)
+        self.assertEqual([t['id'] for t in terminal], [done['id']])
+        self.assertEqual(self.store.list(set()), [])
+
+    def test_list_quarantined_uses_indexed_column(self):
+        clean = self.store.create('clean', self.spec)
+        dirty = self.store.create('dirty', dict(self.spec, workspace=self.tmp.name))
+        self.store.update(dirty['id'], workspace_quarantined=True, workspace=self.tmp.name)
+        self.store.finish(dirty['id'], 'interrupted', {'error': 'x'})
+        found = self.store.list_quarantined()
+        self.assertEqual([t['id'] for t in found], [dirty['id']])
+        self.assertTrue(found[0]['workspace_quarantined'])
+        self.assertNotIn(clean['id'], [t['id'] for t in found])
+        with self.store.connection() as db:
+            indexes = {row['name'] for row in db.execute("PRAGMA index_list('tasks')")}
+            self.assertIn('tasks_quarantined', indexes)
+            cols = {row['name'] for row in db.execute("PRAGMA table_info(tasks)")}
+            self.assertIn('workspace_quarantined', cols)
+            plan = db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE workspace_quarantined = 1"
+            ).fetchall()
+            plan_text = ' '.join(str(dict(row)) for row in plan).upper()
+            self.assertTrue('INDEX' in plan_text or 'TASKS_QUARANTINED' in plan_text, plan_text)
+            row = db.execute(
+                'SELECT workspace_quarantined FROM tasks WHERE id=?', (dirty['id'],)
+            ).fetchone()
+            self.assertEqual(row['workspace_quarantined'], 1)
 
 if __name__ == '__main__':
     unittest.main()

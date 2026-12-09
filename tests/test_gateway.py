@@ -5,7 +5,7 @@ from pathlib import Path
 from PIL import Image
 from agent_hub.models import HubError
 from agent_hub.service import Service
-from test_service import Fake
+from hub_fixtures import Fake
 
 
 class GatewayTests(unittest.TestCase):

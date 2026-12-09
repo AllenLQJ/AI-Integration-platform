@@ -6,9 +6,11 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from agent_hub.dashboard import Dashboard
+from agent_hub.dashboard_chains import DashboardChains
 from agent_hub.models import HubError
 from agent_hub.store import Store
 from agent_hub.verification import Verification
+from hub_fixtures import PausedServiceTestCase
 
 
 class DashboardTests(unittest.TestCase):
@@ -221,6 +223,38 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(detail['artifacts'][0]['logical_id'], 'artifact://a')
         self.assertNotIn('url', detail['artifacts'][0])
 
+
+class DashboardHistoryTests(PausedServiceTestCase):
+    def test_unreadable_results_preserve_chain_and_execution_truth(self):
+        for content in (None, 'broken-json', '[]'):
+            with self.subTest(content=content):
+                task = self.task('broken-' + str(content))
+                path = self.root / (task['id'] + '.json')
+                if content is not None:
+                    path.write_text(content, encoding='utf-8')
+                self.service.store.finish(task['id'], 'succeeded', {'path': str(path)})
+                child = self.task('child-' + str(content), parent_id=task['id'])
+                self.service.store.finish(child['id'], 'succeeded', {'answer': 'retained child answer'})
+                result = self.service.call('get_result', {'task_id': task['id']})
+                self.assertEqual(result['state'], 'succeeded')
+                self.assertFalse(result['result_available'])
+                self.assertEqual(result['result_error_code'], 'RESULT_UNAVAILABLE')
+                detail = Dashboard(self.service).detail(task['id'])
+                self.assertTrue(any('结果文件不可用' in m['text'] for m in detail['messages']))
+                chain = DashboardChains(Dashboard(self.service)).detail(child['id'])
+                self.assertEqual(len(chain['nodes']), 2)
+                self.assertTrue(any(m['text'] == 'retained child answer' for m in chain['messages']))
+
+    def test_older_event_pages_are_chronological_and_exclusive(self):
+        task = self.task('history')
+        for i in range(450):
+            self.service.store.event(task['id'], 'progress', {'index': i})
+        latest = Dashboard(self.service).events(task['id'], before_seq=9223372036854775807)
+        self.assertEqual(len(latest['events']), 200)
+        older = Dashboard(self.service).events(task['id'], before_seq=latest['events'][0]['seq'])
+        self.assertEqual(len(older['events']), 200)
+        self.assertLess(older['events'][-1]['seq'], latest['events'][0]['seq'])
+        self.assertEqual([e['data']['index'] for e in older['events']], list(range(50, 250)))
 
 if __name__ == '__main__':
     unittest.main()

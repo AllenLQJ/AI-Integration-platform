@@ -1,27 +1,17 @@
-import subprocess
+import os
 import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 from agent_hub.service import Service
-from agent_hub.models import HubError
+from agent_hub.models import HubError, TERMINAL
 from agent_hub.workspaces import Workspaces
-
-
-class Fake:
-    capabilities = ['read_only', 'edit_worktree', 'continue']
-    remote_cancel = True
-    def __init__(self):
-        self.calls = 0
-    def diagnose(self):
-        return {'available': True, 'capabilities': self.capabilities}
-    def run(self, task, cancel, event):
-        self.calls += 1
-        event('progress', {'message': 'started'})
-        if task['prompt'] == 'wait':
-            cancel.wait(30)
-        return {'answer': task['prompt'], 'session_id': 'native-123'}
+from hub_fixtures import Fake, PausedServiceTestCase, count_queued_reads
+from hub_fixtures import git as run_git
 
 
 class ServiceTests(unittest.TestCase):
@@ -166,11 +156,9 @@ class ServiceTests(unittest.TestCase):
     def test_worktree_and_dirty_rejection(self):
         repo = self.root / '原仓库'
         repo.mkdir()
-        def git(*args):
-            return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True)
-        git('init'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@localhost')
+        run_git(repo, 'init'); run_git(repo, 'config', 'user.name', 'Test'); run_git(repo, 'config', 'user.email', 'test@localhost')
         (repo / 'a.txt').write_text('base')
-        git('add', '.'); git('commit', '-m', 'base')
+        run_git(repo, 'add', '.'); run_git(repo, 'commit', '-m', 'base')
         ws = Workspaces(self.root / 'data')
         result = ws.prepare(dict(id='123abc', cwd=str(repo), mode='edit_worktree'))
         (Path(result['workspace']) / 'a.txt').write_text('edited')
@@ -185,8 +173,7 @@ class ServiceTests(unittest.TestCase):
     def test_untracked_files_are_preserved_and_excluded_from_head_worktree(self):
         repo = self.root / '原仓库'
         repo.mkdir()
-        def git(*args):
-            return subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True).stdout
+        git = partial(run_git, repo)
         git('init'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@localhost')
         (repo / 'a.txt').write_text('base')
         git('add', '.'); git('commit', '-m', 'base')
@@ -252,11 +239,9 @@ class ServiceTests(unittest.TestCase):
     def test_failed_edit_preserves_partial_diff_and_logs(self):
         repo = self.root / 'failed repo'
         repo.mkdir()
-        def git(*args):
-            subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True)
-        git('init'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@localhost')
+        run_git(repo, 'init'); run_git(repo, 'config', 'user.name', 'Test'); run_git(repo, 'config', 'user.email', 'test@localhost')
         (repo / 'a.txt').write_text('base')
-        git('add', '.'); git('commit', '-m', 'base')
+        run_git(repo, 'add', '.'); run_git(repo, 'commit', '-m', 'base')
         def fail(task, cancel, event):
             (Path(task['workspace']) / 'a.txt').write_text('partial edit')
             raise HubError('CLI_FAILED', 'executor failed',
@@ -276,11 +261,9 @@ class ServiceTests(unittest.TestCase):
                                concurrency=2, per_agent_concurrency={'fake': 2})
         repo = self.root / 'dynamic repo'
         repo.mkdir()
-        def git(*args):
-            subprocess.run(['git', '-C', str(repo), *args], capture_output=True, check=True)
-        git('init'); git('config', 'user.name', 'Test'); git('config', 'user.email', 'test@localhost')
+        run_git(repo, 'init'); run_git(repo, 'config', 'user.name', 'Test'); run_git(repo, 'config', 'user.email', 'test@localhost')
         (repo / 'a.txt').write_text('base')
-        git('add', '.'); git('commit', '-m', 'base')
+        run_git(repo, 'add', '.'); run_git(repo, 'commit', '-m', 'base')
         task = self.submit(request_id='dynamic-edit', cwd=str(repo), mode='edit_worktree', prompt='wait')
         deadline = time.time() + 5
         workspace = None
@@ -301,5 +284,456 @@ class ServiceTests(unittest.TestCase):
             time.sleep(.03)
         self.assertEqual(self.fake.calls, 2)
         self.service.call('cancel_task', {'task_id': reader['id']})
+
+
+class SlowDiagnose:
+    capabilities = ['read_only']
+    remote_cancel = False
+
+    def __init__(self, delay, started, released):
+        self.delay = delay
+        self.started = started
+        self.released = released
+        self.calls = 0
+
+    def diagnose(self):
+        self.calls += 1
+        self.started.set()
+        self.released.wait(timeout=5)
+        time.sleep(self.delay)
+        return {'available': True, 'capabilities': list(self.capabilities)}
+
+    def permission_policy(self, mode):
+        return {'enforced_by': 'test', 'enforced': True, 'allows_write': False}
+
+    def run(self, task, cancel, event):
+        return {'answer': 'ok'}
+
+
+class FastFake:
+    capabilities = ['read_only']
+    remote_cancel = False
+    calls = 0
+
+    def diagnose(self):
+        return {'available': True}
+
+    def permission_policy(self, mode):
+        return {'enforced_by': 'test', 'enforced': True, 'allows_write': False}
+
+    def run(self, task, cancel, event):
+        self.calls += 1
+        return {'answer': 'ok'}
+
+
+class ListAgentsLockTests(unittest.TestCase):
+    def test_list_agents_diagnose_does_not_block_other_calls(self):
+        root = Path(tempfile.mkdtemp())
+        started = threading.Event()
+        released = threading.Event()
+        slow = SlowDiagnose(0.01, started, released)
+        fast = FastFake()
+        service = Service(root / "data", {"slow": slow, "fast": fast}, concurrency=1)
+        try:
+            task = service.store.create(
+                "probe",
+                dict(agent="fast", prompt="x", cwd=str(root), mode="read_only", timeout_seconds=10),
+            )
+            results = {}
+
+            def list_agents():
+                results["agents"] = service.call("list_agents", {})
+
+            def get_task_while_diagnose_runs():
+                started.wait(timeout=5)
+                begin = time.monotonic()
+                results["task"] = service.call("get_task", {"task_id": task["id"]})
+                results["task_wait"] = time.monotonic() - begin
+
+            with ThreadPoolExecutor(2) as pool:
+                first = pool.submit(list_agents)
+                second = pool.submit(get_task_while_diagnose_runs)
+                self.assertTrue(started.wait(timeout=5))
+                deadline = time.monotonic() + 2
+                while "task" not in results and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertIn("task", results)
+                self.assertLess(results["task_wait"], 0.5)
+                released.set()
+                first.result(timeout=5)
+                second.result(timeout=5)
+            self.assertIn("slow", results["agents"])
+            self.assertTrue(results["agents"]["slow"]["available"])
+            self.assertEqual(results["task"]["id"], task["id"])
+            self.assertEqual(slow.calls, 1)
+        finally:
+            service.close()
+
+
+class StuckFake:
+    capabilities = ['read_only']
+    remote_cancel = False
+
+    def __init__(self, started, release):
+        self.started = started
+        self.release = release
+
+    def diagnose(self):
+        return {'available': True}
+
+    def permission_policy(self, mode):
+        return {'enforced_by': 'test', 'enforced': True, 'allows_write': False}
+
+    def run(self, task, cancel, event):
+        self.started.set()
+        # Stay running so concurrency stays full until the test releases.
+        self.release.wait(timeout=30)
+        return {'answer': 'ok'}
+
+
+class SchedulerWakeupTests(unittest.TestCase):
+    def test_idle_scheduler_does_not_scan_the_queue_twenty_times_per_second(self):
+        with tempfile.TemporaryDirectory() as td:
+            service = Service(Path(td) / 'data', {'fake': Fake()})
+            try:
+                calls = []
+                with count_queued_reads(service.store, calls):
+                    time.sleep(1.05)
+                self.assertLessEqual(len(calls), 4)
+            finally:
+                service.close()
+
+    def test_full_slots_skip_queue_reads_and_completion_wakes_a_followup(self):
+        started, release, followed = threading.Event(), threading.Event(), threading.Event()
+        class Gated(Fake):
+            def run(self, task, cancel, event):
+                if task['prompt'] == 'first':
+                    started.set()
+                    release.wait(4)
+                else:
+                    followed.set()
+                return {'answer': 'done'}
+        with tempfile.TemporaryDirectory() as td:
+            service = Service(Path(td) / 'data', {'fake': Gated()}, concurrency=1)
+            try:
+                service.submit('first', 'fake', 'first', td, 'read_only')
+                self.assertTrue(started.wait(2))
+                service.submit('second', 'fake', 'second', td, 'read_only')
+                calls = []
+                with count_queued_reads(service.store, calls):
+                    time.sleep(.25)
+                    self.assertEqual(calls, [])
+                    release.set()
+                    self.assertTrue(followed.wait(.6), 'completion should notify the scheduler without waiting for fallback')
+            finally:
+                release.set()
+                service.close()
+
+    def test_schedule_skips_quarantine_reads_when_idle_or_full(self):
+        root = Path(tempfile.mkdtemp())
+        started = threading.Event()
+        release = threading.Event()
+        stuck = StuckFake(started, release)
+        service = Service(root / 'data', {'fake': stuck}, concurrency=1)
+        try:
+            calls = {'n': 0}
+            original_q = service.store.list_quarantined
+
+            def counting_q():
+                calls['n'] += 1
+                return original_q()
+
+            service.store.list_quarantined = counting_q
+            before = calls['n']
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                self.assertEqual(calls['n'], before, 'list_quarantined called while queue empty')
+                time.sleep(0.05)
+
+            # Fill concurrency with a really running worker (not a fake active entry).
+            (root / 'b').mkdir(parents=True, exist_ok=True)
+            for i in range(3):
+                (root / f'q{i}').mkdir(parents=True, exist_ok=True)
+            service.store.create(
+                'blocker', dict(agent='fake', prompt='x', cwd=str(root / 'b'),
+                                mode='read_only', timeout_seconds=30))
+            self.assertTrue(started.wait(timeout=5), 'stuck worker did not start')
+            for i in range(3):
+                service.store.create(
+                    f'queued{i}', dict(agent='fake', prompt='x', cwd=str(root / f'q{i}'),
+                                       mode='read_only', timeout_seconds=10))
+            before = calls['n']
+            deadline = time.monotonic() + 0.5
+            while time.monotonic() < deadline:
+                with service.lock:
+                    self.assertGreaterEqual(len(service.active), 1)
+                self.assertEqual(calls['n'], before, 'list_quarantined called while concurrency full')
+                time.sleep(0.05)
+
+            release.set()
+            # Wait until active drains so queued can be considered; quarantine may then be called.
+            deadline = time.monotonic() + 3
+            while calls['n'] == before and time.monotonic() < deadline:
+                time.sleep(0.05)
+            self.assertGreater(calls['n'], before, 'list_quarantined not called with queued+room')
+        finally:
+            release.set()
+            service.close()
+
+
+class ScheduleQuarantineTests(unittest.TestCase):
+    def test_schedule_does_not_full_scan_per_queued_task(self):
+        root = Path(tempfile.mkdtemp())
+        fake = FastFake()
+        service = Service(root / 'data', {'fake': fake}, concurrency=1)
+        try:
+            calls = []
+            pass_observed = threading.Event()
+            original_list = service.store.list
+            original_q = service.store.list_quarantined
+
+            def counting_list(states=None):
+                calls.append(('list', None if states is None else frozenset(states)))
+                return original_list(states)
+
+            def counting_q():
+                calls.append(('quarantined', None))
+                pass_observed.set()
+                return original_q()
+
+            # Seed and instrument atomically: an in-flight pass must not call
+            # the original list() and then the newly installed quarantine spy.
+            with service.lock:
+                q = service.store.create('q0', dict(agent='fake', prompt='x', cwd=str(root),
+                                                    mode='read_only', timeout_seconds=10,
+                                                    workspace=str(root), workspace_quarantined=True))
+                service.store.finish(q['id'], 'interrupted', {'error': 'old'})
+                for i in range(5):
+                    service.store.create(f'queued{i}', dict(agent='fake', prompt='x', cwd=str(root / 'other'),
+                                                            mode='read_only', timeout_seconds=10))
+                service.store.list = counting_list
+                service.store.list_quarantined = counting_q
+            # Direct Store writes use the bounded recovery poll, not a fixed
+            # 50ms scheduling cadence. Observe a pass instead of sleeping .2s.
+            self.assertTrue(pass_observed.wait(2))
+            full_scans = [c for c in calls if c == ('list', None)]
+            self.assertEqual(full_scans, [], msg=f'unexpected full-table list calls: {calls}')
+            self.assertTrue(any(c[0] == 'quarantined' for c in calls), calls)
+            queued_filters = [c for c in calls if c[0] == 'list' and c[1] == frozenset({'queued'})]
+            self.assertGreaterEqual(len(queued_filters), 1)
+        finally:
+            service.close()
+
+
+class WorkspaceAdmissionTests(unittest.TestCase):
+    def test_quarantine_aliases_are_rejected_at_submission(self):
+        for kind in (['relative', 'case'] if os.name == 'nt' else ['relative']):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory(prefix='MixedCase-') as td:
+                root = Path(td)
+                (root / 'alias').mkdir()
+                alias = str(root / 'alias' / '..') if kind == 'relative' else str(root).lower()
+                service = Service(root / 'data', {'fake': Fake()}, per_agent_concurrency={'fake': 0})
+                try:
+                    task = service.store.create('old', dict(agent='fake', prompt='old', cwd=td,
+                        workspace=alias, workspace_quarantined=True, mode='read_only', timeout_seconds=30))
+                    service.store.finish(task['id'], 'interrupted', {})
+                    with self.assertRaises(HubError) as error:
+                        service.submit('new', 'fake', 'new', td, 'read_only')
+                    self.assertEqual(error.exception.code, 'WORKSPACE_UNCERTAIN')
+                finally:
+                    service.close()
+
+
+class ResultPublicationTests(unittest.TestCase):
+    def test_published_terminal_result_has_already_released_its_slot(self):
+        with tempfile.TemporaryDirectory() as td:
+            service = Service(Path(td) / 'data', {'fake': Fake()})
+            published, release = threading.Event(), threading.Event()
+            finish = service._finish_execution
+
+            def pause_after_publication(*args):
+                finish(*args)
+                published.set()
+                release.wait(4)
+
+            try:
+                with patch.object(service, '_finish_execution', pause_after_publication):
+                    task = service.submit('published', 'fake', 'hello', td, 'read_only')
+                    self.assertTrue(published.wait(4))
+                    self.assertTrue(service.call('get_result', {'task_id': task['id']})['ready'])
+                    self.assertNotIn(task['id'], service.active)
+            finally:
+                release.set()
+                service.close()
+
+    def test_postprocessing_failure_preserves_remote_uncertainty_and_blocks_resume(self):
+        class RemoteUnknown(Fake):
+            cancel_scope = 'remote_session'
+
+            def run(self, task, cancel, event):
+                raise HubError('REMOTE_STATE_UNKNOWN', 'remote outcome unknown', {'remote_cancelled': False})
+
+        with tempfile.TemporaryDirectory() as td:
+            service = Service(Path(td) / 'data', {'fake': RemoteUnknown()}, per_agent_concurrency={'fake': 0})
+            try:
+                task = service.submit('unknown', 'fake', 'work', td, 'edit_worktree')
+                service.store.update(task['id'], state='running', workspace=td, session_id='existing-session')
+                task = service.store.get(task['id'])
+                with self.assertLogs('agent_hub.service', level='ERROR'), patch.object(
+                        service.workspaces, 'artifacts', side_effect=OSError('synthetic collection failure')):
+                    service.execute(task, threading.Event())
+                final = service.store.get(task['id'])
+                self.assertEqual(final['state'], 'interrupted')
+                self.assertTrue(final.get('workspace_quarantined'))
+                result = service.call('get_result', {'task_id': task['id']})
+                self.assertFalse(result['remote_cancelled'])
+                self.assertEqual(result['error_code'], 'REMOTE_STATE_UNKNOWN')
+                with self.assertRaises(HubError):
+                    service.call('continue_task', dict(request_id='unsafe-resume', task_id=task['id'], prompt='next'))
+            finally:
+                service.close()
+
+    def test_write_and_replace_failures_release_slot_and_allow_followup(self):
+        for failure in ('write', 'replace'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as td:
+                service = Service(Path(td) / 'data', {'fake': Fake()}, concurrency=1)
+                self.addCleanup(service.close)
+                original_write, original_replace = Path.write_text, __import__('os').replace
+
+                def write(path, *args, **kwargs):
+                    if path.parent.name == 'results':
+                        raise OSError('synthetic full disk')
+                    return original_write(path, *args, **kwargs)
+
+                def replace(source, target):
+                    if Path(target).parent.name == 'results':
+                        raise OSError('synthetic replace failure')
+                    return original_replace(source, target)
+
+                target, replacement = ('pathlib.Path.write_text', write) if failure == 'write' else ('os.replace', replace)
+                try:
+                    with patch(target, replacement), patch.object(threading, 'excepthook'):
+                        first = service.submit('first', 'fake', 'hello', td, 'read_only')
+                        deadline = time.monotonic() + 4
+                        while time.monotonic() < deadline:
+                            current = service.store.get(first['id'])
+                            if current['state'] == 'failed' and first['id'] not in service.active:
+                                break
+                            time.sleep(.02)
+                        self.assertEqual(current['state'], 'failed')
+                        self.assertNotIn(first['id'], service.active)
+                        result = service.call('get_result', {'task_id': first['id']})
+                        self.assertEqual(result['error_code'], 'RESULT_PERSISTENCE_ERROR')
+                        self.assertNotIn('path', current['result'])
+                    second = service.submit('second', 'fake', 'next', td, 'read_only')
+                    deadline = time.monotonic() + 4
+                    while time.monotonic() < deadline:
+                        following = service.store.get(second['id'])
+                        if following['state'] == 'succeeded':
+                            break
+                        time.sleep(.02)
+                    self.assertEqual(following['state'], 'succeeded')
+                    self.assertEqual(list((service.root / 'results').glob('*.tmp')), [])
+                finally:
+                    service.close()
+
+
+class WorkspaceQuarantineTests(PausedServiceTestCase):
+    def test_unknown_remote_workspace_blocks_queued_and_new_tasks(self):
+        class Unknown(Fake):
+            cancel_scope = 'remote_session'
+
+            def run(self, task, cancel, event):
+                raise HubError('REMOTE_STATE_UNKNOWN', 'synthetic unknown', {'remote_cancelled': False})
+
+        self.service.adapters['fake'] = Unknown()
+        first = self.task('first')
+        queued = self.task('queued')
+        self.service.store.update(first['id'], state='running')
+        self.service.execute(first, threading.Event())
+        self.assertTrue(self.service.store.get(first['id']).get('workspace_quarantined'))
+        with self.assertRaises(HubError) as error:
+            self.task('new')
+        self.assertEqual(error.exception.code, 'WORKSPACE_UNCERTAIN')
+        self.service.per_agent_concurrency['fake'] = 1
+        end = time.monotonic() + 3
+        while time.monotonic() < end:
+            result = self.service.store.get(queued['id'])
+            if result['state'] in TERMINAL:
+                break
+            time.sleep(.02)
+        self.assertEqual(result['state'], 'interrupted')
+        self.assertEqual(result['result']['error_code'], 'WORKSPACE_UNCERTAIN')
+
+    def test_confirmed_remote_stop_does_not_quarantine(self):
+        task = self.task('confirmed')
+        self.service.adapters['fake'].cancel_scope = 'remote_session'
+        self.service._finish_execution(task, 'cancelled', {'remote_cancelled': True}, threading.Event())
+        self.assertFalse(self.service.store.get(task['id']).get('workspace_quarantined'))
+        self.assertEqual(self.task('new')['state'], 'queued')
+
+    def test_cancellation_before_executor_dispatch_does_not_quarantine(self):
+        task = self.task('cancel-before-dispatch')
+        task['acceptance'] = {'criteria': [{'id': 'review', 'kind': 'content_review', 'required': True}]}
+        self.service.adapters['fake'].cancel_scope = 'remote_session'
+        cancel = threading.Event()
+        with patch.object(self.service.verification, 'snapshot', side_effect=lambda *_: cancel.set()):
+            self.service.execute(task, cancel)
+        result = self.service.call('get_result', {'task_id': task['id']})
+        self.assertEqual(self.service.adapters['fake'].calls, 0)
+        self.assertEqual(result['state'], 'cancelled')
+        self.assertEqual(result['cancel_scope'], 'not_started')
+        self.assertFalse(self.service.store.get(task['id']).get('workspace_quarantined'))
+        self.assertEqual(self.task('new')['state'], 'queued')
+
+
+class ExecutionOutputTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def test_unconfirmed_local_stopping_blocks_workspace_reuse(self):
+        for remote_confirmed in (False, True):
+            with self.subTest(remote_confirmed=remote_confirmed):
+                class Unconfirmed(Fake):
+                    cancel_scope = 'local_process_tree'
+                    def run(self, task, cancel, event):
+                        raise HubError('PROCESS_STREAM_ERROR','wait timeout', {
+                            'local_process_stopped':False,'wait_timeout':True,'remote_cancelled':remote_confirmed})
+                service = Service(self.root/('local-unknown-'+str(remote_confirmed)),
+                    {'codex':Unconfirmed()},per_agent_concurrency={'codex':0})
+                try:
+                    task=service.submit('local-unknown','codex','work',str(self.root),'read_only')
+                    service.execute(service.store.get(task['id']),threading.Event())
+                    result=service.call('get_result',{'task_id':task['id']})
+                    self.assertEqual(result['state'],'interrupted')
+                    self.assertTrue(result['execution_uncertain'])
+                    self.assertEqual(result['remote_cancelled'],remote_confirmed)
+                    self.assertTrue(service.store.get(task['id'])['workspace_quarantined'])
+                finally:
+                    service.close()
+
+    def test_lost_remote_output_does_not_claim_the_remote_execution_failed_or_stopped(self):
+        for code in ('PROCESS_STREAM_ERROR', 'OUTPUT_TOO_LARGE'):
+            with self.subTest(code=code):
+                class RemoteOutputFailure(Fake):
+                    cancel_scope = 'remote_session'
+                    def run(self, task, cancel, event):
+                        raise HubError(code, 'output unavailable', {'local_process_stopped': True})
+                service = Service(self.root / code, {'fake': RemoteOutputFailure()}, per_agent_concurrency={'fake': 0})
+                try:
+                    task = service.submit(code, 'fake', 'work', str(self.root), 'read_only')
+                    task = service.store.get(task['id'])
+                    service.execute(task, threading.Event())
+                    final = service.store.get(task['id'])
+                    result = service.call('get_result', {'task_id': task['id']})
+                    self.assertEqual(final['state'], 'interrupted')
+                    self.assertTrue(final.get('workspace_quarantined'))
+                    self.assertFalse(result['remote_cancelled'])
+                    self.assertTrue(result['execution_uncertain'])
+                    self.assertEqual(result['error_code'], code)
+                finally:
+                    service.close()
 
 if __name__ == '__main__': unittest.main()

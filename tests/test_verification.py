@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 import threading
 from contextlib import contextmanager
@@ -10,7 +11,9 @@ from pathlib import Path
 from unittest.mock import patch
 from agent_hub.service import Service
 from agent_hub.models import HubError
-from agent_hub.verification import render
+from agent_hub.store import Store
+from agent_hub.verification import Verification, render, safe
+from hub_fixtures import PausedServiceTestCase, count_connections, git, trace_queries
 
 
 class Fake:
@@ -970,11 +973,9 @@ class VerificationTests(unittest.TestCase):
         # 沙箱允许仓库内部临时目录的 Git fixture；不修改本项目 Git 历史。
         with tempfile.TemporaryDirectory(prefix='.verification-fixture-', dir=Path.cwd()) as name:
             repo = Path(name)
-            def git(*args):
-                subprocess.run(['git', '-C', str(repo), *args], check=True, capture_output=True)
-            git('init'); git('config', 'user.name', 'Fixture'); git('config', 'user.email', 'fixture@localhost')
+            git(repo, 'init'); git(repo, 'config', 'user.name', 'Fixture'); git(repo, 'config', 'user.email', 'fixture@localhost')
             (repo / 'base.txt').write_text('base')
-            git('add', 'base.txt'); git('commit', '-m', 'fixture baseline')
+            git(repo, 'add', 'base.txt'); git(repo, 'commit', '-m', 'fixture baseline')
             criteria = [{'id': 'file', 'kind': 'file_exists', 'path': 'output.txt'},
                         {'id': 'hash', 'kind': 'sha256', 'path': 'output.txt', 'expected': hashlib.sha256(b'hello').hexdigest()},
                         {'id': 'artifact', 'kind': 'artifact_required'}]
@@ -1630,6 +1631,106 @@ class NodeTransferTests(unittest.TestCase):
                 self.sender.verify(self.task, rework_only=True)
         self.assertNotIn(self.task, self.sender.auto_rework_pending)
         self.assertEqual(self.sender.auto_rework_failures[self.task], 3)
+
+
+class VerificationBatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.store = Store(Path(self.tmp.name) / 'tasks.db')
+
+    def seed(self, count):
+        acceptance = {'criteria': [{'id': 'f', 'kind': 'file_exists', 'path': 'x'}]}
+        with self.store.connection(write=True) as db:
+            for i in range(count):
+                data = json.dumps({'agent': 'fake', 'prompt': 'history', 'acceptance': acceptance})
+                db.execute('INSERT INTO tasks(id,request_id,digest,state,data,created,updated) VALUES(?,?,?,?,?,?,?)',
+                           (str(i), str(i), 'd', 'succeeded', data, i, i))
+
+    def test_startup_batches_history_and_preserves_existing_verdicts(self):
+        verification = Verification(self.store, None)
+        self.seed(100)
+        with self.store.connection(write=True) as db:
+            db.execute('INSERT INTO verifications VALUES(?,?,?)', ('0', 'passed', '{"evidence":"kept"}'))
+            db.execute('INSERT INTO verifications VALUES(?,?,?)', ('1', 'verifying', '{"retry_count":2}'))
+        counts = []
+        with count_connections(self.store, counts):
+            recovered = Verification(self.store, None)
+        self.assertEqual(recovered.summary(self.store.get('0')), {'state': 'passed', 'evidence': 'kept'})
+        self.assertEqual(recovered.summary(self.store.get('1'))['state'], 'awaiting_verification')
+        self.assertEqual(recovered.summary(self.store.get('1'))['retry_count'], 2)
+        self.assertEqual(recovered.summary(self.store.get('99'))['state'], 'awaiting_verification')
+        self.assertEqual(len(recovered.pending_ids), 100)
+        self.assertLessEqual(len(counts), 3)
+
+    def test_startup_does_not_decode_entire_prompts_and_results(self):
+        self.seed(3)
+        with patch.object(self.store, 'list', side_effect=AssertionError('unbounded history payload read')):
+            verification = Verification(self.store, None)
+        self.assertEqual(verification.pending_ids, {'0', '1', '2'})
+
+    def test_pending_batches_candidates_and_respects_retry_deadlines(self):
+        self.seed(100)
+        verification = Verification(self.store, None)
+        with self.store.connection(write=True) as db:
+            db.execute("UPDATE verifications SET state='passed' WHERE task_id='0'")
+            db.execute("UPDATE verifications SET data=? WHERE task_id='1'", (json.dumps({'next_retry_at': time.time()+3600}),))
+        counts = []
+        with count_connections(self.store, counts):
+            pending = verification.pending()
+        self.assertEqual(set(pending), {str(i) for i in range(2,100)})
+        self.assertNotIn('0', verification.pending_ids)
+        self.assertIn('1', verification.pending_ids)
+        self.assertLessEqual(len(counts), 2)
+
+
+class WorkItemProjectionTests(PausedServiceTestCase):
+    def test_work_item_projection_batches_long_branching_history(self):
+        tasks = []
+        for i in range(50):
+            fields = {'parent_id': tasks[-1]['id']} if tasks else {}
+            task = self.task('attempt-' + str(i), **fields)
+            self.service.store.finish(task['id'], 'succeeded', {'answer': 'done'})
+            tasks.append(task)
+        branch = self.task('branch', parent_id=tasks[0]['id'])
+        self.service.store.finish(branch['id'], 'failed', {'error': 'branch failed'})
+        for i in range(25):
+            self.service.store.event(tasks[-1]['id'], 'progress', {'index': i})
+        queries = []
+        with trace_queries(self.service.store, queries, ('SELECT', 'WITH')):
+            item = self.service.verification.work_item(tasks[-1]['id'])
+        self.assertEqual(item['root_task_id'], tasks[0]['id'])
+        self.assertEqual(len(item['attempts']), 51)
+        self.assertEqual(item['current_task_id'], branch['id'])
+        attempt = next(a for a in item['attempts'] if a['task_id'] == tasks[-1]['id'])
+        self.assertEqual(attempt['attempt'], 50)
+        self.assertEqual([e['data']['index'] for e in attempt['events']], list(range(5, 25)))
+        self.assertLessEqual(len(queries), 16)
+
+
+class RedactionBudgetTests(unittest.TestCase):
+    def test_long_plain_text_redaction_is_responsive(self):
+        text = 'x' * 32000
+        start = time.monotonic()
+        self.assertEqual(safe(text), text)
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_long_scheme_without_credentials_is_responsive(self):
+        text = 'x' * 32000 + '://host/path'
+        start = time.monotonic()
+        self.assertEqual(safe(text), text)
+        self.assertLess(time.monotonic() - start, 1)
+
+    def test_credentials_are_redacted_for_custom_schemes_and_embedded_prefixes(self):
+        for text, expected in [
+            ('ssh://user:password@host/path', '[URL]'),
+            ('123ssh://user:password@host/path', '123[URL]'),
+            ('123+.-ssh://user:password@host/path', '123+.-[URL]'),
+            ('prefix=abc123ssh://user:password@host/path', 'prefix=[URL]'),
+            ('https://example.test/path', '[URL]'),
+        ]:
+            with self.subTest(text=text):
+                self.assertEqual(safe(text), expected)
 
 if __name__ == '__main__':
     unittest.main()

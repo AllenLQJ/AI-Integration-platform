@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from agent_hub.daemon import make_server
 from agent_hub.service import Service
-from test_service import Fake
+from hub_fixtures import Fake
 
 
 class DashboardHTTPTests(unittest.TestCase):

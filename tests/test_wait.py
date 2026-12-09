@@ -11,7 +11,7 @@ from agent_hub.client import Client
 from agent_hub.daemon import make_server
 from agent_hub.models import HubError
 from agent_hub.service import Service
-from test_service import Fake
+from hub_fixtures import Fake
 
 
 class WaitTests(unittest.TestCase):

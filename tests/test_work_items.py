@@ -4,14 +4,14 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx
 
 from agent_hub.models import HubError
 from agent_hub.service import Service
 from agent_hub.work_items import conversation_acceptance, software_dashboard_acceptance
-from hub_fixtures import ensure_work_item, with_work_item
-from test_service import Fake
+from hub_fixtures import Fake, ensure_work_item, with_work_item
 
 
 class WorkItemProtocolTests(unittest.TestCase):
@@ -806,6 +806,24 @@ class RedactionAndBudgetTests(unittest.TestCase):
         self.assertEqual(out[0]['text'], 'v3')
         self.assertEqual(out[0]['id'], 't:provider:9')
 
+
+class ReconcileFixtureTests(unittest.TestCase):
+    def test_interrupted_history_fixture_cannot_dispatch_while_being_seeded(self):
+        fixture = ReconcileTaskTests()
+        fixture.setUp()
+        self.addCleanup(fixture.doCleanups)
+        bot = fixture._install_history_bot([])
+        create = fixture.service.store.create
+
+        def slow_create(*args, **kwargs):
+            task = create(*args, **kwargs)
+            time.sleep(.2)  # Give the real scheduler a chance to see the queued row.
+            return task
+
+        with patch.object(fixture.service.store, 'create', slow_create):
+            task = fixture._interrupted_grok_like('fixture-race')
+        self.assertEqual(task['state'], 'interrupted')
+        self.assertEqual(bot.calls, [], 'seeding history must not launch a live executor')
 
 if __name__ == '__main__':
     unittest.main()

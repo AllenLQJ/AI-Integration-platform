@@ -230,7 +230,7 @@ class RecordActivityServiceTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         from agent_hub.service import Service
-        from test_service import Fake
+        from hub_fixtures import Fake
         self.service = Service(self.tmp.name, {'fake': Fake()}, per_agent_concurrency={'fake': 0})
         # LIFO: close service before deleting the temp data directory (Windows file locks).
         self.addCleanup(self.tmp.cleanup)
@@ -277,7 +277,7 @@ class ExecutorActivityEventPathTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         from agent_hub.service import Service
-        from test_service import Fake
+        from hub_fixtures import Fake
         self.fake = Fake()
         self.service = Service(self.tmp.name, {'fake': self.fake})
         self.addCleanup(self.tmp.cleanup)

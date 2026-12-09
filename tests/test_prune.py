@@ -6,12 +6,9 @@ from pathlib import Path
 from agent_hub import prune
 from agent_hub.models import HubError
 from agent_hub.store import Store
+from hub_fixtures import git
 
 DAY = 86400
-
-
-def git(cwd, *args):
-    subprocess.run(['git', '-C', str(cwd), *args], check=True, capture_output=True)
 
 
 class PruneTests(unittest.TestCase):
