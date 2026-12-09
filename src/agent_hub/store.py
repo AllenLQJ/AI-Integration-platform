@@ -564,6 +564,14 @@ class Store:
             return [Store.safe(v) for v in value]
         return redact(value) if isinstance(value, str) else value
 
+    def latest_event_timestamp(self, task_id):
+        with self.connection() as db:
+            row = db.execute(
+                'SELECT MAX(timestamp) AS ts FROM events WHERE task_id=?', (task_id,)).fetchone()
+        if row is None or row['ts'] is None:
+            return None
+        return row['ts']
+
     def events(self, task_id, after_seq=0, limit=50):
         self.get(task_id)
         limit = max(1, min(int(limit), 200))

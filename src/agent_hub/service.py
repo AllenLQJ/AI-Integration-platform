@@ -3,11 +3,13 @@ import json
 import logging
 import math
 import os
+import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
-                     DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL)
+                     DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL, redact)
 from .store import Store
 from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, task_isolation, workspace_key
@@ -18,12 +20,26 @@ def executor_id(agent):
     return 'grok_build' if agent == 'cursor_cli' else agent
 
 
+# 执行线程尚未登记进 active 时的误判宽限。active 先于 state=running 写入。
+EXECUTION_LOST_GRACE_SECONDS = 5.0
+DEFAULT_STALL_WARN_SECONDS = 600.0
+DIAGNOSTICS_LIMIT = 8192
+EXECUTION_LOST_ERROR = '执行线程已丢失，任务未得到确认的结果；工作区状态不确定'
+
+
+def _positive_seconds(value, label):
+    if isinstance(value, bool) or type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise HubError('INVALID_CONFIG', f'{label} 必须为正数')
+    return float(value)
+
+
 class Service:
     def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None):
         self.root = Path(data_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         from .config import verification_options
         verification_config = verification_options(self.root)
+        self.stall_warn_default, self.stall_warn_seconds = self._load_stall_warn_seconds()
         self.store = Store(self.root / 'tasks.db')
         self.event_condition = self.store.event_condition
         self.store.reuse_connections()
@@ -44,6 +60,9 @@ class Service:
         self.per_agent_concurrency = dict(per_agent_concurrency or {})
         self.lock = threading.RLock()
         self.active = {}
+        self.execution_lost_grace = EXECUTION_LOST_GRACE_SECONDS
+        self._watch_launched = {}
+        self._stall_warned_at = {}
         self.verification_active = {}
         self.verification_retry_at = 0
         self.auto_rework_pending = set()
@@ -855,9 +874,44 @@ class Service:
                            f'执行器 {executor_id(task["agent"])} 不支持任务记录的工作区隔离方式 {isolation}，已拒绝准备工作区',
                            {'workspace_isolation': isolation})
 
+    def _load_stall_warn_seconds(self):
+        """Per-executor stall_warn_seconds. Missing key keeps the 600s default."""
+        default = DEFAULT_STALL_WARN_SECONDS
+        path = self.root / 'config.json'
+        if not path.exists():
+            return default, {}
+        config = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(config, dict):
+            raise HubError('INVALID_CONFIG', 'config.json 必须为对象')
+        per_agent = {}
+        raw = config.get('stall_warn_seconds')
+        if isinstance(raw, dict):
+            for name, value in raw.items():
+                if not isinstance(name, str) or not name:
+                    raise HubError('INVALID_CONFIG', 'stall_warn_seconds 的执行器名不正确')
+                per_agent[executor_id(name)] = _positive_seconds(value, f'stall_warn_seconds.{name}')
+        elif raw is not None:
+            default = _positive_seconds(raw, 'stall_warn_seconds')
+        agents = config.get('agents') or {}
+        if isinstance(agents, dict):
+            for name, item in agents.items():
+                if not isinstance(item, dict) or 'stall_warn_seconds' not in item:
+                    continue
+                per_agent[executor_id(name)] = _positive_seconds(
+                    item['stall_warn_seconds'], f'agents.{name}.stall_warn_seconds')
+        return default, per_agent
+
+    def _stall_threshold(self, task):
+        agent = task.get('agent')
+        if agent in self.stall_warn_seconds:
+            return self.stall_warn_seconds[agent]
+        mapped = executor_id(agent) if isinstance(agent, str) else agent
+        return self.stall_warn_seconds.get(mapped, self.stall_warn_default)
+
     def _dispatch_tasks(self):
         """Start queued tasks within global, per-agent and per-workspace limits."""
         with self.lock:
+            self._watch_executions()
             from collections import Counter
             used_agents = Counter(a['agent'] for a in self.active.values())
             used_workspaces = {a['workspace'] for a in self.active.values()}
@@ -895,8 +949,12 @@ class Service:
                     continue
                 cancel = threading.Event()
                 worker = threading.Thread(target=self.execute, args=(task, cancel), daemon=True)
+                launched_at = time.monotonic()
+                # Register active before state=running so a concurrent watch pass
+                # cannot treat a task as lost in the gap before the thread exists.
                 self.active[task['id']] = dict(agent=agent, workspace=workspace_id,
-                                               cancel=cancel, thread=worker)
+                                               cancel=cancel, thread=worker, launched_at=launched_at)
+                self._watch_launched[task['id']] = launched_at
                 used_agents[agent] += 1
                 used_workspaces.add(workspace_id)
                 try:
@@ -907,6 +965,8 @@ class Service:
                         self.active.pop(task['id'], None)
                         if self.store.get(task['id'])['state'] == 'running':
                             self.store.update(task['id'], state='queued')
+                        if self.store.get(task['id'])['state'] != 'running':
+                            self._clear_watch(task['id'])
                     raise
 
     def _scheduler_delay(self):
@@ -1011,6 +1071,151 @@ class Service:
                 if isinstance(task.get('review_of'), dict) and task['review_of'].get('task_id'):
                     self.review_pending.add(task['review_of']['task_id'])
                 self.scheduler_wakeup.set()
+            try:
+                terminal = self.store.get(task['id'])['state'] in TERMINAL
+            except HubError:
+                terminal = True
+            if terminal:
+                self._clear_watch(task['id'])
+
+    def _clear_watch(self, task_id):
+        self._watch_launched.pop(task_id, None)
+        self._stall_warned_at.pop(task_id, None)
+
+    def _watch_executions(self):
+        """Caller holds self.lock. Lost runners fail closed; silence only warns."""
+        try:
+            running = self.store.list({'running'})
+        except Exception:
+            logging.getLogger(__name__).exception('任务看门狗无法读取运行中任务')
+            return
+        seen = set()
+        for task in running:
+            seen.add(task['id'])
+            try:
+                self._watch_running_task(task['id'])
+            except Exception:
+                logging.getLogger(__name__).exception('任务看门狗处理失败：%s', task.get('id'))
+        for task_id in list(self.active):
+            if task_id in seen:
+                continue
+            try:
+                current = self.store.get(task_id)
+            except HubError:
+                self.active.pop(task_id, None)
+                self._clear_watch(task_id)
+                continue
+            if current['state'] in TERMINAL:
+                # 正常收尾已落终态：只清名额，不再改写成 EXECUTION_LOST。
+                self._release_execution_slot(current)
+
+    def _watch_running_task(self, task_id):
+        current = self.store.get(task_id)
+        if current['state'] in TERMINAL:
+            self._release_execution_slot(current)
+            return
+        if current['state'] != 'running':
+            return
+        active = self.active.get(task_id)
+        if active is not None:
+            thread = active.get('thread')
+            if self._thread_alive(thread):
+                self._warn_if_stalled(current, thread)
+                return
+            if self._within_start_grace(active, thread):
+                return
+            self._fail_execution_lost(current, thread)
+            return
+        if task_id not in self._watch_launched and self._within_unregistered_grace(current):
+            return
+        self._fail_execution_lost(current, None)
+
+    @staticmethod
+    def _thread_alive(thread):
+        try:
+            return thread is not None and thread.is_alive()
+        except Exception:
+            return False
+
+    def _within_start_grace(self, active, thread):
+        """Thread object is in active but start() has not registered it yet."""
+        if getattr(thread, 'ident', None) is not None:
+            return False
+        launched_at = active.get('launched_at', 0)
+        return time.monotonic() - launched_at < self.execution_lost_grace
+
+    def _within_unregistered_grace(self, task):
+        updated = task.get('updated')
+        if isinstance(updated, bool) or not isinstance(updated, (int, float)):
+            return False
+        return time.time() - updated < self.execution_lost_grace
+
+    def _fail_execution_lost(self, task, thread):
+        evidence = {'error_code': 'EXECUTION_LOST', 'error': EXECUTION_LOST_ERROR}
+        self.store.event(task['id'], 'execution_lost', {
+            'error_code': 'EXECUTION_LOST',
+            'diagnostics': self._thread_diagnostics(thread),
+        })
+        self._quarantine_uncertain_workspace(task, 'failed', evidence)
+        self.store.finish(task['id'], 'failed', evidence)
+        self._release_execution_slot(task)
+
+    def _warn_if_stalled(self, task, thread):
+        progress_at = self._latest_progress_at(task)
+        if progress_at is None:
+            return
+        threshold = self._stall_threshold(task)
+        if time.time() - progress_at <= threshold:
+            self._stall_warned_at.pop(task['id'], None)
+            return
+        now = time.monotonic()
+        last = self._stall_warned_at.get(task['id'])
+        if last is not None and now - last < threshold:
+            return
+        self._stall_warned_at[task['id']] = now
+        self.store.event(task['id'], 'stalled', {
+            'diagnostics': self._thread_diagnostics(thread),
+            'idle_seconds': int(time.time() - progress_at),
+        })
+
+    def _latest_progress_at(self, task):
+        stamps = []
+        event_at = self.store.latest_event_timestamp(task['id'])
+        if type(event_at) in (int, float):
+            stamps.append(event_at)
+        stamps.extend(self._log_mtimes(task))
+        return max(stamps) if stamps else None
+
+    def _log_mtimes(self, task):
+        directories = []
+        if isinstance(task.get('log_dir'), str) and task['log_dir']:
+            directories.append(Path(task['log_dir']))
+        directories.append(self.root / 'logs' / task['id'])
+        mtimes = []
+        seen = set()
+        for directory in directories:
+            key = str(directory)
+            if key in seen:
+                continue
+            seen.add(key)
+            for name in ('stdout.log', 'stderr.log'):
+                try:
+                    mtimes.append((directory / name).stat().st_mtime)
+                except OSError:
+                    continue
+        return mtimes
+
+    def _thread_diagnostics(self, thread):
+        text = '无活动线程'
+        ident = getattr(thread, 'ident', None) if thread is not None else None
+        if ident is not None and self._thread_alive(thread):
+            frame = sys._current_frames().get(ident)
+            if frame is not None:
+                text = ''.join(traceback.format_stack(frame))
+        text = redact(text)
+        if len(text) > DIAGNOSTICS_LIMIT:
+            text = text[:DIAGNOSTICS_LIMIT]
+        return text
 
     def _recover_workspace_lineage(self, task):
         """Recover missing workspace_gitdir/workspace_commondir/workspace_branch from ancestor chain."""
@@ -1048,6 +1253,8 @@ class Service:
         return {k: v for k, v in recovered.items() if not task.get(k)}
 
     def _writer_stop_uncertain(self, task, state, result):
+        if result.get('error_code') == 'EXECUTION_LOST':
+            return True
         if result.get('cancel_scope') == 'not_started':
             return False
         if result.get('local_process_stopped') is False:
