@@ -126,7 +126,8 @@ def adapters(root):
             executable = item.get('executable')
             if not isinstance(executable, str) or not executable.strip():
                 raise HubError('INVALID_CONFIG', 'Antigravity executable 必须为非空字符串')
-            result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'))
+            result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'),
+                                       os_sandbox=item.get('os_sandbox'))
         elif item.get('kind') not in {None, 'remote'} or name not in BUILTIN_NAMES and item.get('kind') != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if item.get('kind') == 'remote' and item.get('enabled', True):

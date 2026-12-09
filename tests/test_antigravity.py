@@ -183,6 +183,22 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(configured['antigravity'].command(task)[1:4],
                          ['--model', 'legacy-model', '-p'])
 
+    def test_config_os_sandbox_is_passed_through(self):
+        for value, expected in [(None, 'seatbelt'), ('off', 'off'), ('seatbelt', 'seatbelt')]:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as td:
+                item = {'executable': 'agy'}
+                if value is not None:
+                    item['os_sandbox'] = value
+                (Path(td) / 'config.json').write_text(json.dumps({'agents': {'antigravity': item}}),
+                                                      encoding='utf-8')
+                self.assertEqual(adapters(td)['antigravity'].os_sandbox, expected)
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'config.json').write_text(json.dumps({'agents': {'antigravity': {
+                'executable': 'agy', 'os_sandbox': 'bogus'}}}), encoding='utf-8')
+            with self.assertRaises(HubError) as caught:
+                adapters(td)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
     def test_invalid_model_is_rejected(self):
         for model in ('  ', 123):
             with self.subTest(model=model), self.assertRaises(HubError) as caught:
