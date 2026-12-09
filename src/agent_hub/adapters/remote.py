@@ -13,13 +13,28 @@ class Remote:
     cancel_scope = 'remote_hub_task'
     cancellation_timeout = 12
 
-    def __init__(self, host, python, data_dir, agent, cwd, mode, *, platform='posix', shell=None):
+    def __init__(self, host, python, data_dir, agent, cwd, mode, *, platform='posix', shell=None, node_id=None):
         self.client = SshClient(host, python, data_dir, platform=platform, shell=shell)
         validate_remote_path(cwd, self.client.platform)
         if (not isinstance(agent, str) or not agent or not isinstance(cwd, str)
                 or mode not in {'text_only', 'read_only', 'edit_worktree', 'delegate'}):
             raise HubError('INVALID_CONFIG', '远端 agent/cwd/mode 配置不正确')
         self.agent, self.cwd, self.mode = agent, cwd, mode
+        self.node_id = node_id
+
+    def _passthrough_ref_integrity(self, remote_result, task=None):
+        extra = {}
+        ref_integrity = remote_result.get('ref_integrity')
+        if isinstance(ref_integrity, dict):
+            target_id = (task.get('node_id') if isinstance(task, dict) else None) or self.node_id or self.client.host
+            tagged = dict(ref_integrity)
+            tagged['source'] = 'remote:' + str(target_id)
+            extra['ref_integrity'] = tagged
+        if 'merge_blocked' in remote_result and isinstance(remote_result['merge_blocked'], bool):
+            extra['merge_blocked'] = remote_result['merge_blocked']
+        elif isinstance(ref_integrity, dict) and ref_integrity.get('merge_blocked') is True:
+            extra['merge_blocked'] = True
+        return extra
 
     def permission_policy(self, mode):
         return {'enforced_by': 'remote_hub_and_executor', 'enforced': False,
@@ -94,18 +109,22 @@ class Remote:
                     state = result.get('state')
                     info = {'task_id': rid, 'host': self.client.host, 'state': state,
                             'native_session_id': result.get('session_id')}
+                    passthrough = self._passthrough_ref_integrity(result, task)
                     if state != 'succeeded':
+                        details = {'remote_task': info, 'remote_cancelled': result.get('remote_cancelled', False),
+                                   **passthrough}
                         raise HubError({'cancelled': 'CANCELLED', 'timed_out': 'TIMED_OUT',
                                         'delivery_unknown': 'DELIVERY_UNKNOWN', 'interrupted': 'REMOTE_STATE_UNKNOWN'}
                                        .get(state, 'REMOTE_FAILED'), result.get('error', '目标机任务失败'),
-                                       {'remote_task': info, 'remote_cancelled': result.get('remote_cancelled', False)})
+                                       details)
                     return {'answer': result.get('answer', ''), 'session_id': rid, 'remote_task': info,
                             'remote_artifacts': result.get('artifacts', {}),
-                            'remote_permissions': result.get('permissions', {}), 'source_urls': result.get('source_urls', [])}
+                            'remote_permissions': result.get('permissions', {}), 'source_urls': result.get('source_urls', []),
+                            **passthrough}
                 cancel.wait(.5)
         except HubError as error:
             if error.code in {'CANCELLED', 'TIMED_OUT'}:
-                details = self.cancel_remote(rid)
+                details = self.cancel_remote(rid, task=task)
                 event('remote_cancel', details)
                 raise HubError(error.code, str(error), dict(error.details, **details)) from None
             # 读断线不重新派发；目标任务 ID 已留存供恢复查询。
@@ -114,7 +133,7 @@ class Remote:
                                {'remote_task': binding, 'remote_cancelled': False}) from None
             raise
 
-    def cancel_remote(self, rid):
+    def cancel_remote(self, rid, task=None):
         end = time.monotonic() + self.cancellation_timeout
         result = {'remote_cancelled': False, 'cancel_scope': self.cancel_scope,
                   'remote_task_id': rid, 'remote_task_terminal': False}
@@ -126,6 +145,7 @@ class Remote:
                 state = call('get_result')
                 if state.get('ready') and state.get('state') in TERMINAL:
                     result.update(remote_task_terminal=True, remote_state=state['state'])
+                    result.update(self._passthrough_ref_integrity(state, task))
                     result['remote_cancelled'] = (state.get('remote_cancelled') is True or
                         (response.get('cancel_scope') in {'local_process_tree', 'not_started'}
                          and state['state'] in {'cancelled', 'timed_out'}))

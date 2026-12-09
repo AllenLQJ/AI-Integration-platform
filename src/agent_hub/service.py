@@ -49,6 +49,12 @@ class Service:
         self.auto_rework_retry_at = {}
         from .nodes import Nodes
         self.nodes = Nodes(self)
+        for node in self.nodes.list()['nodes']:
+            if node['transport'] == 'ssh':
+                for agent_name in node['capabilities']:
+                    adapter = self.adapters.get(agent_name)
+                    if adapter is not None and getattr(adapter, 'node_id', None) is None:
+                        adapter.node_id = node['node_id']
         self.verification.adapters = self.adapters
         from .work_items import WorkItems
         self.work_items = WorkItems(self.store)
@@ -237,6 +243,10 @@ class Service:
             result['remote_observation'] = task['remote_observation']
         if task.get('last_reconcile') and 'last_reconcile' not in result:
             result['last_reconcile'] = task['last_reconcile']
+        if 'merge_blocked' in task and 'merge_blocked' not in result:
+            result['merge_blocked'] = task['merge_blocked']
+        if task.get('ref_integrity') and 'ref_integrity' not in result:
+            result['ref_integrity'] = task['ref_integrity']
         result.update(result_fields(task['state'], result, task))
         return dict(result, ready=True, state=task['state'], permissions=self.permissions(task), **self.verification.fields(task))
 
@@ -1015,16 +1025,50 @@ class Service:
     def _quarantine_changed_refs(self, task, result):
         """Isolate the worktree when other branches moved; task state stays as executed."""
         info = result.get('ref_integrity') or {}
+        if not isinstance(info, dict):
+            return
+        if str(info.get('source') or '').startswith('remote:'):
+            return
+        adapter = self.adapters.get(executor_id(task['agent']))
+        if getattr(adapter, 'cancel_scope', None) == 'remote_hub_task':
+            return
         if info.get('status') == 'changed' and info.get('changed'):
             self._mark_workspace_quarantined(task)
 
     @staticmethod
+    def _ref_integrity_summary(result):
+        info = result.get('ref_integrity')
+        if not isinstance(info, dict):
+            return None
+        changed_refs = []
+        for item in info.get('changed') or []:
+            if isinstance(item, dict) and isinstance(item.get('ref'), str):
+                changed_refs.append(item['ref'])
+            elif isinstance(item, str):
+                changed_refs.append(item)
+        summary = {
+            'status': info.get('status'),
+            'changed': changed_refs,
+        }
+        if isinstance(info.get('source'), str) and info['source']:
+            summary['source'] = info['source']
+        if 'merge_blocked' in info and isinstance(info['merge_blocked'], bool):
+            summary['merge_blocked'] = info['merge_blocked']
+        return summary
+
+    @staticmethod
     def _failure_evidence(result):
-        return Store.safe({key: result[key] for key in (
+        evidence = {key: result[key] for key in (
             'error', 'error_code', 'remote_cancelled', 'cancel_scope', 'permissions',
             'remote_observation', 'warning', 'interrupt_requested', 'interrupt_acknowledged',
             'local_process_stopped', 'wait_timeout')
-            if key in result})
+            if key in result}
+        if 'merge_blocked' in result and isinstance(result['merge_blocked'], bool):
+            evidence['merge_blocked'] = result['merge_blocked']
+        summary = Service._ref_integrity_summary(result)
+        if summary is not None:
+            evidence['ref_integrity'] = summary
+        return Store.safe(evidence)
 
     def _execute_task(self, task, cancel):
         ident = task['id']
@@ -1235,6 +1279,14 @@ class Service:
                 state = 'timed_out' if timed_out.is_set() else 'cancelled'
             self._quarantine_uncertain_workspace(task, state, result)
             self._quarantine_changed_refs(task, result)
+            task_fields = {}
+            if 'merge_blocked' in result and isinstance(result['merge_blocked'], bool):
+                task_fields['merge_blocked'] = result['merge_blocked']
+            ref_summary = self._ref_integrity_summary(result)
+            if ref_summary is not None:
+                task_fields['ref_integrity'] = self.store.safe(ref_summary)
+            if task_fields:
+                self.store.update(ident, **task_fields)
             self.store.finish(ident, state, stored_result)
             try:
                 self.verification.track(self.store.get(ident))

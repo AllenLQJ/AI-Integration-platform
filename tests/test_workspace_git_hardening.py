@@ -586,6 +586,65 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertIsNot(result.get('merge_blocked'), True)
         self.assertIsNot(result['ref_integrity'].get('merge_blocked'), True)
 
+    def test_ref_integrity_and_merge_blocked_survive_missing_or_corrupted_result_file(self):
+        def move_main(task):
+            target = Path(task['workspace'])
+            (target / 'degrade.txt').write_text('x', encoding='utf-8')
+            git(target, 'add', 'degrade.txt')
+            git(target, 'commit', '-m', 'commit')
+            new_sha = git(target, 'rev-parse', 'HEAD').decode('utf-8').strip()
+            git(target, 'update-ref', 'refs/heads/main', new_sha)
+
+        data_dir = self.root / 'data_degraded'
+        service = Service(data_dir, {'fake': _CallbackAdapter(move_main)})
+        self.addCleanup(service.close)
+        submitted = service.call('submit_task', with_work_item(service, dict(
+            request_id='req-degraded',
+            agent='fake',
+            prompt='move main then lose result file',
+            cwd=str(self.repo),
+            mode='edit_worktree',
+        )))
+        task = _wait_terminal(service, submitted['id'])
+        self.assertEqual(task['state'], 'succeeded')
+        self.assertTrue(task.get('merge_blocked'))
+        self.assertEqual(task.get('ref_integrity', {}).get('status'), 'changed')
+        self.assertEqual(task.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
+        result_file = data_dir / 'results' / (task['id'] + '.json')
+        self.assertTrue(result_file.is_file())
+
+        # 1) Missing result file
+        result_file.unlink()
+        task_missing = service.call('get_task', {'task_id': task['id']})
+        result_missing = service.call('get_result', {'task_id': task['id']})
+        self.assertFalse(result_missing.get('result_available', True))
+        self.assertEqual(result_missing.get('result_error_code'), 'RESULT_UNAVAILABLE')
+        for payload in (task_missing, result_missing):
+            self.assertTrue(payload.get('merge_blocked'))
+            self.assertEqual(payload.get('ref_integrity', {}).get('status'), 'changed')
+            self.assertEqual(payload.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
+        # 2) Corrupted (non-JSON) result file
+        result_file.write_text('{corrupted json', encoding='utf-8')
+        task_corrupt = service.call('get_task', {'task_id': task['id']})
+        result_corrupt = service.call('get_result', {'task_id': task['id']})
+        self.assertFalse(result_corrupt.get('result_available', True))
+        self.assertEqual(result_corrupt.get('result_error_code'), 'RESULT_UNAVAILABLE')
+        for payload in (task_corrupt, result_corrupt):
+            self.assertTrue(payload.get('merge_blocked'))
+            self.assertEqual(payload.get('ref_integrity', {}).get('status'), 'changed')
+            self.assertEqual(payload.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
+        # 3) Truncated valid JSON object missing fields
+        result_file.write_text('{}', encoding='utf-8')
+        task_empty = service.call('get_task', {'task_id': task['id']})
+        result_empty = service.call('get_result', {'task_id': task['id']})
+        for payload in (task_empty, result_empty):
+            self.assertTrue(payload.get('merge_blocked'))
+            self.assertEqual(payload.get('ref_integrity', {}).get('status'), 'changed')
+            self.assertEqual(payload.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
 
 if __name__ == '__main__':
     unittest.main()

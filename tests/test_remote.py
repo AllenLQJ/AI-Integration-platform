@@ -277,6 +277,108 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(error.exception.code,'TIMED_OUT')
         self.assertTrue(error.exception.details['remote_cancelled'])
 
+    def test_passthrough_ref_integrity_and_merge_blocked_on_success_and_failure(self):
+        remote_ref = {
+            'status': 'changed',
+            'changed': [{'ref': 'refs/heads/main', 'before': 'aaa', 'after': 'bbb'}],
+            'merge_blocked': True,
+            'note': 'other branch moved',
+        }
+        # Success path
+        self.task['node_id'] = 'ssh-node-b'
+        with patch.object(self.adapter.client, 'call', side_effect=[
+            {'work_item_id': 'target-work-item'},
+            {'id': 'remote-ok'},
+            {'ready': True, 'state': 'succeeded', 'answer': 'done',
+             'ref_integrity': remote_ref, 'merge_blocked': True},
+        ]):
+            result = self.adapter.run(self.task, threading.Event(), lambda *e: self.events.append(e))
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertEqual(result['ref_integrity']['status'], 'changed')
+        self.assertEqual(result['ref_integrity']['source'], 'remote:ssh-node-b')
+        self.assertEqual(result['ref_integrity']['changed'], remote_ref['changed'])
+
+        # Failure path
+        with patch.object(self.adapter.client, 'call', side_effect=[
+            {'work_item_id': 'target-work-item'},
+            {'id': 'remote-fail'},
+            {'ready': True, 'state': 'failed', 'error': 'boom',
+             'ref_integrity': remote_ref, 'merge_blocked': True},
+        ]):
+            with self.assertRaises(HubError) as error:
+                self.adapter.run(self.task, threading.Event(), lambda *e: self.events.append(e))
+        self.assertEqual(error.exception.code, 'REMOTE_FAILED')
+        self.assertTrue(error.exception.details.get('merge_blocked'))
+        self.assertEqual(error.exception.details['ref_integrity']['status'], 'changed')
+        self.assertEqual(error.exception.details['ref_integrity']['source'], 'remote:ssh-node-b')
+        self.assertEqual(error.exception.details['ref_integrity']['changed'], remote_ref['changed'])
+
+    def test_remote_service_passthrough_blocks_merge_without_local_quarantine(self):
+        from hub_fixtures import with_work_item
+        remote_ref = {
+            'status': 'changed',
+            'changed': [{'ref': 'refs/heads/main', 'before': '111', 'after': '222'}],
+            'merge_blocked': True,
+        }
+        controller_root = self.root / 'controller_passthrough'
+        controller_root.mkdir()
+        (controller_root / 'config.json').write_text(json.dumps({
+            'agents': {'target-worker': {'platform': 'darwin'}}
+        }), encoding='utf-8')
+        proxy = Remote('fixture-host', '/python', '/data', 'worker', '/remote/repo', 'edit_worktree')
+        service = Service(controller_root, {'target-worker': proxy})
+        self.addCleanup(service.close)
+
+        for label, remote_state in (('success', 'succeeded'), ('failure', 'failed')):
+            with self.subTest(label=label):
+                remote_payload = {
+                    'ready': True,
+                    'state': remote_state,
+                    'answer': 'ok' if remote_state == 'succeeded' else '',
+                    'error': 'remote failed' if remote_state == 'failed' else None,
+                    'ref_integrity': remote_ref,
+                    'merge_blocked': True,
+                }
+                with patch.object(proxy.client, 'call', side_effect=[
+                    {'work_item_id': 'target-wi-' + label},
+                    {'id': 'remote-' + label},
+                    remote_payload,
+                ]):
+                    submitted = service.call('submit_task', with_work_item(service, dict(
+                        request_id='req-remote-' + label,
+                        agent='target-worker',
+                        cwd=str(self.root),
+                        mode='delegate',
+                        prompt='run ' + label,
+                        timeout_seconds=30,
+                    )))
+                    for _ in range(100):
+                        res = service.call('get_result', {'task_id': submitted['id']})
+                        if res['ready']:
+                            break
+                        time.sleep(.05)
+                task = service.call('get_task', {'task_id': submitted['id']})
+                self.assertEqual(task['state'], remote_state)
+                self.assertEqual(res['state'], remote_state)
+                # Isolation happens only on target machine, never on local proxy workspace.
+                self.assertFalse(task.get('workspace_quarantined'))
+                self.assertTrue(task.get('merge_blocked'))
+                self.assertTrue(res.get('merge_blocked'))
+                self.assertEqual(task['ref_integrity']['status'], 'changed')
+                self.assertEqual(task['ref_integrity']['source'], 'remote:ssh-target-worker')
+                self.assertEqual(task['ref_integrity']['changed'], ['refs/heads/main'])
+                self.assertEqual(res['ref_integrity']['status'], 'changed')
+                self.assertEqual(res['ref_integrity']['source'], 'remote:ssh-target-worker')
+
+                # Degraded local result file still preserves remote merge_blocked & ref_integrity.
+                (controller_root / 'results' / (submitted['id'] + '.json')).unlink()
+                degraded = service.call('get_result', {'task_id': submitted['id']})
+                self.assertFalse(degraded.get('result_available', True))
+                self.assertTrue(degraded.get('merge_blocked'))
+                self.assertEqual(degraded['ref_integrity']['status'], 'changed')
+                self.assertEqual(degraded['ref_integrity']['source'], 'remote:ssh-target-worker')
+                self.assertEqual(degraded['ref_integrity']['changed'], ['refs/heads/main'])
+
     @unittest.skipIf(sys.platform=='win32','POSIX SSH 命令模拟，仅在 Mac/Linux 运行')
     def test_bridge_cli_real_rpc_to_isolated_hub(self):
         class Worker:
