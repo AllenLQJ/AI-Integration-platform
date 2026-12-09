@@ -92,7 +92,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 | 限制 | 固定做法 |
 | :--- | :--- |
-| `grok_build` 可在 Cursor Seatbelt 沙箱内于工作区跑命令与 `git commit` | Hub 不额外放行目录。沙箱拦截 `.git` 的 `config` / `hooks` / `info`，但 git 对象与分支引用可写；合并前核对 SHA，Hub 收尾会报告非本任务分支变化（`ref_integrity`）。仓库启用 `extensions.worktreeConfig` 时 Shell 被禁止。沙箱内 `/tmp` 不可写，Hub 已为任务设置 `TMPDIR`；沙箱也禁止新建名为 `.git`、`.cursor`、`.claude` 的目录，依赖这类目录的测试由代跑检查在沙箱外运行，不因此阻塞提交 |
+| `grok_build` 可在 Cursor Seatbelt 沙箱内于工作区跑命令与 `git commit` | Hub 不额外放行目录。沙箱拦截 `.git` 的 `config` / `hooks` / `info`，但 git 对象与分支引用可写；合并前核对 SHA。Hub 收尾若发现非本任务分支变化（`ref_integrity.status=changed`）会隔离工作区并设 `merge_blocked=true`，总控核对后才能合并。仓库启用 `extensions.worktreeConfig` 时 Shell 被禁止。沙箱内 `/tmp` 不可写，Hub 已为任务设置 `TMPDIR`；沙箱也禁止新建名为 `.git`、`.cursor`、`.claude` 的目录，依赖这类目录的测试由代跑检查在沙箱外运行，不因此阻塞提交 |
 | `codex` 沙箱可能不能联网，也可能写不了 git 索引而无法提交 | 依赖在主仓库装一次；验证任务把 `node_modules` 等依赖目录链接进工作区，并在 plan 中登记。无法提交时由代跑检查（`antigravity_hydrogen`）代为提交，总控不代劳 |
 | `antigravity` 和 `antigravity_hydrogen` 的 `read_only` 只检出 HEAD | 审核材料必须附 SHA 或完整 diff |
 | `muse` 和 `grokbot` 仅支持 `delegate`，Hub 无法强制只读 | 在委托中明确允许的操作范围 |
@@ -115,10 +115,11 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 ## 8. 阶段 5：合并与清理（总控）
 
 每个任务合并后立即执行，不要攒到最后：
-1. 合并到 main，确认代跑检查通过。
-2. 在 `docs/plan.md` 把任务状态改为 `[x]`，填上合并后的 SHA。
-3. 删除该任务的工作区和分支：`git worktree remove <路径>`、`git branch -d hub/<task_id>`（以及 `review/<task_id>`），最后 `git worktree prune`。**未合并的分支不要强删**，先问用户。
-4. 删除仓库外对应的审核快照。
+1. 合并前用 get_result 确认 `ref_integrity.status` 不是 `changed`（`merge_blocked` 不为 true）；若为 changed，由总控核对变化的分支是否为同期正常操作，确认后才合并，否则不合并并检查该任务。
+2. 合并到 main，确认代跑检查通过。
+3. 在 `docs/plan.md` 把任务状态改为 `[x]`，填上合并后的 SHA。
+4. 删除该任务的工作区和分支：`git worktree remove <路径>`、`git branch -d hub/<task_id>`（以及 `review/<task_id>`），最后 `git worktree prune`。**未合并的分支不要强删**，先问用户。
+5. 删除仓库外对应的审核快照。
 
 **整个需求结束后用 Hub 自带的 `prune` 兜底清理**（之后可定期跑）。要用安装 Hub 的那个 Python 环境，系统自带的 `python3` 通常找不到 `agent_hub`：
 
@@ -128,7 +129,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 ```
 
 - 它清理 Hub 数据目录里**所有项目**的任务，不能只选某个项目。先把预览给用户看，同意后才加 `--apply`。
-- 它按整组（同一工作项、父子或审核关系）处理：工作项还在活动时，单个任务仍按上面第 3 步手动清理。
+- 它按整组（同一工作项、父子或审核关系）处理：工作项还在活动时，单个任务仍按上面第 4 步手动清理。
 - 会删除任务的结果文件、日志和大部分事件，需要保留的结果先另存。不处理 `review/` 分支和审核快照。
 - 详细条件见 `agent-hub-orchestrator` 第 9 步。
 

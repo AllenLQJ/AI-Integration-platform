@@ -74,7 +74,7 @@ When a browser executor such as `muse` hits a login wall, 2FA prompt, or CAPTCHA
 
 ### 9. Merge and Clean Up
 Right after each task merges (not at the end of the project):
-1. Merge into main and confirm the check run passed on that SHA.
+1. Merge into main and confirm the check run passed on that SHA. Before merging, call `get_result` and confirm `ref_integrity.status` is not `changed` (`merge_blocked` is not true). If it is `changed`, the controller checks whether the other branches moved as a concurrent normal operation (for example the controller merging main, or another task creating a branch) and merges only after that confirmation; otherwise do not merge and inspect the task.
 2. Mark the task `[x]` with the merged SHA in `docs/plan.md`.
 3. Remove the task's worktree and branches: `git worktree remove <path>`, `git branch -d hub/<task_id>` and `review/<task_id>`, then `git worktree prune`. Never force-delete an unmerged branch without asking the user.
 4. Delete review snapshots for that task. Keep snapshots outside the repository (for example `~/.agent-hub/review/<project>/`); if they must live inside it, add the folder to `.gitignore` and to the test and lint excludes in the same commit.

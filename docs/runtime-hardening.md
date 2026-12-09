@@ -89,10 +89,14 @@ helper (`run_safe_git` / `popen_safe_git`):
   via hardened `git for-each-ref`, and finalization compares against an end snapshot once
   the writer is confirmed stopped. Legacy tasks missing `workspace_branch`/`workspace_gitdir`
   recover them from the `parent_id` lineage or the `hub/<creator_task_id>` naming rule;
-  if unrecoverable, ref integrity is marked `not_checked` without false positives. Changes
-  outside the task's own branch are reported in `result['ref_integrity']` and a `system`
-  event on a report-only basis (no blame, no auto-rollback; concurrent task branches or
-  controller merges also appear in the diff).
+  if unrecoverable, ref integrity is marked `not_checked` without false positives and
+  without quarantining. An empty diff is `ref_integrity.status=unchanged`. Changes
+  outside the task's own branch set `ref_integrity.status=changed` and `merge_blocked=true`,
+  emit a `system` event `ref_integrity_changed`, and quarantine the workspace
+  (`workspace_quarantined=True`). The task `state` stays the execution outcome
+  (`succeeded` or `failed`). Hub does not roll back: the diff may be this task or a
+  concurrent normal operation such as the controller merging `main` or another task
+  creating a branch, and a human must confirm before merge.
 
 ## macOS Seatbelt OS Sandbox (`seatbelt.py` & Antigravity)
 

@@ -178,9 +178,13 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertFalse(task.get('workspace_quarantined'))
         self.assertIn('changed', result['artifacts']['diff'])
         self.assertIn('hello', result['artifacts']['diff'])
-        self.assertNotIn('ref_integrity', result)
+        self.assertEqual(result['ref_integrity']['status'], 'unchanged')
+        self.assertEqual(result['ref_integrity']['changed'], [])
+        self.assertIsNot(result.get('merge_blocked'), True)
+        self.assertIsNot(result['ref_integrity'].get('merge_blocked'), True)
         self.assertFalse(any(
-            e['kind'] == 'system' and e['data'].get('event') == 'ref_integrity_warning'
+            e['kind'] == 'system' and e['data'].get('event') in {
+                'ref_integrity_warning', 'ref_integrity_changed'}
             for e in events
         ))
 
@@ -212,7 +216,11 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         events = service.call('get_events', {'task_id': task['id']})['events']
 
         self.assertEqual(task['state'], 'succeeded')
+        self.assertTrue(task.get('workspace_quarantined'))
         self.assertIn('ref_integrity', result)
+        self.assertEqual(result['ref_integrity']['status'], 'changed')
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(result['ref_integrity'].get('merge_blocked'))
         changed = result['ref_integrity']['changed']
         self.assertEqual(len(changed), 1)
         self.assertEqual(changed[0]['ref'], 'refs/heads/main')
@@ -221,7 +229,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertNotEqual(changed[0]['after'], initial_main)
         self.assertTrue(any(
             e['kind'] == 'system'
-            and e['data'].get('event') == 'ref_integrity_warning'
+            and e['data'].get('event') == 'ref_integrity_changed'
             and e['data'].get('changed') == changed
             for e in events
         ))
@@ -502,7 +510,9 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         result = service.call('get_result', {'task_id': done['id']})
         self.assertEqual(done['state'], 'succeeded')
         self.assertEqual(done.get('workspace_branch'), 'hub/' + root_id)
-        self.assertNotIn('ref_integrity', result)
+        self.assertFalse(done.get('workspace_quarantined'))
+        self.assertEqual(result['ref_integrity']['status'], 'unchanged')
+        self.assertIsNot(result.get('merge_blocked'), True)
 
         # 2) Unrecoverable branch (external worktree, no workspace_branch in lineage) -> not_checked.
         ext_wt = self.root / 'external_wt'
@@ -518,6 +528,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertEqual(snapshot['status'], 'not_checked')
         self.assertEqual(snapshot['reason'], 'workspace_branch_unavailable')
         self.assertIn('仅报告、不归责、不回滚', snapshot['note'])
+        self.assertIsNot(snapshot.get('merge_blocked'), True)
 
     def test_ref_integrity_note_mentions_concurrent_and_controller_merges(self):
         initial_main = git(self.repo, 'rev-parse', 'refs/heads/main').decode('utf-8').strip()
@@ -542,10 +553,38 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         task = _wait_terminal(service, submitted['id'])
         result = service.call('get_result', {'task_id': task['id']})
         note = result['ref_integrity']['note']
-        self.assertIn('仅报告、不归责、不回滚', note)
-        self.assertIn('并发任务分支', note)
+        self.assertIn('其他分支在任务期间被改动', note)
         self.assertIn('总控合并', note)
+        self.assertIn('其他任务建分支', note)
+        self.assertIn('合并前需人工核对', note)
+        self.assertIn('Hub 不回滚', note)
+        self.assertEqual(result['ref_integrity']['status'], 'changed')
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+        self.assertEqual(task['state'], 'succeeded')
         self.assertEqual(result['ref_integrity']['changed'][0]['before'], initial_main)
+
+    def test_ref_integrity_not_checked_does_not_quarantine(self):
+        def drop_snapshot(task):
+            task.pop('ref_snapshot', None)
+            task.pop('workspace_branch', None)
+
+        service = Service(self.root / 'data_not_checked', {'fake': _CallbackAdapter(drop_snapshot)})
+        self.addCleanup(service.close)
+        submitted = service.call('submit_task', with_work_item(service, dict(
+            request_id='req-not-checked',
+            agent='fake',
+            prompt='no snapshot',
+            cwd=str(self.repo),
+            mode='edit_worktree',
+        )))
+        task = _wait_terminal(service, submitted['id'])
+        result = service.call('get_result', {'task_id': task['id']})
+        self.assertEqual(task['state'], 'succeeded')
+        self.assertFalse(task.get('workspace_quarantined'))
+        self.assertEqual(result['ref_integrity']['status'], 'not_checked')
+        self.assertIsNot(result.get('merge_blocked'), True)
+        self.assertIsNot(result['ref_integrity'].get('merge_blocked'), True)
 
 
 if __name__ == '__main__':

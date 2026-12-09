@@ -535,11 +535,19 @@ class Workspaces:
         allowed = {branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch}
         changed = compare_ref_snapshots(before, after, allowed_refs=allowed)
         if not changed:
-            return None
+            return {
+                'status': 'unchanged',
+                'changed': [],
+                'merge_blocked': False,
+            }
         return {
             'status': 'changed',
             'changed': changed,
-            'note': '仅报告、不归责、不回滚；其他并发任务分支或总控合并也会出现在差异中',
+            'merge_blocked': True,
+            'note': (
+                '其他分支在任务期间被改动，可能是任务所为，也可能是同期的正常操作如总控合并 main'
+                '或其他任务建分支；合并前需人工核对，Hub 不回滚'
+            ),
         }
 
     def artifacts(self, task):

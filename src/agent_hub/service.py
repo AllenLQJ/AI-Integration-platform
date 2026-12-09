@@ -1006,8 +1006,17 @@ class Service:
                 or self._writer_stop_uncertain(task, state, result)):
             # Called under Service.lock before terminal publication/slot release.
             # Persist the reservation so both queued work and new submissions see it.
-            self.store.update(task['id'], workspace=task.get('workspace') or task['cwd'],
-                              workspace_quarantined=True)
+            self._mark_workspace_quarantined(task)
+
+    def _mark_workspace_quarantined(self, task):
+        self.store.update(task['id'], workspace=task.get('workspace') or task['cwd'],
+                          workspace_quarantined=True)
+
+    def _quarantine_changed_refs(self, task, result):
+        """Isolate the worktree when other branches moved; task state stays as executed."""
+        info = result.get('ref_integrity') or {}
+        if info.get('status') == 'changed' and info.get('changed'):
+            self._mark_workspace_quarantined(task)
 
     @staticmethod
     def _failure_evidence(result):
@@ -1172,7 +1181,18 @@ class Service:
                     }
                 if ref_integrity:
                     result['ref_integrity'] = ref_integrity
-                    if ref_integrity.get('status') != 'not_checked':
+                    status = ref_integrity.get('status')
+                    if status == 'changed' and ref_integrity.get('changed'):
+                        result['merge_blocked'] = True
+                        self.store.event(ident, 'system', {
+                            'event': 'ref_integrity_changed',
+                            'message': 'ref_integrity_changed',
+                            'code': 'REF_INTEGRITY_CHANGED',
+                            'merge_blocked': True,
+                            'changed': ref_integrity.get('changed', []),
+                            **({'note': ref_integrity['note']} if 'note' in ref_integrity else {}),
+                        })
+                    elif status not in ('not_checked', 'unchanged', None):
                         self.store.event(ident, 'system', {
                             'event': 'ref_integrity_warning',
                             'code': 'REF_INTEGRITY_CHANGED',
@@ -1214,6 +1234,7 @@ class Service:
             if state == 'succeeded' and self.store.get(ident)['state'] == 'cancelling':
                 state = 'timed_out' if timed_out.is_set() else 'cancelled'
             self._quarantine_uncertain_workspace(task, state, result)
+            self._quarantine_changed_refs(task, result)
             self.store.finish(ident, state, stored_result)
             try:
                 self.verification.track(self.store.get(ident))
