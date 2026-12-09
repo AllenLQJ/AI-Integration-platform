@@ -1,6 +1,5 @@
 import json
 import os
-import subprocess
 from pathlib import Path
 from .adapters.codex import Codex
 from .adapters.antigravity import Antigravity

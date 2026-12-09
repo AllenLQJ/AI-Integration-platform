@@ -5,7 +5,7 @@ DTOs intentionally exclude task internals and executable/artifact filesystem pat
 """
 import json
 import re
-from pathlib import Path, PureWindowsPath
+from pathlib import PureWindowsPath
 
 from .models import HubError, TERMINAL, redact
 

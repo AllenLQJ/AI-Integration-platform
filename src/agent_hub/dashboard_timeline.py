@@ -9,7 +9,6 @@ from .dashboard import _text, _safe
 
 MAX_TIMELINE = 500
 MAX_TEXT = 1000000
-SHORT_MESSAGE_CHARS = 420
 
 
 def _entry_size(entry):

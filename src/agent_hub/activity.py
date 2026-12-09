@@ -52,7 +52,6 @@ ALLOWED_TOP = frozenset({
 })
 STATUS_VALUES = frozenset({'started', 'completed', 'failed', 'unknown'})
 PHASE_VALUES = frozenset({'started', 'completed', 'failed', 'progress', 'unknown'})
-PATH_SCOPE = frozenset({'workspace', 'outside', 'unknown'})
 
 
 def _utf8_len(value: str) -> int:

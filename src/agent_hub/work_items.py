@@ -272,17 +272,6 @@ class WorkItems:
                        (request_id, digest, json.dumps(response, ensure_ascii=False)))
             return response
 
-    def membership_map(self):
-        with self.store.connection() as db:
-            rows = db.execute('SELECT * FROM work_item_members').fetchall()
-        return {row['task_id']: dict(row) for row in rows}
-
-    def items_index(self):
-        with self.store.connection() as db:
-            rows = db.execute('SELECT * FROM work_items').fetchall()
-        return {row['id']: dict(id=row['id'], title=row['title'], created=row['created'],
-                                updated=row['updated']) for row in rows}
-
 
 def software_dashboard_acceptance():
     """Template: tests + UI + independent Grok review as required content_review criteria."""
