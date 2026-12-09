@@ -153,6 +153,21 @@ class GrokBuildTests(unittest.TestCase):
             for flag in ('--mode', 'ask', '--force', '--yolo', '--approve-mcps'):
                 self.assertNotIn(flag, args)
 
+    def test_worktree_config_extension_keeps_shell_denied(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt, _ = self._make_git_worktree(root)
+            subprocess.run(['git', 'config', 'extensions.worktreeConfig', 'true'], cwd=wt, check=True)
+            task = dict(workspace=str(wt), log_dir=str(root / 'data/logs/task-wtc'),
+                        mode='edit_worktree', prompt='run tests')
+            c = GrokBuild('unused', sandbox='enabled')
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                c.run(task, threading.Event(), lambda *args: None)
+            cfg_dir = Path(run.call_args.args[0].env['CURSOR_CONFIG_DIR'])
+            permissions = json.loads((cfg_dir / 'cli-config.json').read_text())['permissions']
+            self.assertIn('Shell(*)', permissions['deny'])
+            self.assertIn(f'Write({wt}/**)', permissions['allow'])
+
     def test_edit_worktree_sandbox_disabled_and_read_only_still_deny_shell(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

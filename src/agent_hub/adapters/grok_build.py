@@ -2,6 +2,7 @@
 import json
 import hashlib
 import os
+import subprocess
 from pathlib import Path
 from .base import CLI
 from ..models import HubError
@@ -24,12 +25,28 @@ class GrokBuild(CLI):
     def _allows_sandboxed_shell(self, mode):
         return mode == 'edit_worktree' and self.sandbox == 'enabled'
 
+    @staticmethod
+    def _worktree_config_enabled(workspace):
+        # Cursor's sandbox lets Shell write .git/worktrees/<name>/config.worktree, which git
+        # only reads when extensions.worktreeConfig is on; then Hub's own git calls outside the
+        # sandbox would honour task-written config, so keep Shell denied (fail closed).
+        try:
+            result = subprocess.run(['git', '-C', str(workspace), 'config', '--bool', '--get',
+                                     'extensions.worktreeConfig'],
+                                    capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        if result.returncode == 1 and not result.stdout.strip():
+            return False
+        return result.stdout.strip() != 'false'
+
     def permission_policy(self, mode):
         allows_commands = self._allows_sandboxed_shell(mode)
         if allows_commands:
-            scope_note = ('可在 Seatbelt 沙箱内于工作区进行文件操作、运行命令并 git commit；Hub 不额外放行任何目录，'
-                          'Cursor 内置沙箱拦截工作区外写入及 .git 的 config/hooks/info，但允许写 git 对象与分支引用，'
-                          '合并前须核对提交 SHA；禁止 MCP/WebFetch，不自动批准非沙箱命令')
+            scope_note = ('可在 Seatbelt 沙箱内于工作区进行文件操作、运行命令并 git commit；Hub 不额外放行任何目录。'
+                          'Cursor 内置沙箱拦截 .git 的 config/hooks/info 及其他工作区外普通路径，但允许写 git 对象、'
+                          '分支引用（含其他分支）与 .git/worktrees/<name> 元数据，合并前须核对提交 SHA；'
+                          '仓库启用 extensions.worktreeConfig 时该任务仍禁止 Shell；禁止 MCP/WebFetch，不自动批准非沙箱命令')
         elif self.sandbox == 'enabled':
             scope_note = 'ask 只读模式与文件读取白名单；请求 CLI 沙箱；禁止写入/Shell/MCP/WebFetch，不自动批准工具'
         else:
@@ -64,7 +81,7 @@ class GrokBuild(CLI):
         root.chmod(0o700)
         allow = ['Read(' + str(workspace) + '/**)']
         deny = ['Mcp(*:*)', 'WebFetch(*)']
-        if self._allows_sandboxed_shell(task['mode']):
+        if self._allows_sandboxed_shell(task['mode']) and not self._worktree_config_enabled(workspace):
             # Do not add Shell(*) to allow: Cursor CLI treats explicit Shell(*) allow
             # as bypassing Seatbelt writes; leaving Shell out of deny lets --sandbox enabled
             # execute sandboxed shell commands within the workspace without opening .git.
