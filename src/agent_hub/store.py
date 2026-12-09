@@ -596,7 +596,18 @@ class Store:
                   for r in reversed(rows[:limit])]
         return dict(events=events, next_seq=events[-1]['seq'] if events else 0, has_more=len(rows) > limit)
 
-    def recover(self):
+    def recover(self, planned_workspace=None):
+        """Quarantine in-flight tasks after a restart.
+
+        `planned_workspace(task)` is used only when an edit_worktree row has no workspace yet.
+        Returning a path persists that path before the quarantine flag, so admission does not
+        fall back to the source checkout. Returning None keeps the recorded workspace unchanged.
+        """
         for task in self.list(WORKER_HELD_STATES):
-            self.update(task['id'], workspace_quarantined=True)
+            updates = {'workspace_quarantined': True}
+            if not task.get('workspace') and task.get('mode') == 'edit_worktree' and planned_workspace is not None:
+                planned = planned_workspace(task)
+                if isinstance(planned, str) and planned:
+                    updates['workspace'] = planned
+            self.update(task['id'], **updates)
             self.finish(task['id'], 'interrupted', {'error': '服务重启，执行状态无法确认；未自动重发'})

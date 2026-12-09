@@ -74,7 +74,6 @@ class Service:
         self.store = Store(self.root / 'tasks.db')
         self.event_condition = self.store.event_condition
         self.store.reuse_connections()
-        self.store.recover()
         self.gateway = Gateway(self.root, self.store)
         self.stopping = threading.Event()
         self.scheduler_wakeup = threading.Event()
@@ -85,6 +84,7 @@ class Service:
         self.verification_join_seconds = verification_config['join_seconds']
         self.max_auto_rework = verification_config['max_auto_rework']
         self.workspaces = Workspaces(self.root, on_event=self.store.event)
+        self.store.recover(self._recover_planned_workspace)
         self.workspaces.cleanup_orphan_partials(records=self.store.list(), on_event=self.store.event)
         self.adapters = adapters
         self.concurrency = concurrency
@@ -94,6 +94,8 @@ class Service:
         self.execution_lost_grace = EXECUTION_LOST_GRACE_SECONDS
         self._watch_launched = {}
         self._stall_warned_at = {}
+        self._execution_lost_recorded = set()
+        self._watchdog_failure_logged = set()
         self.verification_active = {}
         self.verification_retry_at = 0
         self.auto_rework_pending = set()
@@ -545,7 +547,7 @@ class Service:
             raise HubError('INVALID_WORKSPACE', '目录不存在')
         reject_cwd_in_hub_workspaces(cwd, self.root)
         resolved = workspace_key(cwd)
-        if any(workspace_key(t.get('workspace') or t['cwd']) == resolved for t in self.store.list_quarantined()):
+        if any(workspace_key(self._isolation_workspace(t)) == resolved for t in self.store.list_quarantined()):
             raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态')
         task = self.store.create(request_id, spec, initial=self._initial_isolation(spec, adapter))
         policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(task)
@@ -959,29 +961,31 @@ class Service:
             quarantined = set()
             if queued and len(self.active) < self.concurrency:
                 quarantined = {
-                    workspace_key(t.get('workspace') or t['cwd'])
+                    workspace_key(self._isolation_workspace(t))
                     for t in self.store.list_quarantined()}
             for task in queued:
                 if len(self.active) >= self.concurrency:
                     break
                 agent = executor_id(task['agent'])
                 try:
-                    actual_workspace = self.workspaces.planned_workspace(
-                        task, isolation=self._resolved_task_isolation(task))
+                    actual_workspace = self._isolation_workspace(task)
                 except HubError as err:
-                    self.store.finish(task['id'], 'failed', {
-                        'error_code': err.code, 'error': str(err)})
+                    if self.store.finish(task['id'], 'failed', {
+                            'error_code': err.code, 'error': str(err)}):
+                        self._notify_review_parent(task)
                     continue
                 workspace_id = workspace_key(actual_workspace)
                 if workspace_id in quarantined:
                     self.store.update(task['id'], workspace=actual_workspace, workspace_quarantined=True)
-                    self.store.finish(task['id'], 'interrupted', {
-                        'error_code': 'WORKSPACE_UNCERTAIN',
-                        'error': '工作区旧执行状态不确定，排队任务未启动；请人工核对后使用新工作区'})
+                    if self.store.finish(task['id'], 'interrupted', {
+                            'error_code': 'WORKSPACE_UNCERTAIN',
+                            'error': '工作区旧执行状态不确定，排队任务未启动；请人工核对后使用新工作区'}):
+                        self._notify_review_parent(task)
                     continue
                 if agent not in self.adapters:
-                    self.store.finish(task['id'], 'failed', {
-                        'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'})
+                    if self.store.finish(task['id'], 'failed', {
+                            'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'}):
+                        self._notify_review_parent(task)
                     continue
                 if (used_agents[agent] >= self.per_agent_concurrency.get(agent, DEFAULT_PER_AGENT_CONCURRENCY)
                         or workspace_id in used_workspaces):
@@ -1191,16 +1195,45 @@ class Service:
     def _fail_execution_lost(self, task, thread):
         evidence = {'error_code': 'EXECUTION_LOST', 'error': EXECUTION_LOST_ERROR}
         try:
+            self._record_execution_lost_once(task, thread)
+            try:
+                self._quarantine_uncertain_workspace(task, 'failed', evidence)
+            except Exception:
+                self._log_watchdog_failure_once(task, 'quarantine')
+                return
+            if self.store.finish(task['id'], 'failed', evidence):
+                self._notify_review_parent(task)
+        finally:
+            # The runner is already gone. Keeping its slot blocks every workspace
+            # when concurrency is 1; occupancy stays with the in-flight row until
+            # isolation is persisted.
+            self._release_execution_slot(task)
+
+    def _record_execution_lost_once(self, task, thread):
+        """One execution_lost event per task while the loss is still unresolved.
+
+        A failed write is retried on a later pass, but the error is logged once.
+        """
+        key = (task['id'], 'EXECUTION_LOST')
+        if key in self._execution_lost_recorded:
+            return
+        try:
             self.store.event(task['id'], 'execution_lost', {
                 'error_code': 'EXECUTION_LOST',
                 'diagnostics': self._thread_diagnostics(thread),
             })
         except Exception:
-            logging.getLogger(__name__).exception('无法记录执行丢失事件：%s', task.get('id'))
-        self._quarantine_uncertain_workspace(task, 'failed', evidence)
-        if self.store.finish(task['id'], 'failed', evidence):
-            self._notify_review_parent(task)
-        self._release_execution_slot(task)
+            self._log_watchdog_failure_once(task, 'execution_lost')
+            return
+        self._execution_lost_recorded.add(key)
+
+    def _log_watchdog_failure_once(self, task, reason):
+        """Same task and reason: one ERROR per unresolved failure, not one per watchdog pass."""
+        key = (task.get('id'), reason)
+        if key in self._watchdog_failure_logged:
+            return
+        self._watchdog_failure_logged.add(key)
+        logging.getLogger(__name__).exception('任务看门狗处理失败：%s', task.get('id'))
 
     def _notify_review_parent(self, task):
         """Wake the parent review after this subtask's terminal state has committed.
@@ -1217,8 +1250,29 @@ class Service:
         self.review_pending.add(parent_id)
         self.scheduler_wakeup.set()
 
+    def _recover_planned_workspace(self, task):
+        """edit_worktree with no persisted workspace: planned path, never the source checkout.
+
+        Other modes return None so recover does not invent a workspace for them.
+        """
+        if task.get('mode') != 'edit_worktree' or task.get('workspace'):
+            return None
+        try:
+            planned = self._isolation_workspace(task)
+        except HubError:
+            return None
+        if not isinstance(planned, str) or not planned:
+            return None
+        cwd = task.get('cwd')
+        if isinstance(cwd, str) and cwd and workspace_key(planned) == workspace_key(cwd):
+            return None
+        return planned
+
     def _isolation_workspace(self, task):
-        """Workspace used for occupancy and quarantine. Planned edit_worktree path, never the source checkout."""
+        """Workspace used for occupancy, admission and quarantine.
+
+        Planned edit_worktree path when the row has no workspace yet, never the source checkout.
+        """
         return self.workspaces.planned_workspace(task, isolation=self._resolved_task_isolation(task))
 
     def _workspaces_pending_isolation(self):

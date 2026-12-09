@@ -81,6 +81,39 @@ class WatchdogServiceTests(unittest.TestCase):
         finally:
             threading.excepthook = hook
 
+    def test_restart_quarantines_planned_worktree_not_source_cwd(self):
+        repo = self.root / 'repo'
+        repo.mkdir()
+        plain = self.root / 'plain'
+        plain.mkdir()
+        with self.service.lock:
+            crashed = self.service.store.create('restart-wt', dict(
+                agent='fake', prompt='x', cwd=str(repo), mode='edit_worktree', timeout_seconds=30))
+            self.service.store.update(crashed['id'], state='running')
+            reader = self.service.store.create('restart-ro', dict(
+                agent='fake', prompt='x', cwd=str(plain), mode='read_only', timeout_seconds=30))
+            self.service.store.update(reader['id'], state='running')
+        data = self.service.root
+        self.service.close()
+        self.service = Service(data, {'fake': self.fake},
+                               concurrency=1, per_agent_concurrency={'fake': 1})
+        current = self.service.store.get(crashed['id'])
+        planned = self.service.root / 'worktrees' / crashed['id']
+        self.assertEqual(current['state'], 'interrupted')
+        self.assertTrue(current['workspace_quarantined'])
+        self.assertEqual(workspace_key(current['workspace']), workspace_key(planned))
+        self.assertNotEqual(workspace_key(current['workspace']), workspace_key(repo))
+        recovered = self.service.store.get(reader['id'])
+        self.assertEqual(recovered['state'], 'interrupted')
+        self.assertTrue(recovered['workspace_quarantined'])
+        self.assertFalse(recovered.get('workspace'))
+        follow = self.submit(request_id='healthy-same-repo', cwd=str(repo), mode='read_only')
+        done = self.wait_state(follow['id'], {'succeeded', 'failed', 'interrupted'})
+        self.assertEqual(done['state'], 'succeeded')
+        with self.assertRaises(HubError) as error:
+            self.submit(request_id='plain-blocked', cwd=str(plain), mode='read_only')
+        self.assertEqual(error.exception.code, 'WORKSPACE_UNCERTAIN')
+
     def test_lost_before_workspace_persist_quarantines_planned_path(self):
         repo = self.root / 'repo'
         repo.mkdir()
@@ -530,6 +563,168 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         self.assertEqual(summary['review']['state'], 'unavailable')
         self.assertIn('failed', summary['review']['reason'])
         self.assertIn('EXECUTION_LOST', summary['review']['reason'])
+
+    def _reviewing_pair(self, run, *, agent='fake', workspace=None):
+        directory = workspace or (self.root / ('review-' + run))
+        directory.mkdir(parents=True, exist_ok=True)
+        parent = self.service.store.create('parent-' + run, dict(
+            agent='fake', prompt='p', cwd=str(self.root), workspace=str(self.root),
+            mode='read_only', timeout_seconds=1800,
+            acceptance={'criteria': [{'id': 'quality', 'kind': 'content_review', 'description': '必须通过'}],
+                        'review': {'agent': agent, 'timeout_seconds': 60}}))
+        self.service.store.finish(parent['id'], 'succeeded', {'answer': 'ok'})
+        reviewer = self.service.store.create('auto-review:' + run, dict(
+            agent=agent, prompt='review', cwd=str(directory), workspace=str(directory),
+            mode='text_only', timeout_seconds=60,
+            review_of={'task_id': parent['id'], 'review_run_id': run, 'verification_run_id': run}))
+        data = {
+            'checks': [{'criterion_id': 'quality', 'outcome': 'inconclusive',
+                        'reason': '等待审核', 'review_deferred': True}],
+            'verification_run_id': run,
+            'review': {
+                'state': 'running', 'review_run_id': run, 'verification_run_id': run,
+                'agent': agent, 'timeout_seconds': 60, 'controller_epoch': None,
+                'task_id': reviewer['id'],
+            },
+        }
+        with self.service.store.connection(write=True) as db:
+            db.execute('INSERT INTO verifications(task_id,state,data) VALUES (?,?,?)',
+                       (parent['id'], 'reviewing', json.dumps(data)))
+        return parent, reviewer
+
+    def _wake_review_before_dispatch(self, run, parent, reviewer, arm=None, disarm=None):
+        """Parent observes the child still queued; dispatch then publishes the terminal state."""
+        self._stop_scheduler()
+        self.service.review_pending.add(parent['id'])
+        saw = threading.Event()
+        done = threading.Event()
+        original = self.service.store.by_request
+        phase = {'arm': True}
+
+        def by_request(request_id):
+            task = original(request_id)
+            if phase['arm'] and task and task['id'] == reviewer['id'] and task['state'] == 'queued':
+                phase['arm'] = False
+                saw.set()
+                self.assertTrue(done.wait(5), 'dispatch did not finish while review was in flight')
+                return task
+            return task
+
+        errors = []
+
+        def run_parent():
+            try:
+                self.service.verify(parent['id'], review_only=True)
+            except Exception as error:
+                errors.append(error)
+
+        self.service.store.by_request = by_request
+        thread = threading.Thread(target=run_parent)
+        thread.start()
+        try:
+            self.assertTrue(saw.wait(5), 'parent review did not observe the queued subtask')
+            self.assertNotIn(parent['id'], self.service.review_pending)
+            if arm is not None:
+                arm()
+            self.service._dispatch_tasks()
+            current = self.service.store.get(reviewer['id'])
+            self.assertIn(current['state'], {'failed', 'interrupted'})
+            self.assertIn(parent['id'], self.service.review_pending)
+        finally:
+            if disarm is not None:
+                disarm()
+            done.set()
+            self.service.store.by_request = original
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        summary = self.service.verification.summary(self.service.store.get(parent['id']), infer=False)
+        self.assertEqual(summary['state'], 'reviewing')
+        self.service.verify(parent['id'], review_only=True)
+        summary = self.service.verification.summary(self.service.store.get(parent['id']), infer=False)
+        self.assertNotEqual(summary['state'], 'reviewing')
+        self.assertEqual(summary['review']['state'], 'unavailable')
+        return summary
+
+    def test_review_parent_wakes_when_subtask_fails_before_dispatch(self):
+        parent, reviewer = self._reviewing_pair('rev-missing', agent='retired')
+        summary = self._wake_review_before_dispatch('rev-missing', parent, reviewer)
+        self.assertIn('AGENT_UNAVAILABLE', summary['review']['reason'])
+        self.assertEqual(self.service.store.get(reviewer['id'])['result']['error_code'], 'AGENT_UNAVAILABLE')
+
+        parent, reviewer = self._reviewing_pair('rev-uncertain')
+        blocked = reviewer['workspace']
+
+        def quarantine():
+            holder = self.service.store.create('holder-uncertain', dict(
+                agent='fake', prompt='old', cwd=blocked, workspace=blocked,
+                mode='read_only', timeout_seconds=30))
+            self.service.store.update(holder['id'], workspace_quarantined=True)
+            self.service.store.finish(holder['id'], 'interrupted', {'error': 'prior'})
+
+        summary = self._wake_review_before_dispatch('rev-uncertain', parent, reviewer, arm=quarantine)
+        self.assertIn('WORKSPACE_UNCERTAIN', summary['review']['reason'])
+        self.assertEqual(self.service.store.get(reviewer['id'])['result']['error_code'], 'WORKSPACE_UNCERTAIN')
+
+        parent, reviewer = self._reviewing_pair('rev-planned')
+        original = self.service.workspaces.planned_workspace
+
+        def boom(task, isolation=None):
+            if task.get('id') == reviewer['id']:
+                raise HubError('INVALID_WORKSPACE', '无法计算计划工作区')
+            return original(task, isolation=isolation)
+
+        summary = self._wake_review_before_dispatch(
+            'rev-planned', parent, reviewer,
+            arm=lambda: setattr(self.service.workspaces, 'planned_workspace', boom),
+            disarm=lambda: setattr(self.service.workspaces, 'planned_workspace', original))
+        self.assertIn('INVALID_WORKSPACE', summary['review']['reason'])
+        self.assertEqual(self.service.store.get(reviewer['id'])['result']['error_code'], 'INVALID_WORKSPACE')
+
+    def test_dead_thread_slot_releases_while_quarantine_write_fails(self):
+        lost, queued, started = self._arm_same_workspace_pair('lost-slot', 'queued-slot')
+        self.service.concurrency = 1
+        other_dir = self.root / 'other-ws'
+        other_dir.mkdir()
+        other = self.service.store.create('other-ws', self.spec(cwd=str(other_dir), workspace=str(other_dir)))
+        dead = threading.Thread(target=lambda: None)
+        dead.start()
+        dead.join()
+        self.service.active[lost['id']] = dict(
+            agent='fake', workspace=workspace_key(self.root), cancel=threading.Event(),
+            thread=dead, launched_at=time.monotonic() - 30)
+        original_update = self.service.store.update
+
+        def update(task_id, **fields):
+            if fields.get('workspace_quarantined'):
+                raise RuntimeError('injected quarantine failure')
+            return original_update(task_id, **fields)
+
+        with patch.object(self.service.store, 'update', update):
+            with self.assertLogs('agent_hub.service', level='ERROR') as first:
+                self.service._dispatch_tasks()
+            self.assertEqual(len(first.output), 1)
+            self.assertNotIn(lost['id'], self.service.active)
+            self.assertEqual(self.service.store.get(lost['id'])['state'], 'running')
+            self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+            self.assertNotIn(queued['id'], started)
+            for _ in range(50):
+                if other['id'] in started:
+                    break
+                time.sleep(.02)
+            self.assertIn(other['id'], started)
+            lost_events = [item for item in self.service.store.events(lost['id'])['events']
+                           if item['kind'] == 'execution_lost']
+            self.assertEqual(len(lost_events), 1)
+            with self.assertNoLogs('agent_hub.service', level='ERROR'):
+                self.service._dispatch_tasks()
+                self.service._dispatch_tasks()
+            again = [item for item in self.service.store.events(lost['id'])['events']
+                     if item['kind'] == 'execution_lost']
+            self.assertEqual(len(again), 1)
+            self.assertEqual(self.service.store.get(queued['id'])['state'], 'queued')
+            self.assertNotIn(queued['id'], started)
+            self.assertNotIn(lost['id'], self.service.active)
 
     def test_diagnostics_keep_innermost_frames_within_utf8_bytes(self):
         current = threading.current_thread()
