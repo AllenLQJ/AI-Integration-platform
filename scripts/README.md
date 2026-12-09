@@ -8,6 +8,8 @@
 
 `init_pcr_handoff.py` 根据 `skills/plan-code-review-workflow/templates/` 初始化 `SPEC.md` 与 `docs/plan.md`（例如 `python scripts/init_pcr_handoff.py --feature "<name>"`），默认不覆盖已存在文件，显式传 `--force` 才覆盖。
 
+`install_user_skills.py` 把仓库里的 skill 以符号链接装到用户级目录。Hub 启动时也会自动链接，但会跳过已存在的链接；需要预览或修复错误链接时手动运行：`python scripts/install_user_skills.py --dry-run` 只预览，`--force` 替换指向错误位置的链接。
+
 自动测试在 `tests/`：`PYTHONPATH=src python -m unittest discover -s tests`。
 
 ## 通用
