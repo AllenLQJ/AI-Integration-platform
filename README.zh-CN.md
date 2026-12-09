@@ -194,7 +194,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 等待由 Hub 执行，但持续续接由总控负责；不会自动唤醒已结束聊天或发桌面通知。服务关闭时等待返回 SERVICE_STOPPING，重连后继续原任务游标。
 
-更新源码后，已运行后台不会自动加载新工具。在无在途任务且明确允许停止的时机运行 `python -m agent_hub stop`，下次调用启动新版后台；重新加载 MCP 或开启新聊天刷新当前工具集（工具数量见文首）。验收脚本使用隔离服务；2026-10-10 已按用户授权重启共享后台并验证八个工具。后续更新仍需手动重载。
+更新源码后，已运行后台不会自动加载新工具。在无在途任务且明确允许停止的时机运行 `python -m agent_hub stop`，下次调用启动新版后台；重新加载 MCP 或开启新聊天刷新当前工具集（工具数量见文首）。验收脚本使用隔离服务；2026-10-10 已按用户授权重启共享后台并验证八个工具。
 
 编码任务使用 `edit_worktree`，以 `HEAD` 已提交版本为基线，要求已跟踪文件没有未提交修改且有基线提交。主目录可以存在未跟踪文件：这些文件保留在原目录，不复制到任务工作区，任务状态和结果的 `excluded_untracked_files` 列出未纳入的路径，`baseline` 记录提交 SHA。需要使用未提交内容时，先明确并准备相应基线。Hub 不自动提交或合并，也不会自动删除任务 worktree；数据目录增长后可手动运行 `agent-hub prune`（见下文“清理旧任务数据”）。返回 diff、变更文件和日志路径；模型说完成不等于代码测试通过。worktree 不是安全沙箱。
 
@@ -244,7 +244,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 list_agents 的 permissions 按模式说明 enforced_by、enforced、allows_write、allows_commands、os_sandbox 及作用范围；submit_task、get_task、get_result 也返回 permissions。enforced 表示声明的模式限制由执行器强制，而非所有执行器拥有同等隔离保障。Muse 的 allows_write/commands 表示可能发生，不能据此认为已获客户端授权。
 
-旧任务保留原始记录和 request_id 幂等性。历史 Claude read_only 续接按 text_only 执行；历史 Muse read_only 禁止续接，需按明确操作范围新建 delegate 任务。仅 get_result 成功不代表实际操作正确，仍需核对文件或外部结果。更新后按[持续等待任务](#持续等待任务)所述停止空闲后台并重载 MCP。
+旧任务保留原始记录和 request_id 幂等性。历史 Claude read_only 续接按 text_only 执行；历史 Muse read_only 禁止续接，需按明确操作范围新建 delegate 任务。仅 get_result 成功不代表实际操作正确，仍需核对文件或外部结果。更新步骤见[持续等待任务](#持续等待任务)。
 
 ## HubGateway v1（服务版本 0.3.0）
 
@@ -263,7 +263,7 @@ Muse 遇到人机验证、登录或审批时，可报告 `waiting_for_user`（�
 
 当前检测优先使用派发提示中约定的 `[HUB_WAIT:<task_id>:human_verification|login|approval]` 消息标记，保守识别最新助手消息中的明确阻碍和接管请求作为辅助，并标明 `evidence`。尚未验证 Muse 原生结构化人工等待字段；这不是通用浏览器状态探测，模型不报告时可能仍需人工查看。Hub 不操作人机验证。
 
-后台需在无在途任务时重载，Cursor/Codex 客户端需重新连接 MCP 才能发现 `record_activity`、resume_task 和新版等待说明。已开始的旧 worker 不会热升级。SSH 执行器的人工等待透传不在该次实现范围。
+按[持续等待任务](#持续等待任务)中的步骤更新后，Cursor/Codex 客户端即可发现 `record_activity`、`resume_task` 和新版等待说明。已开始的旧 worker 不会热升级。SSH 执行器的人工等待透传不在该次实现范围。
 
 HubGateway 媒体接入已完成首轮真实文本审核与 Muse 默认图片路由验收：`text.review/deepseek-flash[1m]` 和 `image.generate/muse:auto` 已登记证据。`muse:auto` 表示默认路由，底层模型未知；仅支持已验收的一张 PNG 无参考图路径。
 
@@ -284,7 +284,15 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 
 ## 第二阶段：工作台与总控
 
-三个 CLI（Codex、Claude、Grok Build）使用结构化输出映射实际过程事件；进度自述不算验收证据。本机工作台地址为 `http://127.0.0.1:PORT/work/TASK_ID`（Bearer 签发会话 cookie，再访问 `/events` 与 `/snapshot`）。总控通过 `claim_controller` 接管，并在后续变更调用中带 `controller_id`/`controller_epoch`；`switch_executor` 从已终止尝试交接，不复用原生会话。有界自动返工配置为 `{"verification":{"max_auto_rework":2}}`（0–5）。显式开启内容审核时在 `acceptance.review` 指定支持 `text_only` 的执行器，见 [内容审核设计](docs/2026-10-12-claude-content-review-design.md)。人工与外部审核写入边界同第一阶段，仅本机 RPC。
+三个 CLI（Codex、Claude、Grok Build）使用结构化输出映射实际过程事件；进度自述不算验收证据。本机工作台地址为 `http://127.0.0.1:PORT/work/TASK_ID`（Bearer 签发会话 cookie，再访问 `/events` 与 `/snapshot`）。`hub_work_<端口>` cookie 有效期为 8 小时，工作台仍接受旧名称 `hub_work`。`/snapshot` 返回 `Cache-Control: no-store`，并省略会话数据、工作区路径与总控租约。不要把管理令牌放入命令行参数。
+
+总控通过 `claim_controller` 接管，并在后续变更调用中带 `controller_id`/`controller_epoch`；`switch_executor` 从已终止尝试交接，不复用原生会话。有界自动返工配置为 `{"verification":{"max_auto_rework":2}}`（0–5）。显式开启内容审核时在 `acceptance.review` 指定支持 `text_only` 的执行器，见 [内容审核设计](docs/2026-10-12-claude-content-review-design.md)。
+
+通过本机已认证 RPC 提交外部检查时，运行 `python -m agent_hub rpc record_external_verification --data-dir DATA_DIR --arguments -`，从 stdin 传入下方 JSON。每项检查必须引用已有验收条件和该尝试已登记的产物。
+
+```json
+{"request_id":"media-check-1","task_id":"TASK_ID","verifier_id":"media-project-checker","controller_id":"orchestrator","controller_epoch":1,"checks":[{"criterion_id":"dimensions","outcome":"pass","reason":"外部项目已检查尺寸符合要求","evidence":["REGISTERED_ARTIFACT_ID"]}]}
+```
 
 ## 第三阶段：节点与产物传输
 
@@ -294,7 +302,7 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 {"artifact_transfer":{"max_received_bytes":1073741824,"max_received_files":10000}}
 ```
 
-收据与配额细节见 [验收设计](docs/2026-10-12-verification-phase1-design.md) 与 [HubGateway 交接说明](docs/HubGateway-v1-实现交接.md)。跨网络 Tailscale/SSH 见「额外说明」。
+若新的传输会超出接收端的总字节数、文件数或收据数上限，接收端返回 `ARTIFACT_QUOTA_EXCEEDED`，不写入成功收据。收据与配额细节见 [验收设计](docs/2026-10-12-verification-phase1-design.md) 与 [HubGateway 交接说明](docs/HubGateway-v1-实现交接.md)。跨网络 Tailscale/SSH 见「额外说明」。
 
 ## 历史验证记录
 
@@ -302,7 +310,7 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 
 当前进度（2026-10-13）：Windows 与 Mac 分处不同网络，已用 Tailscale 加标准 SSH 实机验证 Windows 调用 Mac Hub，Codex、Claude、Muse、Grok、Cursor 成功。产品继续使用 SSH，Hub 不监听公网，也没有内置 Tailscale 管理。配置见「额外说明」。SSH 通用修复在 main `5ca9724`。
 
-当前进度（2026-10-12）：在 main 基线 `16110f2` 上完成 Claude content_review 自动审核阶段（每任务显式 `acceptance.review` 开启，见 [设计记录](docs/2026-10-12-claude-content-review-design.md)），经 Claude 独立终验通过后合入 main。任务验收第一至第三阶段为 `08f0542`、`b495f73`、`807ed0c`。当时 MCP 为 16 个工具，含 `verify_task`、`get_work_item`、`claim_controller`、`switch_executor`、`list_nodes`。`transfer_artifact`、人工裁决和外部验收写入只在本机已认证 RPC（见第一阶段）。本阶段沙箱外完整回归 287 项通过（208.165 秒，1 项 Windows ACL 检查在 macOS 上跳过），其中自动审核专项 28 项。
+当前进度（2026-10-12）：在 main 基线 `16110f2` 上完成 Claude content_review 自动审核阶段（每任务显式 `acceptance.review` 开启，见 [设计记录](docs/2026-10-12-claude-content-review-design.md)），经 Claude 独立终验通过后合入 main。任务验收第一至第三阶段为 `08f0542`、`b495f73`、`807ed0c`。当时 MCP 为 16 个工具，含 `verify_task`、`get_work_item`、`claim_controller`、`switch_executor`、`list_nodes`。RPC 访问说明见[人工裁决](#独立任务验收第一阶段)、[外部验收](#第二阶段工作台与总控)与[产物传输](#第三阶段节点与产物传输)。本阶段沙箱外完整回归 287 项通过（208.165 秒，1 项 Windows ACL 检查在 macOS 上跳过），其中自动审核专项 28 项。
 
 真实 Cursor CLI 执行 + Claude CLI 审核闭环已验收：直接通过、审核 fail → 自动返工 → 通过、连续 fail 在 `max_auto_rework=1` 停止三条链路均符合预期，全程没有总控 continue_task 或 record_verification 介入；真实 headless Chrome 打开的工作台最终状态与接口一致。证据汇总在本机私有目录 `~/.agent-hub/auto-review-20261012/real-chain-summary.json`（直接通过链路来自 run-173812，返工与上限链路来自 run-174333）。此前的真实失败保留为历史证据、未被覆盖：run-172722 三条链路因审核登记 TypeError 失败；run-173812 中返工链路因 ECONNRESET 中断后在 run-174333 重跑。这些结果只说明本轮链路通过及非法输出按设计 fail closed，不代表模型总能输出合法结果。Windows 本机核心回归与六入口真实问候已通过，对应整合自动审核阶段之前的 259 项基线。新增自动审核闭环在 Windows 上的真实任务、Muse 验收回写、非 headless 的 GUI 浏览器工作台仍未验收。跨网络调用 Mac Hub 的后续实机见「额外说明」，该实机不覆盖本段自动审核闭环。
 

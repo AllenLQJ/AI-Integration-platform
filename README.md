@@ -239,7 +239,7 @@ Designs, plans, and retained records live in [docs](docs). Authentication/runtim
 
 `list_agents` describes `enforced_by`, `enforced`, `allows_write`, `allows_commands`, `os_sandbox`, and scope per mode. `submit_task`, `get_task`, and `get_result` also return `permissions`. `enforced` refers to the stated executor restriction, not equivalent isolation across executors. Muse write/command flags describe possible actions, not client authorization.
 
-Historical records and request idempotency are retained. Old Claude `read_only` tasks continue as `text_only`; old Muse `read_only` tasks cannot continue and require a newly scoped `delegate` task. Successful execution still requires checking files or external results. After updates, stop the idle daemon and reload MCP as described under [Waiting for tasks](#waiting-for-tasks).
+Historical records and request idempotency are retained. Old Claude `read_only` tasks continue as `text_only`; old Muse `read_only` tasks cannot continue and require a newly scoped `delegate` task. Successful execution still requires checking files or external results. For updates, see [Waiting for tasks](#waiting-for-tasks).
 
 ## HubGateway v1 (service version 0.3.0)
 
@@ -255,7 +255,7 @@ Each task has a total human-wait budget of 15 minutes. Normal execution time is 
 
 Detection prioritizes the prompted `[HUB_WAIT:<task_id>:human_verification|login|approval]` marker, with conservative detection of explicit blockers in the latest assistant message and recorded `evidence`. Native structured intervention fields are not verified. This is not general browser-state detection; manual inspection may be necessary when the model does not report a blocker. The Hub does not perform human verification.
 
-Reload an idle daemon and reconnect clients to discover `record_activity`, `resume_task` and updated wait definitions; old running workers are not hot-upgraded. SSH intervention passthrough was outside the recorded implementation stage. Gateway media validation covers `text.review/deepseek-flash[1m]` and `image.generate/muse:auto`; the latter is a default route with an unknown underlying model and covers one PNG without a reference image.
+Follow the update procedure under [Waiting for tasks](#waiting-for-tasks) to discover `record_activity`, `resume_task` and updated wait definitions. Running workers are not hot-upgraded. SSH intervention passthrough was outside the recorded implementation stage. Gateway media validation covers `text.review/deepseek-flash[1m]` and `image.generate/muse:auto`; the latter is a default route with an unknown underlying model and covers one PNG without a reference image.
 
 ## Independent task verification (phase 1)
 
@@ -274,7 +274,15 @@ Configure verification scan/shutdown budgets in the data directory's `config.jso
 
 ## Workbench and controllers (phase 2)
 
-Codex, Claude, and Grok Build map structured output to execution events; narrated progress is not verification evidence. The local workbench is `http://127.0.0.1:PORT/work/TASK_ID` (Bearer session cookie, then `/events` and `/snapshot`). Controllers claim with `claim_controller` and pass `controller_id`/`controller_epoch` on subsequent mutation calls; `switch_executor` hands off a terminal attempt without reusing the native session. Bounded automatic rework uses `{"verification":{"max_auto_rework":2}}` (0–5). Opt-in content review adds `acceptance.review` for a configured `text_only` executor; see the [content-review design](docs/2026-10-12-claude-content-review-design.md). External and human review writes use the same local-RPC-only boundary as phase 1.
+Codex, Claude, and Grok Build map structured output to execution events; narrated progress is not verification evidence. The local workbench is `http://127.0.0.1:PORT/work/TASK_ID` (Bearer session cookie, then `/events` and `/snapshot`). The `hub_work_<port>` cookie is valid for 8 hours, and the workbench still accepts the legacy name `hub_work`. The `/snapshot` response sets `Cache-Control: no-store` and omits session data, workspace paths, and controller leases. Keep the management token out of command-line arguments.
+
+Controllers claim with `claim_controller` and pass `controller_id`/`controller_epoch` on subsequent mutation calls; `switch_executor` hands off a terminal attempt without reusing the native session. Bounded automatic rework uses `{"verification":{"max_auto_rework":2}}` (0–5). Opt-in content review adds `acceptance.review` for a configured `text_only` executor; see the [content-review design](docs/2026-10-12-claude-content-review-design.md).
+
+Submit external checks through authenticated local RPC by sending the JSON below on stdin to `python -m agent_hub rpc record_external_verification --data-dir DATA_DIR --arguments -`. Each check must reference an existing criterion and evidence registered for that attempt.
+
+```json
+{"request_id":"media-check-1","task_id":"TASK_ID","verifier_id":"media-project-checker","controller_id":"orchestrator","controller_epoch":1,"checks":[{"criterion_id":"dimensions","outcome":"pass","reason":"The external project verified the required dimensions","evidence":["REGISTERED_ARTIFACT_ID"]}]}
+```
 
 ## Nodes and artifact transfer (phase 3)
 
@@ -284,14 +292,14 @@ Codex, Claude, and Grok Build map structured output to execution events; narrate
 {"artifact_transfer":{"max_received_bytes":1073741824,"max_received_files":10000}}
 ```
 
-Details, receipts, and quotas are in the [verification design](docs/2026-10-12-verification-phase1-design.md) and [Gateway handoff](docs/HubGateway-v1-实现交接.md). See [SSH and Tailscale](#ssh-and-tailscale) for network configuration.
+The receiver returns `ARTIFACT_QUOTA_EXCEEDED` without issuing a success receipt if a new transfer would exceed its total byte, file count, or receipt count limit. Details, receipts, and quotas are in the [verification design](docs/2026-10-12-verification-phase1-design.md) and [Gateway handoff](docs/HubGateway-v1-实现交接.md). See [SSH and Tailscale](#ssh-and-tailscale) for network configuration.
 
 ## Historical validation
 
 These records describe specific dates, platforms, and source baselines. Editing these READMEs does not rerun any recorded live validation; current behavior and tool counts follow the operational sections and source. Unverified macOS scope is summarized under [Executor limitations](#executor-limitations).
 
 - **2026-10-13:** Windows and macOS on separate networks completed Windows-to-Mac Hub tasks through Tailscale and standard SSH for Codex, Claude, Muse, Grok, and Cursor. SSH transport fixes are in `5ca9724`. The Hub does not manage Tailscale or listen publicly.
-- **2026-10-12:** opt-in Claude content review was integrated after baseline `16110f2`. Verification phases 1–3 correspond to `08f0542`, `b495f73`, and `807ed0c`. The recorded macOS full run covered 287 tests, with one Windows ACL skip; 28 tests targeted automatic review. Human judgment, external verification writes, and transfer remain authenticated local-RPC operations (see phase 1).
+- **2026-10-12:** opt-in Claude content review was integrated after baseline `16110f2`. Verification phases 1–3 correspond to `08f0542`, `b495f73`, and `807ed0c`. The recorded macOS full run covered 287 tests, with one Windows ACL skip; 28 tests targeted automatic review. For RPC access, see [human judgment](#independent-task-verification-phase-1), [external verification](#workbench-and-controllers-phase-2), and [artifact transfer](#nodes-and-artifact-transfer-phase-3).
 - **Recorded live review chains:** Cursor CLI execution plus Claude CLI review covered direct pass, fail/rework/pass, and stopping at `max_auto_rework=1`, without orchestrator continuation or manual verification writes. Headless Chrome matched workbench/API state. Private evidence is under `~/.agent-hub/auto-review-20261012/real-chain-summary.json` (direct pass: run-173812; rework/cap: run-174333). Earlier failures remain preserved: run-172722 hit a registration TypeError; a run-173812 rework chain hit ECONNRESET and was rerun. These results validate those chains and fail-closed handling, not universal model output correctness.
 - **Windows validation scope:** recorded Windows core regression and greetings through six entry points used a 259-test baseline that predates automatic review integration. Windows live automatic-review chains, Muse verification writeback, and a non-headless GUI workbench were not covered there. The later cross-network test does not validate those features.
 - **2026-10-11:** Windows v1/macOS integration and bidirectional Cursor CLI/Grok Bot tasks/continuation were recorded. The 129-test run had 128 passes and one Windows ACL skip (49.332 seconds), with 11 MCP tools at that stage. Windows entries from 10-09/10-10 were later supplemented by the 10-12 record.
