@@ -195,9 +195,10 @@ class Antigravity(CLI):
                 'scope_note': (
                     'edit_worktree runs in a Hub git worktree wrapped in macOS Seatbelt '
                     '(sandbox-exec): writes are restricted to the worktree, per-task TMPDIR, '
-                    'required devices, and task branch git metadata/objects; '
-                    '~/.gemini/antigravity-cli, .git config/hooks/info/other branches, and '
-                    '~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied'
+                    'required devices, and task branch git metadata/objects; writes to '
+                    '~/.gemini/antigravity-cli and .git config/hooks/info/other branches are denied; '
+                    'reads of ~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) are denied; '
+                    'known limitation: the shared git object store stays writable'
                 ),
             }
         return {
