@@ -136,6 +136,62 @@ class AdapterTests(unittest.TestCase):
                 with self.subTest(bad_agents=bad_agents), self.assertRaises(HubError) as caught:
                     load_adapters(td)
                 self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+    def test_misplaced_sandbox_keys_are_rejected_with_owner_hint(self):
+        from agent_hub.config import adapters as load_adapters
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.json'
+            cases = [
+                ({'sandbox_mode': 'danger-full-access', 'agents': {'codex': {'executable': 'codex'}}},
+                 'sandbox_mode', 'codex'),
+                ({'sandbox': 'disabled', 'agents': {'grok_build': {'executable': 'cursor-agent'}}},
+                 'sandbox', 'grok_build'),
+                ({'os_sandbox': 'off', 'agents': {'antigravity': {'executable': 'agy'}}},
+                 'os_sandbox', 'antigravity'),
+                ({'agents': {'grok_build': {'executable': 'cursor-agent', 'sandbox_mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
+                                               'sandbox_mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'codex': {'executable': 'codex', 'sandbox': 'disabled'}}},
+                 'sandbox', 'grok_build'),
+                ({'agents': {'codex_full': {'kind': 'codex', 'executable': 'codex', 'sandbox': 'disabled'}}},
+                 'sandbox', 'grok_build'),
+                ({'agents': {'cmd_tool': {'kind': 'command', 'args': ['-c', 'print(1)'], 'sandbox': 'disabled'}}},
+                 'sandbox', 'grok_build'),
+                ({'agents': {'cmd_tool': {'kind': 'command', 'args': ['-c', 'print(1)'],
+                                          'sandbox_mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'plug_tool': {'kind': 'plugin', 'plugin': 'echo', 'sandbox': 'disabled'}}},
+                 'sandbox', 'grok_build'),
+                ({'agents': {'plug_tool': {'kind': 'plugin', 'plugin': 'echo',
+                                           'sandbox_mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'claude': {'executable': 'claude', 'sandbox_mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+            ]
+            for payload, key, owner in cases:
+                cfg.write_text(json.dumps(payload), encoding='utf-8')
+                with self.subTest(payload=payload), self.assertRaises(HubError) as caught:
+                    load_adapters(td)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+                self.assertIn(key, str(caught.exception))
+                self.assertIn(owner, str(caught.exception))
+
+            # 正确位置的沙箱键照常通过。
+            cfg.write_text(json.dumps({'agents': {
+                'codex': {'executable': 'codex', 'sandbox_mode': 'danger-full-access'},
+                'codex_ws': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'workspace-write'},
+                'grok_build': {'executable': 'cursor-agent', 'sandbox': 'disabled'},
+                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent', 'sandbox': 'enabled'},
+                'antigravity': {'executable': 'agy', 'os_sandbox': 'off'},
+            }}), encoding='utf-8')
+            loaded = load_adapters(td)
+            self.assertEqual(loaded['codex'].sandbox_mode, 'danger-full-access')
+            self.assertEqual(loaded['codex_ws'].sandbox_mode, 'workspace-write')
+            self.assertEqual(loaded['grok_build'].sandbox, 'disabled')
+            self.assertEqual(loaded['cursor_claude'].sandbox, 'enabled')
+            self.assertEqual(loaded['antigravity'].os_sandbox, 'off')
     def test_claude_tools_and_parse(self):
         with tempfile.TemporaryDirectory() as td:
             adapter = Claude('claude.exe')

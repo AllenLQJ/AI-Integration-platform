@@ -209,7 +209,9 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
 
 For single-user local setups working exclusively on your own trusted code, each coding
 executor can opt out of its OS sandbox without losing command execution. Defaults remain
-sandboxed when omitted (`workspace-write` / `enabled` / `seatbelt`).
+sandboxed when omitted (`workspace-write` / `enabled` / `seatbelt`; Antigravity defaults to
+requesting Seatbelt and falls back to `off` when `/usr/bin/sandbox-exec` is unavailable,
+which the adapter reports truthfully).
 
 One-line config per executor in `~/.agent-hub/config.json` (see `config.example.json` for
 the full default agent blocks):
@@ -222,12 +224,27 @@ the full default agent blocks):
 - **Cursor (`grok_build` / `kind: "grok_build"`)**: `"sandbox": "disabled"`
   - Default: `"enabled"`. Allowed values: `"enabled"` or `"disabled"`.
   - In `edit_worktree`, passes `--sandbox disabled --force`, grants `Shell(*)` in the
-    isolated `cli-config.json`, skips the `extensions.worktreeConfig` check, and keeps
-    `Mcp(*:*)` / `WebFetch(*)` denied. In `read_only`, behavior is unchanged (`--mode ask`,
-    no `--force`, `Shell(*)` and `Write(*)` remain denied).
+    isolated `cli-config.json`, skips the `extensions.worktreeConfig` check, and writes
+    `Mcp(*:*)` / `WebFetch(*)` deny rules — **note: whether those deny rules take effect
+    under `--force` (unsandboxed mode) is unverified; do not rely on them**
+    （已写入拒绝规则，但在 `--force`（无沙箱）下是否生效未经验证，请勿依赖）. In `read_only`,
+    behavior is unchanged (`--mode ask`, no `--force`, `Shell(*)` and `Write(*)` remain
+    denied).
+  - **Migration note (升级提示)**: After upgrading, existing Cursor configs with
+    `"sandbox": "disabled"` will **auto-approve Shell** in `edit_worktree` tasks (whereas
+    `main` previously denied Shell for the same configuration). Users relying on the old
+    Shell-denied behavior must explicitly adjust their config (e.g., set
+    `"sandbox": "enabled"`).
 - **Antigravity (`antigravity` / `kind: "antigravity"`)**: `"os_sandbox": "off"`
-  - Default: `"seatbelt"`. Disables macOS `sandbox-exec` wrapping; `permission_policy()`
-    reports `os_sandbox: False` and `enforced: False`.
+  - Default: `"seatbelt"` (requests macOS Seatbelt; falls back to `"off"` when
+    `/usr/bin/sandbox-exec` is unavailable, and `permission_policy()` reports this
+    truthfully).
+  - Disables macOS `sandbox-exec` wrapping; `permission_policy()` reports
+    `os_sandbox: False` and `enforced: False`.
+  - **Applies to `read_only` as well**: explicit `"os_sandbox": "off"` also disables OS
+    sandboxing for `read_only` tasks, so the process can write to the original repository
+    — without OS sandboxing, `read_only` is no longer OS-enforced and only relies on the
+    CLI's own permission switches.
 
 **Risk & residual safeguards (含义与风险)**:
 

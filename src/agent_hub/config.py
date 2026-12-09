@@ -86,9 +86,29 @@ def private_dir(root):
         root.chmod(0o700)
 
 
+_SANDBOX_KEY_OWNERS = (
+    ('sandbox_mode', 'codex'),
+    ('sandbox', 'grok_build'),
+    ('os_sandbox', 'antigravity'),
+)
+
+
+def _validate_sandbox_keys(name, item, agent_type):
+    for key, owner in _SANDBOX_KEY_OWNERS:
+        if key in item and agent_type != owner:
+            raise HubError('INVALID_CONFIG',
+                           f'agents.{name} 不支持 {key}；{key} 只能写在 {owner} 类型的执行器配置里')
+
+
 def adapters(root):
     path = Path(root) / 'config.json'
     config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    if not isinstance(config, dict):
+        raise HubError('INVALID_CONFIG', 'config must be an object')
+    for key, owner in _SANDBOX_KEY_OWNERS:
+        if key in config:
+            raise HubError('INVALID_CONFIG',
+                           f'顶层配置不支持 {key}；{key} 只能写在 {owner} 类型的执行器配置里（agents.<name>.{key}）')
     from .plugins import BUILTIN_NAMES, load_plugin, validate_instance_name
     items = config.get('agents', {})
     if not isinstance(items, dict):
@@ -106,16 +126,20 @@ def adapters(root):
             raise HubError('INVALID_CONFIG', 'Each agent requires an object and boolean enabled')
         if not item.get('enabled', True):
             continue
-        if item.get('kind') == 'plugin':
+        kind = item.get('kind')
+        if kind == 'plugin':
+            _validate_sandbox_keys(name, item, 'plugin')
             # Type, enum, and unimplemented isolation must fail before plugin create().
             _configured_isolation(name, item)
             result[name] = load_plugin(name, item, root)
-        elif item.get('kind') == 'command':
+        elif kind == 'command':
+            _validate_sandbox_keys(name, item, 'command')
             from .adapters.command import Command
             from .plugins import ValidatedExecutor, plugin_context
             options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation'}}
             result[name] = ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
-        elif item.get('kind') == 'codex':
+        elif kind == 'codex':
+            _validate_sandbox_keys(name, item, 'codex')
             if name != 'codex':
                 validate_instance_name(name)
             executable = item.get('executable')
@@ -124,7 +148,8 @@ def adapters(root):
             result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'),
                                  item.get('model'), item.get('reasoning_effort'),
                                  item.get('sandbox_mode', 'workspace-write'))
-        elif item.get('kind') == 'antigravity' or (name == 'antigravity' and item.get('kind') is None):
+        elif kind == 'antigravity' or (name == 'antigravity' and kind is None):
+            _validate_sandbox_keys(name, item, 'antigravity')
             if name != 'antigravity':
                 validate_instance_name(name)
             executable = item.get('executable')
@@ -132,7 +157,8 @@ def adapters(root):
                 raise HubError('INVALID_CONFIG', 'Antigravity executable 必须为非空字符串')
             result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'),
                                        os_sandbox=item.get('os_sandbox'))
-        elif item.get('kind') == 'grok_build' or (name == 'grok_build' and item.get('kind') is None):
+        elif kind == 'grok_build' or (name == 'grok_build' and kind is None):
+            _validate_sandbox_keys(name, item, 'grok_build')
             if name != 'grok_build':
                 validate_instance_name(name)
                 executable = item.get('executable')
@@ -140,9 +166,11 @@ def adapters(root):
                     raise HubError('INVALID_CONFIG', 'Grok Build executable 必须为非空字符串')
                 result[name] = GrokBuild(executable, item.get('env'), item.get('args'), item.get('credentials_file'),
                                          item.get('sandbox', 'enabled'), name)
-        elif item.get('kind') not in {None, 'remote'} or name not in BUILTIN_NAMES and item.get('kind') != 'remote':
+        elif kind not in {None, 'remote'} or name not in BUILTIN_NAMES and kind != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
-        if item.get('kind') == 'remote' and item.get('enabled', True):
+        else:
+            _validate_sandbox_keys(name, item, 'remote' if kind == 'remote' else name)
+        if kind == 'remote' and item.get('enabled', True):
             _, platform, _ = remote_node_declaration(name, item, item['ssh_host'])
             result[name] = Remote(item['ssh_host'], item['python'], item['data_dir'],
                                   item['agent'], item['cwd'], item['mode'],

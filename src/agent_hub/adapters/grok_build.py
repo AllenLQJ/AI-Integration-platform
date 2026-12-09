@@ -10,6 +10,12 @@ from ..models import HubError
 from ..workspaces import run_safe_git
 
 
+_FORBIDDEN_ARGS = frozenset({
+    '-f', '--force', '--yolo', '--auto-review', '--approve-mcps',
+    '--sandbox', '--mode', '--plan', '--add-dir', '--plugin-dir', '--workspace',
+})
+
+
 class GrokBuild(CLI):
     def __init__(self, executable, env=None, args=None, credentials_file=None, sandbox='enabled',
                  name='grok_build'):
@@ -17,6 +23,12 @@ class GrokBuild(CLI):
         if args is not None and (not isinstance(args, list) or any(not isinstance(v, str) for v in args)):
             raise HubError('INVALID_CONFIG', 'Grok Build args 必须为字符串列表')
         self.args = list(args or [])
+        for arg in self.args:
+            opt = arg.split('=', 1)[0]
+            if opt in _FORBIDDEN_ARGS or (opt.startswith('-') and not opt.startswith('--')
+                                          and opt[1:].isalpha() and 'f' in opt[1:]):
+                raise HubError('INVALID_CONFIG',
+                               f'Grok Build args 不允许包含 {arg}：批准/沙箱/模式/工作区边界参数由 Hub 配置控制')
         self.credentials_file = credentials_file
         self.name = name
         if not isinstance(sandbox, str) or sandbox not in {'enabled', 'disabled'}:
@@ -76,7 +88,8 @@ class GrokBuild(CLI):
                     'allows_file_read': True, 'allows_write': True,
                     'allows_commands': True, 'os_sandbox': False,
                     'workspace': 'git_worktree',
-                    'scope_note': ('无沙箱：允许工作区读写并自动批准 Shell 命令（--force，仍拒绝 MCP/WebFetch）；'
+                    'scope_note': ('无沙箱：允许工作区读写并自动批准 Shell 命令（--force）；'
+                                   '已写入 Mcp(*:*)/WebFetch(*) 拒绝规则，但在 --force（无沙箱）下是否生效未经验证，请勿依赖；'
                                    '执行器拥有与用户终端相同的权限，仅用于可信代码')}
         allows_commands = self._allows_sandboxed_shell(mode)
         if allows_commands:

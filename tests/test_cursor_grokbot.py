@@ -429,6 +429,9 @@ class GrokBuildTests(unittest.TestCase):
         self.assertFalse(edit_disabled['os_sandbox'])
         self.assertEqual(edit_disabled['workspace'], 'git_worktree')
         self.assertIn('无沙箱', edit_disabled['scope_note'])
+        self.assertIn('未经验证', edit_disabled['scope_note'])
+        self.assertIn('请勿依赖', edit_disabled['scope_note'])
+        self.assertNotIn('仍拒绝', edit_disabled['scope_note'])
         self.assertIn('可信代码', edit_disabled['scope_note'])
 
         ro_disabled = disabled.permission_policy('read_only')
@@ -438,6 +441,46 @@ class GrokBuildTests(unittest.TestCase):
         self.assertFalse(ro_disabled['allows_write'])
         self.assertFalse(ro_disabled['os_sandbox'])
         self.assertEqual(ro_disabled['workspace'], 'original')
+
+    def test_conflicting_args_are_rejected(self):
+        for bad_args in (
+            ['--force'],
+            ['-f'],
+            ['-fp'],
+            ['--force=true'],
+            ['--yolo'],
+            ['--auto-review'],
+            ['--approve-mcps'],
+            ['--sandbox', 'disabled'],
+            ['--sandbox=disabled'],
+            ['--mode', 'plan'],
+            ['--mode=ask'],
+            ['--plan'],
+            ['--add-dir', '/tmp'],
+            ['--add-dir=/tmp'],
+            ['--plugin-dir', '/tmp/p'],
+            ['--workspace', '/tmp/w'],
+            ['--model', 'claude-opus-5-5-medium', '--force'],
+        ):
+            with self.subTest(bad_args=bad_args), self.assertRaises(HubError) as caught:
+                GrokBuild('unused', args=bad_args)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.json'
+            for bad in (
+                {'grok_build': {'executable': 'cursor-agent', 'args': ['--force']}},
+                {'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
+                                   'args': ['--sandbox=disabled']}},
+            ):
+                cfg.write_text(json.dumps({'agents': bad}), encoding='utf-8')
+                with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                    adapters(td)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+        # 合法参数照常允许。
+        ok = GrokBuild('unused', args=['--model', 'claude-opus-5-5-medium', '-H', 'X-Test: 1'])
+        self.assertEqual(ok.args, ['--model', 'claude-opus-5-5-medium', '-H', 'X-Test: 1'])
 
 
 class GrokBotTests(unittest.TestCase):
