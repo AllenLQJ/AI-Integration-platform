@@ -41,7 +41,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 1. 先用 `list_agents` 确认 `claude` 不可用，明确告知用户后再切换。
 2. 由当前 Antigravity 会话担任总控（规划、关键裁决、合并与清理）。两个 Pro 账号仍由用户手动切换。
-3. 最难核心交给 GPT-6.2 Astra（`codex`，`edit_worktree`）。Antigravity 总控不承接普通编码和中高编码。
+3. 升级链止于 GPT 升级档（普通模块 `codex_sol`，核心模块 `codex`，均为 `edit_worktree`），没有 Claude 兜底；GPT 档仍不过时由 Antigravity 总控裁决（拆小任务、改方案或请用户决定）。Antigravity 总控不承接普通编码、中高编码与返工。
 4. 跨家族互审保持不变：Grok 与 Gemini 互审普通代码；核心模块仍由 Astra 审，不降级；Grok Bot 不审 Cursor 的代码。
 
 ### 分工铁律
@@ -71,7 +71,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 - **审什么**：每次审核必须给出精确 SHA 或完整 diff（含新增未跟踪文件）。`related_task_id` 只是关系记录，不会把实现的工作区挂给审核方；对空 diff 一律不得给 `PASS`。
 - **谁来审**：按角色表。**核心模块**在 plan 里列明，默认包括：全局状态与持久化、事务回滚、鉴权与权限/沙箱、密钥、检索打分、外部模型流式调用。无论谁写都由核心审核审，不降级。
 - **代跑检查**：合并前由代跑检查角色在固定 SHA 上跑一次全量检查，输出归档。
-- 审核按 `templates/review-checklist.md` Part A；大 PR 加 Part B。P0/P1 用 `relation=rework` 按升级链派回下一档（普通任务的返工从中高编码起；已在某一档则升到下一档）。
+- 审核按 `templates/review-checklist.md` Part A；大 PR 加 Part B。P0/P1 用 `relation=rework` 按升级链派发（普通任务的返工从中高编码起；同一档连续 2 轮审核不过再升到下一档）。
 
 ## 5. 阶段 4：实测验收（必经，不能用单测和代码审核代替）
 
