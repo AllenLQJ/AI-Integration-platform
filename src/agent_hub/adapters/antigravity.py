@@ -11,13 +11,14 @@ from .base import CLI
 from ..models import HubError
 from ..seatbelt import (
     _sbpl_quote,
-    _unique_variants,
     build_seatbelt_profile,
     create_task_tmpdir,
+    reject_preexisting_hardlinks,
     resolve_git_context,
     seatbelt_available,
     seatbelt_unavailable_reason,
     task_tmpdir_path,
+    validated_lexical_allow_path,
     wrap_command,
 )
 from ..workspaces import run_safe_git
@@ -54,29 +55,36 @@ def _agy_cli_dir():
     return Path.home() / '.gemini' / 'antigravity-cli'
 
 
-def _agy_runtime_write_subpaths():
-    root = _agy_cli_dir()
-    return tuple(root / name for name in _AGY_RUNTIME_SUBDIRS)
+_AGY_SHARED_STATE_LIMIT = (
+    '已知限制: agy 没有可配置状态目录（agy --help 与二进制中均无）；'
+    'brain/、presence/、log/ 与摘要库为所有 agy 会话共享，任务可改写其他会话的命令输出、锁、日志与摘要。'
+    '缓解：不信任执行器自述的检查结果，代跑检查以 Hub/总控直接运行命令的结果为准；'
+    '不要用伪造 HOME 等方式绕开。'
+)
 
 
-def _agy_summary_write_rules():
-    """Exact literals for the summary DB plus a regex for its temp files only."""
-    root = _agy_cli_dir()
-    literals = [root / _AGY_SUMMARY_BASENAME]
-    literals.extend(root / (_AGY_SUMMARY_BASENAME + suffix) for suffix in _AGY_SUMMARY_SIDECARS)
-    rules = [
-        f'(literal {_sbpl_quote(variant)})'
-        for variant in _unique_variants(literals)
-    ]
-    for variant in _unique_variants([root]):
-        pattern = (
-            '^' + re.escape(variant)
-            + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
-        )
-        if '"' in pattern or '\n' in pattern or '\r' in pattern or '\x00' in pattern:
-            raise HubError('INVALID_WORKSPACE', 'Seatbelt summary regex contains invalid characters')
-        # #"..." is a raw SBPL string: one backslash from re.escape must be kept as-is.
-        rules.append(f'(regex #"{pattern}")')
+def _validated_agy_write_rules():
+    """Lstat agy state paths and return SBPL allows for lexical paths only.
+
+    ``_path_variants`` would also allow the realpath, which is the symlink
+    target. These rules use only the normalized path that just passed lstat.
+    """
+    root = os.path.normpath(os.path.abspath(str(_agy_cli_dir())))
+    rules = []
+    for name in _AGY_RUNTIME_SUBDIRS:
+        directory = validated_lexical_allow_path(os.path.join(root, name), root=root, kind='dir')
+        reject_preexisting_hardlinks(directory)
+        rules.append(f'(subpath {_sbpl_quote(directory)})')
+    literals = [_AGY_SUMMARY_BASENAME]
+    literals.extend(_AGY_SUMMARY_BASENAME + suffix for suffix in _AGY_SUMMARY_SIDECARS)
+    for name in literals:
+        path = validated_lexical_allow_path(os.path.join(root, name), root=root, kind='file')
+        rules.append(f'(literal {_sbpl_quote(path)})')
+    pattern = '^' + re.escape(root) + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
+    if '"' in pattern or '\n' in pattern or '\r' in pattern or '\x00' in pattern:
+        raise HubError('INVALID_WORKSPACE', 'Seatbelt summary regex contains invalid characters')
+    # #"..." is a raw SBPL string: one backslash from re.escape must be kept as-is.
+    rules.append(f'(regex #"{pattern}")')
     return tuple(rules)
 
 
@@ -173,11 +181,14 @@ class Antigravity(CLI):
                 workspace=task['workspace'],
                 tmpdir=tmpdir,
                 workspace_writable=workspace_writable,
-                extra_write_subpaths=_agy_runtime_write_subpaths(),
-                extra_write_rules=_agy_summary_write_rules(),
+                extra_write_rules=_validated_agy_write_rules(),
                 git_context=git_context,
             )
-        except (HubError, OSError, ValueError) as error:
+        except HubError as error:
+            if error.code == 'SANDBOX_UNAVAILABLE':
+                raise
+            raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt profile generation failed: {error}') from None
+        except (OSError, ValueError) as error:
             raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt profile generation failed: {error}') from None
 
     def permission_policy(self, mode):
@@ -210,7 +221,8 @@ class Antigravity(CLI):
                         'jetbox_summaries_proto.pb (plus -journal/-wal/-shm and .*.tmp); '
                         'settings.json, bin/, and every other path under that directory stay denied; '
                         'only per-task TMPDIR and required devices are otherwise writable, and '
-                        '~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied'
+                        '~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied. '
+                        + _AGY_SHARED_STATE_LIMIT
                     ),
                 }
             return {
@@ -226,7 +238,8 @@ class Antigravity(CLI):
                     '--dangerously-skip-permissions without OS sandbox; write restrictions '
                     'are NOT enforced and the process can still write to the original '
                     'repository or other paths via absolute paths ('
-                    + self._seatbelt_disabled_reason() + ')'
+                    + self._seatbelt_disabled_reason() + '). '
+                    + _AGY_SHARED_STATE_LIMIT
                 ),
             }
         if active:
@@ -246,8 +259,8 @@ class Antigravity(CLI):
                     '(and -journal/-wal/-shm and .*.tmp); settings.json, bin/, and every other path '
                     'under that directory stay denied; .git config/hooks/info/other branches are denied; '
                     'reads of ~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) are denied; '
-                    'known limitation: the shared git object store stays writable, and brain/ is a '
-                    'per-session output directory that other sessions can also write'
+                    'known limitation: the shared git object store stays writable. '
+                    + _AGY_SHARED_STATE_LIMIT
                 ),
             }
         return {
@@ -262,7 +275,8 @@ class Antigravity(CLI):
                 'edit_worktree runs in a Hub git worktree with --dangerously-skip-permissions '
                 'without OS sandbox; write scope restrictions are NOT enforced and the process '
                 'can still write to the original repository or other paths via absolute paths ('
-                + self._seatbelt_disabled_reason() + ')'
+                + self._seatbelt_disabled_reason() + '). '
+                + _AGY_SHARED_STATE_LIMIT
             ),
         }
 

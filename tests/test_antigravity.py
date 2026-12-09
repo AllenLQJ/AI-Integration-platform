@@ -1,9 +1,11 @@
 import json
+import os
 import re
 import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -11,19 +13,54 @@ from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.config import adapters, scheduler_options
 from agent_hub.models import HubError
 from agent_hub.processes import SpawnError
-from agent_hub.seatbelt import SANDBOX_EXEC, _unique_variants
+from agent_hub.seatbelt import SANDBOX_EXEC
 
 
 class AntigravityTests(unittest.TestCase):
     def setUp(self):
         self.adapter = Antigravity('/usr/bin/true', env={'DISPLAY': ':0'})
 
+    @contextmanager
+    def _valid_agy_home(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td) / 'home'
+            cli = home / '.gemini' / 'antigravity-cli'
+            for name in ('brain', 'presence', 'log'):
+                (cli / name).mkdir(parents=True)
+            with mock.patch('agent_hub.adapters.antigravity.Path.home', return_value=home):
+                yield home
+
+    def _assert_run_blocked(self, home):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'wt'
+            logs = Path(td) / 'logs'
+            ws.mkdir()
+            logs.mkdir()
+            task = {
+                'id': 'task-agy-state',
+                'mode': 'edit_worktree',
+                'workspace': str(ws),
+                'prompt': 'hello',
+                'deadline': time.time() + 30,
+                'log_dir': str(logs),
+            }
+            with mock.patch('agent_hub.adapters.antigravity.Path.home', return_value=home), \
+                    mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
+                    mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
+                    mock.patch('agent_hub.adapters.base.run_process') as run_proc:
+                with self.assertRaises(HubError) as caught:
+                    self.adapter.run(task, threading.Event(), lambda *_: None)
+        self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
+        run_proc.assert_not_called()
+        return str(caught.exception)
+
     def test_capabilities_mirror_codex_plus_delegate(self):
         self.assertEqual(self.adapter.capabilities,
                          ['read_only', 'edit_worktree', 'delegate'])
 
     def test_read_only_wraps_with_seatbelt_when_available(self):
-        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+        with self._valid_agy_home() as home, \
+                mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
             argv = self.adapter.command({
                 'id': 'task-ro-1',
                 'prompt': 'summarize README',
@@ -31,6 +68,7 @@ class AntigravityTests(unittest.TestCase):
                 'workspace': '/tmp/ws',
             })
             policy = self.adapter.permission_policy('read_only')
+        self._assert_agy_runtime_allows(argv[2], home)
         self.assertEqual(argv[0], SANDBOX_EXEC)
         self.assertEqual(argv[1], '-p')
         self.assertEqual(argv[3], '--')
@@ -40,14 +78,16 @@ class AntigravityTests(unittest.TestCase):
         # read_only profile must not allow writing the workspace.
         self.assertNotIn('(subpath "/private/tmp/ws")', argv[2])
         self.assertNotIn('(subpath "/tmp/ws")', argv[2])
-        self._assert_agy_runtime_allows(argv[2])
         self.assertTrue(policy['enforced'])
         self.assertFalse(policy['allows_write'])
         self.assertTrue(policy['os_sandbox'])
         self.assertEqual(policy['enforced_by'], 'antigravity_seatbelt_and_disposable_worktree')
+        self.assertIn('已知限制', policy['scope_note'])
+        self.assertIn('不信任执行器自述', policy['scope_note'])
 
     def test_edit_worktree_wraps_with_seatbelt_when_available(self):
-        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+        with self._valid_agy_home() as home, \
+                mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
             argv = self.adapter.command({
                 'id': 'task-edit-1',
                 'prompt': 'fix bug',
@@ -63,79 +103,120 @@ class AntigravityTests(unittest.TestCase):
         self.assertIn('--dangerously-skip-permissions', argv[4:])
         self.assertIn('(deny file-write* (subpath "/"))', argv[2])
         self.assertIn('hub/task-edit-1', argv[2])
-        self._assert_agy_runtime_allows(argv[2])
+        self._assert_agy_runtime_allows(argv[2], home)
         self.assertTrue(policy['enforced'])
         self.assertTrue(policy['allows_write'])
         self.assertTrue(policy['os_sandbox'])
         self.assertEqual(policy['workspace'], 'git_worktree')
         self.assertEqual(policy['enforced_by'], 'antigravity_seatbelt_and_worktree')
+        self.assertIn('已知限制', policy['scope_note'])
+        self.assertIn('不信任执行器自述', policy['scope_note'])
 
-    def _assert_agy_runtime_allows(self, profile):
-        root = Path.home() / '.gemini' / 'antigravity-cli'
+    def _assert_agy_runtime_allows(self, profile, home):
+        root = os.path.normpath(os.path.abspath(str(Path(home) / '.gemini' / 'antigravity-cli')))
         for sub in ('brain', 'presence', 'log'):
-            for variant in _unique_variants([root / sub]):
-                self.assertIn(f'(subpath "{variant}")', profile)
+            self.assertIn(f'(subpath "{root}/{sub}")', profile)
         for name in (
             'jetbox_summaries_proto.pb',
             'jetbox_summaries_proto.pb-journal',
             'jetbox_summaries_proto.pb-wal',
             'jetbox_summaries_proto.pb-shm',
         ):
-            for variant in _unique_variants([root / name]):
-                self.assertIn(f'(literal "{variant}")', profile)
-        for variant in _unique_variants([root]):
-            pattern = (
-                '^' + re.escape(variant)
-                + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
-            )
-            self.assertIn(f'(regex #"{pattern}")', profile)
-            self.assertNotIn(f'(subpath "{variant}")', profile)
+            self.assertIn(f'(literal "{root}/{name}")', profile)
+        pattern = '^' + re.escape(root) + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
+        self.assertIn(f'(regex #"{pattern}")', profile)
+        self.assertNotIn(f'(subpath "{root}")', profile)
+        real = os.path.realpath(root)
+        if real != root:
+            self.assertNotIn(real, profile)
         self.assertNotIn('settings.json', profile)
         self.assertNotIn(f'{root}/bin', profile)
         self.assertNotIn('conversation_summaries', profile)
         self.assertNotIn('bin/agentapi', profile)
 
-    def test_agy_runtime_allows_cover_realpath_and_private_aliases(self):
-        fake_home = Path('/tmp/agy-home-seatbelt')
-        with mock.patch('agent_hub.adapters.antigravity.Path.home', return_value=fake_home):
-            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
-                profiles = [
-                    self.adapter.command({
-                        'id': 'task-agy-paths',
-                        'prompt': 'check',
-                        'mode': mode,
-                        'workspace': '/tmp/agy-ws',
-                        'workspace_gitdir': '/tmp/agy-repo/.git/worktrees/agy-ws',
-                        'workspace_commondir': '/tmp/agy-repo/.git',
-                        'workspace_branch': 'hub/task-agy-paths',
-                    })[2]
-                    for mode in ('read_only', 'edit_worktree')
-                ]
-        root = '/tmp/agy-home-seatbelt/.gemini/antigravity-cli'
-        private = '/private' + root
+    def test_agy_runtime_allows_use_lexical_paths_not_symlink_targets(self):
+        with self._valid_agy_home() as home, \
+                mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            profiles = [
+                self.adapter.command({
+                    'id': 'task-agy-paths',
+                    'prompt': 'check',
+                    'mode': mode,
+                    'workspace': '/tmp/agy-ws',
+                    'workspace_gitdir': '/tmp/agy-repo/.git/worktrees/agy-ws',
+                    'workspace_commondir': '/tmp/agy-repo/.git',
+                    'workspace_branch': 'hub/task-agy-paths',
+                })[2]
+                for mode in ('read_only', 'edit_worktree')
+            ]
         for profile in profiles:
-            for base in (root, private):
-                for sub in ('brain', 'presence', 'log'):
-                    self.assertIn(f'(subpath "{base}/{sub}")', profile)
-                self.assertNotIn(f'(subpath "{base}")', profile)
-                for name in (
-                    'jetbox_summaries_proto.pb',
-                    'jetbox_summaries_proto.pb-journal',
-                    'jetbox_summaries_proto.pb-wal',
-                    'jetbox_summaries_proto.pb-shm',
-                ):
-                    self.assertIn(f'(literal "{base}/{name}")', profile)
-                pattern = (
-                    '^' + re.escape(base)
-                    + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
-                )
-                self.assertIn(f'(regex #"{pattern}")', profile)
+            self._assert_agy_runtime_allows(profile, home)
             self.assertNotIn('settings.json', profile)
             self.assertNotIn('bin/agentapi', profile)
             self.assertNotIn('other-file.txt', profile)
+            root = os.path.normpath(os.path.abspath(str(Path(home) / '.gemini' / 'antigravity-cli')))
             deny_at = profile.index('(deny file-write* (subpath "/"))')
             allow_at = profile.index(f'(subpath "{root}/brain")')
             self.assertLess(deny_at, allow_at)
+
+    def test_agy_state_dir_symlink_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / 'home'
+            cli = home / '.gemini' / 'antigravity-cli'
+            (cli / 'presence').mkdir(parents=True)
+            (cli / 'log').mkdir()
+            outside = base / 'outside-brain'
+            outside.mkdir()
+            (cli / 'brain').symlink_to(outside)
+            self.assertIn('symlink', self._assert_run_blocked(home))
+
+    def test_agy_summary_symlink_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / 'home'
+            cli = home / '.gemini' / 'antigravity-cli'
+            for name in ('brain', 'presence', 'log'):
+                (cli / name).mkdir(parents=True)
+            secret = base / 'secret'
+            secret.write_text('x', encoding='utf-8')
+            (cli / 'jetbox_summaries_proto.pb').symlink_to(secret)
+            self.assertIn('symlink', self._assert_run_blocked(home))
+
+    def test_agy_summary_hardlink_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / 'home'
+            cli = home / '.gemini' / 'antigravity-cli'
+            for name in ('brain', 'presence', 'log'):
+                (cli / name).mkdir(parents=True)
+            secret = base / 'secret'
+            secret.write_text('x', encoding='utf-8')
+            os.link(secret, cli / 'jetbox_summaries_proto.pb')
+            self.assertIn('hard link', self._assert_run_blocked(home))
+
+    def test_agy_state_realpath_escape_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / 'home'
+            outside = base / 'outside'
+            home.mkdir()
+            for name in ('brain', 'presence', 'log'):
+                (outside / 'antigravity-cli' / name).mkdir(parents=True)
+            (home / '.gemini').symlink_to(outside)
+            self.assertIn('realpath', self._assert_run_blocked(home))
+
+    def test_preexisting_hardlink_inside_brain_fails_closed(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            home = base / 'home'
+            cli = home / '.gemini' / 'antigravity-cli'
+            for name in ('brain', 'presence', 'log'):
+                (cli / name).mkdir(parents=True)
+            secret = base / 'secret'
+            secret.write_text('x', encoding='utf-8')
+            os.link(secret, cli / 'brain' / 'linked')
+            self.assertIn('hard link', self._assert_run_blocked(home))
 
     def test_os_sandbox_off_disables_seatbelt_wrapping(self):
         off_adapter = Antigravity('/usr/bin/true', env={'DISPLAY': ':0'}, os_sandbox='off')
@@ -220,7 +301,8 @@ class AntigravityTests(unittest.TestCase):
                 'deadline': time.time() + 30,
                 'log_dir': str(logs),
             }
-            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
+            with self._valid_agy_home(), \
+                    mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.run_process', side_effect=fake_run_process):
                 result = self.adapter.run(task, threading.Event(), lambda *_: None)
@@ -251,7 +333,8 @@ class AntigravityTests(unittest.TestCase):
                 'deadline': time.time() + 30,
                 'log_dir': str(logs),
             }
-            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
+            with self._valid_agy_home(), \
+                    mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.run_process') as run_proc:
                 with self.assertRaises(HubError) as caught:
@@ -273,7 +356,8 @@ class AntigravityTests(unittest.TestCase):
                 'deadline': time.time() + 30,
                 'log_dir': str(logs),
             }
-            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
+            with self._valid_agy_home(), \
+                    mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.run_process',
                                side_effect=SpawnError(OSError('sandbox-exec failed'))):
@@ -295,7 +379,8 @@ class AntigravityTests(unittest.TestCase):
                 'deadline': time.time() + 30,
                 'log_dir': str(logs),
             }
-            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
+            with self._valid_agy_home(), \
+                    mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
                     mock.patch('agent_hub.adapters.base.run_process',
                                return_value=(65, '', 'sandbox-exec: syntax error', {'stdout': 'o', 'stderr': 'e'})):

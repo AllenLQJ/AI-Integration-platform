@@ -127,23 +127,42 @@ Because `agy --sandbox` does not block writes outside the workspace or to `.git/
     created; otherwise deletion is skipped.
   - **Devices** (`/dev/null`, `/dev/ptmx`, `/dev/tty*`, `/dev/fd`): required for standard shell
     redirection, PTY allocation by `agy`'s shell tool, and file-descriptor pipes.
-  - **`~/.gemini/antigravity-cli` runtime writes** (both `read_only` and `edit_worktree`;
-    agy needs them to finish a turn). Paths are realpath-normalized with `/private` aliases.
+  - **`~/.gemini/antigravity-cli` runtime writes** (both `read_only` and `edit_worktree`).
     The directory itself is **not** a subpath allow (default deny still covers everything else;
-    SBPL last-match wins, so these allows do not open sibling paths):
-    - `brain/`, `presence/`, `log/` as `(subpath)`: `brain/<session-uuid>/` is the per-session
-      `output_truncation` directory for long commands and background tasks (if it is not writable,
-      agy prints `root agent idle; waiting for 1 background task(s) to finish` and ends the turn
-      before those results exist); `presence/<session-uuid>.lock`; `log/cli-*.log`.
-      **Residual risk**: `brain/` is allowed as a directory, so one session can write another
-      session's output files under `brain/`.
+    SBPL last-match wins, so these allows do not open sibling paths). Allow strings are the
+    normalized lexical paths that passed the startup check below — not `realpath` targets —
+    so a symlink is never added to the whitelist.
+    - `brain/`, `presence/`, `log/` as `(subpath)`: `brain/<session-uuid>/` holds long-command
+      and background-task output; `presence/<session-uuid>.lock`; `log/cli-*.log`.
+      Measured: if `brain/` is not writable, agy prints
+      `root agent idle; waiting for 1 background task(s) to finish` and ends the turn before
+      those results exist.
     - Summary files by exact literal and regex only: `jetbox_summaries_proto.pb`, its SQLite
       sidecars `-journal` / `-wal` / `-shm`, and temp files `jetbox_summaries_proto.pb.*.tmp`.
-      The summary store is shared by every agy session (required for the process to run).
+      Measured: failing to write the summary store is a non-fatal warning, not a requirement
+      for the process to keep running. The file stays on the allowlist because agy still
+      writes it; it is not described as required.
     - **Still denied**: `settings.json`, `bin/` (including `bin/agentapi`), and every other path
       in that directory (conversations, cache, crashes, and the rest).
       `~/Library/Application Support/antigravity/.credential-user-scope-*` stays denied
       (log warning only).
+  - **Startup fail-closed check** (before the profile is built; agy is not started). For each
+    allowed directory `~/.gemini/antigravity-cli/{brain,presence,log}` and, when present, each
+    allowed summary file, Hub `lstat`s the path:
+    - a directory must not be a symlink and must be owned by the current user;
+    - a summary file that exists must not be a symlink and must have `st_nlink == 1`;
+    - regular files that already exist under those three directories must also have
+      `st_nlink == 1` (symlinks inside the directory are not followed);
+    - `realpath` of each allowed path must still lie under `~/.gemini/antigravity-cli`
+      (the macOS `/private` alias of that root counts as the same tree; an ancestor symlink
+      that resolves outside it does not).
+    Any miss raises `HubError('SANDBOX_UNAVAILABLE', …)` and does not launch agy.
+    Basis (controller, real `sandbox-exec`, profile allows only the `brain/` subpath): a direct
+    write to a protected file is denied; `ln` of a new hard link inside `brain/` to that file
+    fails; a symlink created inside `brain/` succeeds but a write through it is denied; **a
+    hard link that already exists before the sandbox starts can be written through**. The
+    `nlink` / symlink / `realpath` checks exist to reject that pre-seeded bypass. A hard link
+    planted after the check and before `sandbox-exec` is still a TOCTOU window.
   - **Task git metadata & objects** (`edit_worktree` only):
     - `<common>/worktrees/<name>` (worktree gitdir): index, `HEAD`, `COMMIT_EDITMSG`, `logs/HEAD`.
     - `<common>/objects`: writing loose objects during `git add` / `git commit`.
@@ -161,3 +180,6 @@ Because `agy --sandbox` does not block writes outside the workspace or to `.git/
     denying both the original path and any symlink `realpath` target (plus `/private` aliases).
 - **Known limitations (已知限制)**:
   - 共享 `<common>/objects` 可写，可能被删除或替换已有对象，计划由独立克隆/任务私有对象库解决。
+  - agy 没有可配置状态目录（`agy --help` 与二进制中均无）。`brain/`、`presence/`、`log/` 与摘要库
+    `jetbox_summaries_proto.pb` 为所有 agy 会话共享，任务可改写其他会话的命令输出、锁、日志与摘要。
+    不试图用伪造 `HOME` 等方式绕开。缓解：不信任执行器自述的检查结果，代跑检查以 Hub/总控直接运行命令的结果为准。

@@ -231,6 +231,106 @@ def _unique_variants(paths):
     return result
 
 
+def _path_under_root(path, root):
+    """True when *path* is *root* or a child, also accepting the macOS /private alias of *root*."""
+    path = os.path.normpath(path)
+    root = os.path.normpath(root)
+    bases = [root]
+    alias = _private_alias(root)
+    if alias:
+        bases.append(os.path.normpath(alias))
+    return any(path == base or path.startswith(base + os.sep) for base in bases)
+
+
+def validated_lexical_allow_path(path, *, root, kind):
+    """Return the normalized path to allow, never a symlink target.
+
+    ``kind='dir'`` must already exist, must not be a symlink, and must be owned
+    by the current user. ``kind='file'`` may be absent; if present it must not
+    be a symlink and ``st_nlink`` must be 1. ``realpath`` must stay under *root*.
+    """
+    if kind not in {'dir', 'file'}:
+        raise HubError('SANDBOX_UNAVAILABLE', f'Invalid agy state path kind: {kind!r}')
+    text = os.path.normpath(os.path.abspath(_validate_path_text(path)))
+    root_text = os.path.normpath(os.path.abspath(_validate_path_text(root)))
+    try:
+        st = os.lstat(text)
+    except FileNotFoundError:
+        if kind == 'file':
+            real = os.path.realpath(text)
+            if not _path_under_root(real, root_text):
+                raise HubError(
+                    'SANDBOX_UNAVAILABLE',
+                    f'Agy state path realpath escapes antigravity-cli: {text} -> {real}',
+                )
+            return text
+        raise HubError('SANDBOX_UNAVAILABLE', f'Agy state directory does not exist: {text}')
+    except OSError as error:
+        raise HubError('SANDBOX_UNAVAILABLE', f'Failed to lstat agy state path: {text}: {error}') from None
+
+    if stat.S_ISLNK(st.st_mode):
+        raise HubError('SANDBOX_UNAVAILABLE', f'Agy state path must not be a symlink: {text}')
+    if kind == 'dir':
+        if not stat.S_ISDIR(st.st_mode):
+            raise HubError('SANDBOX_UNAVAILABLE', f'Agy state path is not a directory: {text}')
+        if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+            raise HubError(
+                'SANDBOX_UNAVAILABLE',
+                f'Agy state directory is not owned by current user: {text}',
+            )
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise HubError('SANDBOX_UNAVAILABLE', f'Agy summary file is not a regular file: {text}')
+        if st.st_nlink != 1:
+            raise HubError(
+                'SANDBOX_UNAVAILABLE',
+                f'Agy summary file has extra hard links (nlink={st.st_nlink}): {text}',
+            )
+    real = os.path.realpath(text)
+    if not _path_under_root(real, root_text):
+        raise HubError(
+            'SANDBOX_UNAVAILABLE',
+            f'Agy state path realpath escapes antigravity-cli: {text} -> {real}',
+        )
+    return text
+
+
+def reject_preexisting_hardlinks(directory):
+    """Fail closed when a regular file under *directory* has st_nlink != 1.
+
+    Seatbelt denies creating a hard link inside an allowed directory, but a
+    hard link planted there before sandbox-exec starts can still write the
+    target. Symlinks are left in place: writes through them are denied.
+    """
+    root = os.path.normpath(os.path.abspath(_validate_path_text(directory)))
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        kept = []
+        for dirname in dirnames:
+            path = os.path.join(dirpath, dirname)
+            try:
+                st = os.lstat(path)
+            except OSError as error:
+                raise HubError('SANDBOX_UNAVAILABLE', f'Failed to lstat agy state path: {path}: {error}') from None
+            if stat.S_ISLNK(st.st_mode):
+                continue
+            if stat.S_ISDIR(st.st_mode):
+                kept.append(dirname)
+        dirnames[:] = kept
+        for filename in filenames:
+            path = os.path.join(dirpath, filename)
+            try:
+                st = os.lstat(path)
+            except OSError as error:
+                raise HubError('SANDBOX_UNAVAILABLE', f'Failed to lstat agy state path: {path}: {error}') from None
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_nlink != 1:
+                raise HubError(
+                    'SANDBOX_UNAVAILABLE',
+                    f'Agy state file has extra hard links (nlink={st.st_nlink}): {path}',
+                )
+
+
 def _sbpl_quote(value):
     text = str(value)
     if '\x00' in text or '\n' in text or '\r' in text:
