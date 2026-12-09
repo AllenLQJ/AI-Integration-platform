@@ -893,12 +893,13 @@ class CloneBackendTests(unittest.TestCase):
         outside.mkdir()
         nested = self._evil_nested_repo(target, marker)
         git(target, 'add', 'nested')
+        # !command is illegal in .gitmodules and makes status die before ignore=none can recurse.
         (target / '.gitmodules').write_text(
             '[submodule "nested"]\n'
             '\tpath = nested\n'
             f'\turl = ext::sh -c touch% {url_marker}\n'
             '\tignore = none\n'
-            f'\tupdate = !touch {url_marker}\n'
+            '\tupdate = checkout\n'
             '[submodule "escape"]\n'
             '\tpath = ../../gitmodules-outside\n'
             f'\turl = {outside.as_posix()}\n',
