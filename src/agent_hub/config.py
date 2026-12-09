@@ -211,6 +211,10 @@ def resolve_agent_isolation(name, item, adapter):
     if isolation == 'container':
         raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
     if isolation not in supported_isolation:
+        from .adapters.base import CLI
+        if isolation == 'clone' and isinstance(adapter, CLI):
+            raise HubError('INVALID_CONFIG',
+                           f'执行器 {name} 不支持 isolation=clone：T5 完成前不支持 CLI 执行器使用 clone（沙箱尚未适配克隆）')
         raise HubError('INVALID_CONFIG', f'执行器 {name} 不支持 isolation={isolation}')
     return isolation
 

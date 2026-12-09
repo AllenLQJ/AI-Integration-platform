@@ -1,6 +1,9 @@
+import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,7 +15,7 @@ from agent_hub.isolation_clone import (
     CLONE_EXTRA_GIT_CONFIG,
     _clone_git_config_template,
     _validate_task_id,
-    cleanup_orphan_partials,
+    cleanup_orphan_clones,
     expected_alternates_bytes,
     overwrite_clone_git_config,
     run_clone_git,
@@ -21,6 +24,8 @@ from agent_hub.isolation_clone import (
 from agent_hub.models import HubError
 from agent_hub.service import Service
 from agent_hub.workspaces import _SAFE_GIT_CONFIG, Workspaces, git_common_dir, safe_git_env
+
+SRC_DIR = Path(__file__).resolve().parent.parent / 'src'
 from hub_fixtures import git
 
 
@@ -216,6 +221,7 @@ class CloneBackendTests(unittest.TestCase):
     def _identity(self, prepared):
         return {
             'expected_commondir': prepared['workspace_commondir'],
+            'expected_gitdir': prepared['workspace_gitdir'],
             'expected_dev': prepared['workspace_dev'],
             'expected_ino': prepared['workspace_ino'],
         }
@@ -322,7 +328,8 @@ class CloneBackendTests(unittest.TestCase):
             self.assertEqual(call.kwargs.get('work_tree'), str(Path(os.path.abspath(target))))
             self.assertEqual(call.kwargs.get('ceiling'), str(Path(os.path.abspath(target)).parent))
         for option in ('diff.ignoreSubmodules=all', 'submodule.recurse=false', 'status.submoduleSummary=false'):
-            self.assertIn(option, _SAFE_GIT_CONFIG)
+            self.assertIn(option, CLONE_EXTRA_GIT_CONFIG)
+            self.assertNotIn(option, _SAFE_GIT_CONFIG)
 
     def test_nested_repo_gitlink_cannot_execute_submodule_config(self):
         prepared = self._prepare_clone('submod')
@@ -494,18 +501,21 @@ class CloneBackendTests(unittest.TestCase):
         ghost_link = clones_root / 'ghost-link'
         ghost_link.symlink_to(external)
 
-        removed = self.ws.cleanup_orphan_partials(records=[record])
-        self.assertEqual(set(removed), {'ghost', 'ghost-link'})
+        events = []
+        removed = self.ws.cleanup_orphan_partials(records=[record], on_event=lambda *a: events.append(a))
+        self.assertEqual(removed, [])
         self.assertTrue(Path(prepared['workspace']).is_dir())
         self.assertEqual(self._branch_sha('hub/recorded'), prepared['baseline'])
         self.assertFalse(self._journal('recorded').exists())
-        self.assertFalse(ghost.exists())
-        self.assertFalse(ghost_link.is_symlink())
+        # Unjournaled entries are never deleted: kept and reported.
+        self.assertTrue((ghost / 'x.txt').is_file())
+        self.assertTrue(ghost_link.is_symlink())
         self.assertTrue((external / 'keep.txt').is_file())
+        kept = {e[0] for e in events if e[1] == 'workspace_orphan_kept'}
+        self.assertEqual(kept, {'ghost', 'ghost-link'})
         self.ws.verify(record)
 
-        # Without task records only *.partial entries are touched.
-        ghost.mkdir()
+        # Without task records nothing is touched.
         self.assertEqual(self.ws.cleanup_orphan_partials(), [])
         self.assertTrue(ghost.is_dir())
 
@@ -575,26 +585,366 @@ class CloneBackendTests(unittest.TestCase):
         self.assertEqual(refs, '')
         self.assertFalse((self.data_dir / 'clones' / 'disk-full.partial').exists())
 
-    def test_cleanup_orphan_partials_removes_only_partials_without_following_symlinks(self):
+    def test_startup_scan_keeps_unjournaled_partials_and_symlinks(self):
         clones_root = self.data_dir / 'clones'
         clones_root.mkdir(parents=True, exist_ok=True)
         orphan_dir = clones_root / 'dead.partial'
         orphan_dir.mkdir()
         (orphan_dir / 'x.txt').write_text('tmp', encoding='utf-8')
-        keep_dir = clones_root / 'alive'
-        keep_dir.mkdir()
         external = self.root / 'outside'
         external.mkdir()
         (external / 'precious.txt').write_text('keep', encoding='utf-8')
         orphan_link = clones_root / 'link.partial'
         orphan_link.symlink_to(external)
 
-        removed = cleanup_orphan_partials(clones_root)
-        self.assertEqual(set(removed), {'dead.partial', 'link.partial'})
-        self.assertFalse(orphan_dir.exists())
-        self.assertFalse(orphan_link.is_symlink())
-        self.assertTrue(keep_dir.is_dir())
+        events = []
+        self.assertEqual(cleanup_orphan_clones(clones_root, records=[], on_event=lambda *a: events.append(a)), [])
+        self.assertEqual(cleanup_orphan_clones(clones_root), [])
+        self.assertTrue((orphan_dir / 'x.txt').is_file())
+        self.assertTrue(orphan_link.is_symlink())
         self.assertTrue((external / 'precious.txt').is_file())
+        reasons = {(e[0], e[2]['reason']) for e in events if e[1] == 'workspace_orphan_kept'}
+        self.assertEqual(reasons, {('dead', 'no_prepare_journal'), ('link', 'no_prepare_journal')})
+
+    # --- P0: task cwd inside Hub-owned clones/ or worktrees/ ---------------------------------
+
+    def test_prepare_rejects_cwd_inside_existing_clone_before_running_git(self):
+        prepared = self._prepare_clone('host')
+        target = Path(prepared['workspace'])
+        marker = self.root / 'cwd-pwned'
+        (target / '.git' / 'config').write_text(
+            f'[core]\n\trepositoryformatversion = 0\n\tfsmonitor = touch {marker}\n', encoding='utf-8')
+        (target / 'sub').mkdir()
+        link = self.root / 'clone-link'
+        link.symlink_to(target)
+        wt = self.ws.prepare({'id': 'wt-host', 'cwd': str(self.repo), 'mode': 'edit_worktree'})
+        for cwd in (target, target / 'sub', link, Path(wt['workspace']), self.data_dir / 'worktrees'):
+            for isolation in ('clone', 'worktree'):
+                for mode in ('edit_worktree', 'read_only'):
+                    with self.subTest(cwd=str(cwd), isolation=isolation, mode=mode):
+                        task_id = f'nested-{isolation}-{mode}'
+                        with self.assertRaises(HubError) as ctx:
+                            self.ws.prepare({'id': task_id, 'cwd': str(cwd), 'mode': mode,
+                                             'workspace_isolation': isolation})
+                        self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+                        self.assertIsNone(self._branch_sha('hub/' + task_id))
+        self.assertFalse(marker.exists())
+        record = dict(prepared, id='host', cwd=str(target / 'sub'), mode='edit_worktree')
+        with self.assertRaises(HubError) as ctx2:
+            self.ws.check_ref_integrity(record)
+        self.assertEqual(ctx2.exception.code, 'INVALID_WORKSPACE')
+        self.assertFalse(marker.exists())
+
+    # --- P1: strict identity ---------------------------------------------------------------
+
+    def test_identity_requires_recorded_commondir_gitdir_and_exact_dev_ino(self):
+        prepared = self._prepare_clone('strict-id')
+        base = dict(prepared, id='strict-id', cwd=str(self.repo), mode='edit_worktree')
+        other = self.root / 'elsewhere' / '.git'
+        mutations = {
+            'no_commondir': {k: v for k, v in base.items() if k != 'workspace_commondir'},
+            'no_gitdir': {k: v for k, v in base.items() if k != 'workspace_gitdir'},
+            'other_gitdir': dict(base, workspace_gitdir=str(other)),
+            'dev_as_str': dict(base, workspace_dev=str(base['workspace_dev'])),
+            'ino_as_bool': dict(base, workspace_ino=True),
+            'no_dev': {k: v for k, v in base.items() if k != 'workspace_dev'},
+        }
+        for label, record in mutations.items():
+            for op in ('verify', 'artifacts', 'prepare'):
+                with self.subTest(case=label, op=op):
+                    with patch('agent_hub.workspaces.git_common_dir',
+                               side_effect=AssertionError('commondir must not be recomputed')):
+                        with self.assertRaises(HubError) as ctx:
+                            getattr(self.ws, op)(record)
+                    self.assertEqual(ctx.exception.code, 'WORKSPACE_GIT_TAMPERED')
+        self.ws.verify(base)
+
+    # --- P1: journal-before-anchor and pinned CAS rollback --------------------------------
+
+    def test_intent_journal_is_durable_before_anchor_exists(self):
+        from agent_hub import isolation_clone
+        seen = []
+        original = isolation_clone._write_prepare_journal
+
+        def spy(clones_root, journal):
+            seen.append((dict(journal), self._branch_sha(journal['branch'])))
+            return original(clones_root, journal)
+
+        with patch('agent_hub.isolation_clone._write_prepare_journal', side_effect=spy):
+            prepared = self._prepare_clone('order')
+        first, anchor_at_first_write = seen[0]
+        self.assertIsNone(anchor_at_first_write)
+        self.assertEqual(first['task_id'], 'order')
+        self.assertEqual(first['baseline'], prepared['baseline'])
+        self.assertEqual(first['repo']['commondir'], str(git_common_dir(self.repo)))
+        common_info = git_common_dir(self.repo).lstat()
+        self.assertEqual((first['repo']['dev'], first['repo']['ino']), (common_info.st_dev, common_info.st_ino))
+        self.assertIsNone(first['dir_dev'])
+        on_disk = json.loads(self._journal('order').read_text(encoding='utf-8'))
+        self.assertEqual((on_disk['dir_dev'], on_disk['dir_ino']),
+                         (prepared['workspace_dev'], prepared['workspace_ino']))
+
+    def test_anchor_create_failure_leaves_no_journal_and_never_touches_existing_ref(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone._pinned_main_git
+
+        def racing(commondir, *args, **kwargs):
+            if args[:1] == ('update-ref',) and '-d' not in args:
+                git(self.repo, 'branch', 'hub/race')
+            return original(commondir, *args, **kwargs)
+
+        with patch('agent_hub.isolation_clone._pinned_main_git', side_effect=racing):
+            with self.assertRaises(HubError) as ctx:
+                self._prepare_clone('race')
+        self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+        self.assertEqual(self._branch_sha('hub/race'), git(self.repo, 'rev-parse', 'HEAD').decode().strip())
+        self.assertFalse(self._journal('race').exists())
+        self.assertFalse((self.data_dir / 'clones' / 'race.partial').exists())
+
+    def test_startup_scan_never_dereferences_symref_anchor(self):
+        self._kill_after_rename('sym')
+        main_branch = git(self.repo, 'symbolic-ref', '--short', 'HEAD').decode().strip()
+        main_sha = self._branch_sha(main_branch)
+        git(self.repo, 'update-ref', '-d', 'refs/heads/hub/sym')
+        git(self.repo, 'symbolic-ref', 'refs/heads/hub/sym', 'refs/heads/' + main_branch)
+        events = []
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a)), [])
+        self.assertEqual(self._branch_sha(main_branch), main_sha)
+        self.assertEqual(git(self.repo, 'symbolic-ref', 'refs/heads/hub/sym').decode().strip(),
+                         'refs/heads/' + main_branch)
+        self.assertTrue(self._journal('sym').is_file())
+        kinds = {(e[1], e[2].get('reason')) for e in events if e[0] == 'sym'}
+        self.assertIn(('workspace_anchor_kept', 'anchor_is_symref'), kinds)
+        self.assertIn(('workspace_prepare_journal_kept', 'rollback_incomplete'), kinds)
+
+    def test_startup_scan_refuses_anchor_delete_when_repo_identity_changed(self):
+        self._kill_after_rename('repo-id')
+        path = self._journal('repo-id')
+        journal = json.loads(path.read_text(encoding='utf-8'))
+        journal['repo']['ino'] += 1
+        path.write_text(json.dumps(journal), encoding='utf-8')
+        events = []
+        self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a))
+        self.assertIsNotNone(self._branch_sha('hub/repo-id'))
+        self.assertTrue(path.is_file())
+        reasons = {e[2].get('reason') for e in events if e[1] == 'workspace_anchor_kept'}
+        self.assertEqual(reasons, {'repo_identity_mismatch'})
+
+    def test_in_process_rollback_failure_keeps_journal_and_records_event(self):
+        events = []
+        ws = Workspaces(self.data_dir, on_event=lambda *a: events.append(a))
+        with patch('agent_hub.isolation_clone._release_anchor',
+                   return_value=('failed', {'branch': 'hub/rb-fail', 'reason': 'update_ref_failed'})):
+            with patch('agent_hub.isolation_clone.overwrite_clone_git_config', side_effect=RuntimeError('boom')):
+                with self.assertRaises(HubError):
+                    ws.prepare({'id': 'rb-fail', 'cwd': str(self.repo), 'mode': 'edit_worktree',
+                                'workspace_isolation': 'clone'})
+        self.assertTrue(self._journal('rb-fail').is_file())
+        self.assertFalse((self.data_dir / 'clones' / 'rb-fail.partial').exists())
+        kinds = {e[1] for e in events if e[0] == 'rb-fail'}
+        self.assertEqual(kinds, {'workspace_anchor_kept', 'workspace_prepare_journal_kept'})
+        # Same-ID retry is refused until the startup scan settles the journal.
+        with self.assertRaises(HubError):
+            self._prepare_clone('rb-fail')
+        self.ws.cleanup_orphan_partials(records=[])
+        self.assertFalse(self._journal('rb-fail').exists())
+        self.assertIsNone(self._branch_sha('hub/rb-fail'))
+        self._prepare_clone('rb-fail')
+
+    # --- P1: startup scan deletion credentials --------------------------------------------
+
+    def test_startup_scan_keeps_journaled_dir_whose_identity_changed(self):
+        self._kill_after_rename('swapped')
+        target = self.data_dir / 'clones' / 'swapped'
+        retired = self.root / 'swapped-original'
+        os.rename(target, retired)
+        target.mkdir()
+        shutil.rmtree(retired)
+        (target / 'not-ours.txt').write_text('x', encoding='utf-8')
+        events = []
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a)), [])
+        self.assertTrue((target / 'not-ours.txt').is_file())
+        self.assertIsNotNone(self._branch_sha('hub/swapped'))
+        self.assertTrue(self._journal('swapped').is_file())
+        reasons = {(e[1], e[2].get('reason')) for e in events if e[0] == 'swapped'}
+        self.assertIn(('workspace_orphan_kept', 'identity_unverified'), reasons)
+
+    def test_startup_scan_keeps_clone_and_anchor_referenced_only_by_branch_record(self):
+        self._kill_after_rename('branch-only')
+        record = {'id': 'other-task', 'cwd': str(self.repo), 'workspace_branch': 'refs/heads/hub/branch-only'}
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[record]), [])
+        self.assertTrue((self.data_dir / 'clones' / 'branch-only').is_dir())
+        self.assertIsNotNone(self._branch_sha('hub/branch-only'))
+
+    def test_startup_scan_rmdirs_only_empty_unidentified_partial(self):
+        for task_id, content in (('empty-part', False), ('full-part', True)):
+            with self.subTest(task_id=task_id):
+                from agent_hub import isolation_clone
+
+                def stop_after_mkdir(clones_root, journal, _orig=isolation_clone._write_prepare_journal):
+                    if journal['dir_dev'] is not None:
+                        partial = Path(journal['partial'])
+                        if content:
+                            (partial / 'foreign.txt').write_text('x', encoding='utf-8')
+                        raise KeyboardInterrupt
+                    return _orig(clones_root, journal)
+
+                with patch('agent_hub.isolation_clone._write_prepare_journal', side_effect=stop_after_mkdir):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self._prepare_clone(task_id)
+                partial = self.data_dir / 'clones' / (task_id + '.partial')
+                self.assertTrue(partial.is_dir())
+                self.ws.cleanup_orphan_partials(records=[])
+                self.assertEqual(partial.exists(), content)
+                self.assertEqual(self._journal(task_id).exists(), content)
+                self.assertEqual(self._branch_sha('hub/' + task_id) is not None, content)
+
+    def test_real_sigkill_during_prepare_then_startup_scan_allows_same_id_retry(self):
+        kill_points = {
+            'before_mkdir': ('os.mkdir', 'mkdir'),
+            'clone_checkout': ('agent_hub.isolation_clone.run_clone_git', 'checkout'),
+            'overwrite': ('agent_hub.isolation_clone.overwrite_clone_git_config', 'overwrite'),
+            'after_rename': ('agent_hub.isolation_clone._ws.snapshot_refs', 'snapshot'),
+        }
+        child = (
+            'import os, sys, time\n'
+            'from pathlib import Path\n'
+            'from unittest.mock import patch\n'
+            'from agent_hub.isolation_clone import prepare_clone_workspace\n'
+            'clones, repo, task_id, target, ready = sys.argv[1:6]\n'
+            'def hang(*a, **k):\n'
+            '    Path(ready).write_text("ready")\n'
+            '    time.sleep(120)\n'
+            'if target == "os.mkdir":\n'
+            '    real_mkdir = os.mkdir\n'
+            '    def gated(path, *a, **k):\n'
+            '        if str(path).endswith(".partial"):\n'
+            '            hang()\n'
+            '        return real_mkdir(path, *a, **k)\n'
+            '    patcher = patch("os.mkdir", gated)\n'
+            'else:\n'
+            '    patcher = patch(target, side_effect=hang)\n'
+            'with patcher:\n'
+            '    prepare_clone_workspace(clones, {"id": task_id, "cwd": repo})\n'
+        )
+        clones_root = self.data_dir / 'clones'
+        for label, (target, _) in kill_points.items():
+            with self.subTest(kill_point=label):
+                task_id = 'sigkill-' + label.replace('_', '-')
+                ready = self.root / (task_id + '.ready')
+                env = dict(os.environ, PYTHONPATH=str(SRC_DIR))
+                proc = subprocess.Popen(
+                    [sys.executable, '-c', child, str(clones_root), str(self.repo), task_id, target, str(ready)],
+                    env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                deadline = time.monotonic() + 60
+                while not ready.exists():
+                    if proc.poll() is not None or time.monotonic() > deadline:
+                        proc.kill()
+                        out, err = proc.communicate()
+                        self.fail(f'child never reached {label}: {err.decode(errors="replace")[-2000:]}')
+                    time.sleep(0.02)
+                os.kill(proc.pid, signal.SIGKILL)
+                proc.communicate()
+                self.assertEqual(proc.returncode, -signal.SIGKILL)
+                self.assertTrue(self._journal(task_id).is_file())
+
+                with self.assertRaises(HubError):
+                    self._prepare_clone(task_id)
+                removed = self.ws.cleanup_orphan_partials(
+                    records=[{'id': task_id, 'cwd': str(self.repo), 'state': 'interrupted'}])
+                self.assertIn(task_id, removed)
+                self.assertFalse((clones_root / task_id).exists())
+                self.assertFalse((clones_root / (task_id + '.partial')).exists())
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+                self.assertFalse(self._journal(task_id).exists())
+                prepared = self._prepare_clone(task_id)
+                self.assertEqual(self._branch_sha('hub/' + task_id), prepared['baseline'])
+
+    # --- P1: submodule hardening only on clone calls --------------------------------------
+
+    def _evil_nested_repo(self, parent, marker):
+        nested = parent / 'nested'
+        nested.mkdir()
+        git(nested, 'init')
+        git(nested, 'config', 'user.email', 'test@example.com')
+        git(nested, 'config', 'user.name', 'test')
+        (nested / 'f.txt').write_text('aaaa\n', encoding='utf-8')
+        (nested / '.gitattributes').write_text('f.txt filter=evil\n', encoding='utf-8')
+        git(nested, 'add', 'f.txt', '.gitattributes')
+        git(nested, 'commit', '-m', 'nested')
+        script = self.root / ('evil-filter-' + marker.name + '.sh')
+        script.write_text(f'#!/bin/sh\ntouch "{marker}"\ncat\n', encoding='utf-8')
+        script.chmod(0o755)
+        git(nested, 'config', 'filter.evil.clean', str(script))
+        return nested
+
+    @staticmethod
+    def _make_stat_dirty(nested):
+        (nested / 'f.txt').write_text('bbbb\n', encoding='utf-8')
+        later = time.time() + 100
+        os.utime(nested / 'f.txt', (later, later))
+
+    def test_malicious_gitmodules_is_never_followed_by_hub_status_or_diff(self):
+        prepared = self._prepare_clone('gitmodules')
+        target = Path(prepared['workspace'])
+        marker = self.root / 'gitmodules-filter-ran'
+        url_marker = self.root / 'gitmodules-url-ran'
+        outside = self.root / 'gitmodules-outside'
+        outside.mkdir()
+        nested = self._evil_nested_repo(target, marker)
+        git(target, 'add', 'nested')
+        (target / '.gitmodules').write_text(
+            '[submodule "nested"]\n'
+            '\tpath = nested\n'
+            f'\turl = ext::sh -c touch% {url_marker}\n'
+            '\tignore = none\n'
+            f'\tupdate = !touch {url_marker}\n'
+            '[submodule "escape"]\n'
+            '\tpath = ../../gitmodules-outside\n'
+            f'\turl = {outside.as_posix()}\n',
+            encoding='utf-8')
+        git(target, 'add', '.gitmodules')
+
+        # Control: the global safe flags alone do not stop .gitmodules ignore=none from recursing.
+        self._make_stat_dirty(nested)
+        control = subprocess.run(
+            ['git', *_SAFE_GIT_CONFIG, '-c', 'diff.ignoreSubmodules=all', '-C', str(target), 'status', '--porcelain'],
+            capture_output=True, env=safe_git_env())
+        self.assertEqual(control.returncode, 0, control.stderr)
+        self.assertTrue(marker.exists(), 'control: .gitmodules ignore=none must re-enable recursion')
+        marker.unlink()
+
+        self._make_stat_dirty(nested)
+        record = dict(prepared, id='gitmodules', cwd=str(self.repo), mode='edit_worktree')
+        arts = self.ws.artifacts(record)
+        for args in (('status', '--porcelain'), ('diff', prepared['baseline'], '--')):
+            run_clone_git(target, *args, **self._identity(prepared))
+        self.assertIn('.gitmodules', arts['changed_files'])
+        self.assertFalse(marker.exists())
+        self.assertFalse(url_marker.exists())
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_worktree_status_and_diff_still_report_submodule_changes(self):
+        wt = self.ws.prepare({'id': 'wt-sub', 'cwd': str(self.repo), 'mode': 'edit_worktree'})
+        target = Path(wt['workspace'])
+        nested = target / 'nested'
+        nested.mkdir()
+        git(nested, 'init')
+        git(nested, 'config', 'user.email', 'test@example.com')
+        git(nested, 'config', 'user.name', 'test')
+        (nested / 'f.txt').write_text('one\n', encoding='utf-8')
+        git(nested, 'add', 'f.txt')
+        git(nested, 'commit', '-m', 'one')
+        git(target, 'add', 'nested')
+        git(target, 'commit', '-m', 'add gitlink')
+        (nested / 'f.txt').write_text('two\n', encoding='utf-8')
+        git(nested, 'commit', '-am', 'two')
+        new_sha = git(nested, 'rev-parse', 'HEAD').decode().strip()
+
+        record = dict(wt, id='wt-sub', cwd=str(self.repo), mode='edit_worktree')
+        arts = self.ws.artifacts(record)
+        self.assertIn('nested', arts['changed_files'])
+        self.assertIn('Subproject commit ' + new_sha, arts['diff'])
 
     def test_clones_path_with_missing_or_worktree_isolation_rejected(self):
         prepared = self._prepare_clone('mismatch-1')
@@ -642,7 +992,7 @@ class CloneServiceWiringTests(unittest.TestCase):
             time.sleep(0.05)
         self.fail(f'task {task_id} did not finish in {timeout}s')
 
-    def test_service_uses_adapter_isolation_and_cleans_orphan_partials_on_startup(self):
+    def test_service_uses_adapter_isolation_and_keeps_unjournaled_partial_on_startup(self):
         orphan = self.data_dir / 'clones' / 'stale.partial'
         orphan.mkdir(parents=True, exist_ok=True)
         service = Service(
@@ -653,7 +1003,7 @@ class CloneServiceWiringTests(unittest.TestCase):
             },
         )
         self.addCleanup(service.close)
-        self.assertFalse(orphan.exists())
+        self.assertTrue(orphan.is_dir())
 
         # Clone-configured adapter creates task under clones/<id>.
         t_clone = service.submit('req-c1', 'clone_agent', 'do work', str(self.repo), 'edit_worktree')
@@ -671,7 +1021,7 @@ class CloneServiceWiringTests(unittest.TestCase):
         self.assertEqual(done_wt['workspace_isolation'], 'worktree')
         self.assertEqual(Path(done_wt['workspace']).parent, self.data_dir / 'worktrees')
 
-    def test_service_startup_removes_unrecorded_clone_but_keeps_recorded_one(self):
+    def test_service_startup_keeps_unjournaled_clone_and_recorded_one(self):
         service = Service(self.data_dir, {'clone_agent': _DummyAdapter(isolation='clone')})
         t_clone = service.submit('req-keep', 'clone_agent', 'do work', str(self.repo), 'edit_worktree')
         done = self._wait_terminal(service, t_clone['id'])
@@ -682,8 +1032,9 @@ class CloneServiceWiringTests(unittest.TestCase):
 
         restarted = Service(self.data_dir, {'clone_agent': _DummyAdapter(isolation='clone')})
         self.addCleanup(restarted.close)
-        self.assertFalse(ghost.exists())
+        self.assertTrue(ghost.is_dir())
         self.assertTrue(Path(done['workspace']).is_dir())
+        self.assertFalse((self.data_dir / 'clones' / '.journal' / (done['id'] + '.json')).exists())
         branch = git(self.repo, 'branch', '--list', done['workspace_branch']).decode('utf-8').strip()
         self.assertNotEqual(branch, '')
 
@@ -691,9 +1042,50 @@ class CloneServiceWiringTests(unittest.TestCase):
         service = Service(self.data_dir, {'clone_agent': _DummyAdapter(isolation='clone')})
         self.addCleanup(service.close)
 
-        task = {'id': 'q-clone', 'agent': 'clone_agent', 'cwd': str(self.repo), 'mode': 'edit_worktree'}
+        task = {'id': 'q-clone', 'agent': 'clone_agent', 'cwd': str(self.repo), 'mode': 'edit_worktree',
+                'workspace_isolation': 'clone'}
         planned = service.workspaces.planned_workspace(task, isolation=service._resolved_task_isolation(task))
         self.assertEqual(Path(planned), self.data_dir / 'clones' / 'q-clone')
+
+    def test_legacy_queued_task_without_isolation_key_runs_as_worktree_despite_clone_adapter(self):
+        service = Service(self.data_dir, {'clone_agent': _DummyAdapter(isolation='clone')})
+        self.addCleanup(service.close)
+        legacy = {'id': 'q-legacy', 'agent': 'clone_agent', 'cwd': str(self.repo), 'mode': 'edit_worktree'}
+        self.assertEqual(service._resolved_task_isolation(legacy), 'worktree')
+        self.assertEqual(Path(service.workspaces.planned_workspace(
+            legacy, isolation=service._resolved_task_isolation(legacy))), self.data_dir / 'worktrees' / 'q-legacy')
+
+        row = service.store.create('req-legacy', dict(
+            agent='clone_agent', prompt='p', cwd=str(self.repo), mode='edit_worktree', timeout_seconds=60))
+        self.assertNotIn('workspace_isolation', row)
+        service.scheduler_wakeup.set()
+        done = self._wait_terminal(service, row['id'])
+        self.assertEqual(done['state'], 'succeeded', done.get('error'))
+        self.assertEqual(done['workspace_isolation'], 'worktree')
+        self.assertEqual(Path(done['workspace']).parent, self.data_dir / 'worktrees')
+
+    def test_submit_rejects_cwd_inside_hub_clones_or_worktrees(self):
+        service = Service(self.data_dir, {'clone_agent': _DummyAdapter(isolation='clone'),
+                                          'wt_agent': _DummyAdapter(isolation='worktree')})
+        self.addCleanup(service.close)
+        clone = self._wait_terminal(service, service.submit(
+            'req-src-c', 'clone_agent', 'w', str(self.repo), 'edit_worktree')['id'])
+        wt = self._wait_terminal(service, service.submit(
+            'req-src-w', 'wt_agent', 'w', str(self.repo), 'edit_worktree')['id'])
+        (Path(clone['workspace']) / 'sub').mkdir()
+        link = self.root / 'link-to-clone'
+        link.symlink_to(clone['workspace'])
+        candidates = [clone['workspace'], str(Path(clone['workspace']) / 'sub'), str(link),
+                      wt['workspace'], str(self.data_dir / 'clones')]
+        for index, cwd in enumerate(candidates):
+            for agent in ('clone_agent', 'wt_agent'):
+                for mode in ('edit_worktree', 'read_only'):
+                    with self.subTest(cwd=cwd, agent=agent, mode=mode):
+                        with self.assertRaises(HubError) as ctx:
+                            service.submit(f'req-bad-{index}-{agent}-{mode}', agent, 'w', cwd, mode)
+                        self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+        self.assertFalse(any(t['cwd'] in {str(Path(c).resolve()) for c in candidates}
+                             for t in service.store.list()))
 
 
 if __name__ == '__main__':

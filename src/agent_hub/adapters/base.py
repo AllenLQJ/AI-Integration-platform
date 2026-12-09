@@ -54,7 +54,7 @@ class CLI:
     remote_cancel = True
     capabilities = ['read_only', 'edit_worktree', 'continue']
     default_isolation = 'worktree'
-    supported_isolation = ('worktree', 'clone')
+    supported_isolation = ('worktree',)
 
     def __init__(self, executable, env=None):
         self._pin = threading.local()

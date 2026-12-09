@@ -17,10 +17,8 @@ _SAFE_GIT_CONFIG = (
     '-c', 'core.sshCommand=false',
     '-c', 'core.askPass=',
     '-c', 'credential.helper=',
-    '-c', 'diff.ignoreSubmodules=all',
-    '-c', 'submodule.recurse=false',
-    '-c', 'status.submoduleSummary=false',
 )
+_HUB_WORKSPACE_DIRNAMES = ('clones', 'worktrees')
 
 
 def workspace_key(path):
@@ -134,6 +132,42 @@ def _is_under_dir(path, root):
         if candidate != base and candidate.is_relative_to(base):
             return True
     return False
+
+
+def reject_cwd_in_hub_workspaces(cwd, data_dir):
+    """Refuse a task cwd inside Hub-owned clones/ or worktrees/ before any git runs against it.
+
+    Those trees are task-controlled; git there would read executor-written config outside the
+    sandbox. Checked lexically, after symlink resolution, and by dev/ino of every ancestor.
+    """
+    if not cwd:
+        raise HubError('INVALID_WORKSPACE', '任务目录为空')
+    data_dir = Path(data_dir)
+    roots = [data_dir / name for name in _HUB_WORKSPACE_DIRNAMES]
+    message = '任务目录位于 Hub 数据目录的 clones/ 或 worktrees/ 之下，已拒绝'
+    for root in roots:
+        if _same_path(cwd, root) or _is_under_dir(cwd, root):
+            raise HubError('INVALID_WORKSPACE', message, {'cwd': str(cwd)})
+    root_ids = set()
+    for root in roots:
+        try:
+            info = os.stat(root)
+        except OSError:
+            continue
+        root_ids.add((info.st_dev, info.st_ino))
+    if not root_ids:
+        return
+    try:
+        current = Path(cwd).resolve()
+    except OSError:
+        current = Path(os.path.abspath(cwd))
+    for candidate in (current, *current.parents):
+        try:
+            info = os.stat(candidate)
+        except OSError:
+            continue
+        if (info.st_dev, info.st_ino) in root_ids:
+            raise HubError('INVALID_WORKSPACE', message, {'cwd': str(cwd)})
 
 
 def _check_workspace_backend_match(workspace, backend_name, data_dir):
@@ -374,6 +408,10 @@ class IsolationBackend:
     def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
         self.data_dir = Path(data_dir)
         self.max_artifact_bytes = max_artifact_bytes
+        self.on_event = None
+
+    def _guard_cwd(self, cwd):
+        reject_cwd_in_hub_workspaces(cwd, self.data_dir)
 
     def prepare(self, task):
         raise NotImplementedError
@@ -406,6 +444,7 @@ class IsolationBackend:
                 'changed': [],
                 'note': '无法恢复工作区所属分支，已跳过引用完整性比对（仅报告、不归责、不回滚）',
             }
+        self._guard_cwd(cwd)
         after = snapshot_refs(cwd)
         allowed = {branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch}
         changed = compare_ref_snapshots(before, after, allowed_refs=allowed)
@@ -656,6 +695,7 @@ class WorktreeBackend(IsolationBackend):
         self.root = self.data_dir / 'worktrees'
 
     def prepare(self, task):
+        self._guard_cwd(task['cwd'])
         cwd = Path(task['cwd']).resolve()
         if not cwd.is_dir():
             raise HubError('INVALID_WORKSPACE', '目录不存在')
@@ -726,6 +766,7 @@ class WorktreeBackend(IsolationBackend):
 
     def cleanup(self, item):
         _check_workspace_backend_match(item.get('path'), self.name, self.data_dir)
+        self._guard_cwd(item.get('cwd'))
         path = Path(item['path'])
         if path.is_symlink():
             raise HubError('WORKSPACE_GIT_TAMPERED', '工作区目录为符号链接，已拒绝清理')
@@ -766,6 +807,7 @@ class WorktreeBackend(IsolationBackend):
         expected_gitdir = task.get('workspace_gitdir')
         expected_commondir = task.get('workspace_commondir')
         if expected_commondir is None and task.get('cwd'):
+            self._guard_cwd(task['cwd'])
             expected_commondir = str(git_common_dir(task['cwd']))
         actual_gitdir, actual_common = verify_worktree_git_pointers(
             cwd, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
@@ -804,10 +846,12 @@ class CloneBackend(IsolationBackend):
     def prepare(self, task):
         from .isolation_clone import (
             check_baseline_exists,
+            clone_identity_from_record,
             overwrite_clone_git_config,
             prepare_clone_workspace,
             verify_clone_identity,
         )
+        self._guard_cwd(task['cwd'])
         cwd = Path(task['cwd']).resolve()
         if not cwd.is_dir():
             raise HubError('INVALID_WORKSPACE', '目录不存在')
@@ -825,15 +869,10 @@ class CloneBackend(IsolationBackend):
             if preserved['workspace_isolation'] != self.name:
                 raise HubError('INVALID_WORKSPACE', f'工作区隔离类型不匹配: {preserved["workspace_isolation"]!r}')
             if task['mode'] == 'edit_worktree':
+                identity = clone_identity_from_record(preserved)
                 check_baseline_exists(cwd, preserved.get('baseline'))
-                expected_commondir = preserved.get('workspace_commondir') or str(git_common_dir(cwd))
-                actual_gitdir, actual_common, dev, ino = verify_clone_identity(
-                    workspace,
-                    expected_commondir=expected_commondir,
-                    expected_dev=preserved.get('workspace_dev'),
-                    expected_ino=preserved.get('workspace_ino'),
-                )
-                overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
+                actual_gitdir, actual_common, dev, ino = verify_clone_identity(workspace, **identity)
+                overwrite_clone_git_config(workspace, expected_commondir=identity['expected_commondir'])
                 preserved['workspace_gitdir'] = str(actual_gitdir)
                 preserved['workspace_commondir'] = str(actual_common)
                 preserved['workspace_dev'] = dev
@@ -844,31 +883,18 @@ class CloneBackend(IsolationBackend):
             return preserved
         if task['mode'] in {'read_only', 'text_only', 'delegate'}:
             return {'workspace': str(cwd), 'workspace_isolation': self.name}
-        return prepare_clone_workspace(self.root, task)
+        return prepare_clone_workspace(self.root, task, on_event=self.on_event)
 
     def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
-        from .isolation_clone import verify_clone_identity
+        from .isolation_clone import clone_identity_from_record, verify_clone_identity
         _check_workspace_backend_match(workspace, self.name, self.data_dir)
-        exp_common = expected_commondir
-        exp_dev = None
-        exp_ino = None
-        if isinstance(task, dict):
-            if exp_common is None:
-                exp_common = task.get('workspace_commondir')
-            if exp_common is None and task.get('cwd'):
-                exp_common = str(git_common_dir(task['cwd']))
-            exp_dev = task.get('workspace_dev')
-            exp_ino = task.get('workspace_ino')
-        actual_gitdir, actual_common, _, _ = verify_clone_identity(
-            workspace,
-            expected_commondir=exp_common,
-            expected_dev=exp_dev,
-            expected_ino=exp_ino,
-        )
+        identity = clone_identity_from_record(task if isinstance(task, dict) else {})
+        actual_gitdir, actual_common, _, _ = verify_clone_identity(workspace, **identity)
         return actual_gitdir, actual_common
 
     def artifacts(self, task):
         from .isolation_clone import (
+            clone_identity_from_record,
             overwrite_clone_git_config,
             popen_clone_git,
             run_clone_git,
@@ -878,35 +904,14 @@ class CloneBackend(IsolationBackend):
             return {}
         cwd = task['workspace']
         _check_workspace_backend_match(cwd, self.name, self.data_dir)
-        expected_commondir = task.get('workspace_commondir')
-        if expected_commondir is None and task.get('cwd'):
-            expected_commondir = str(git_common_dir(task['cwd']))
-        expected_dev = task.get('workspace_dev')
-        expected_ino = task.get('workspace_ino')
-        verify_clone_identity(
-            cwd,
-            expected_commondir=expected_commondir,
-            expected_dev=expected_dev,
-            expected_ino=expected_ino,
-        )
-        overwrite_clone_git_config(cwd, expected_commondir=expected_commondir)
+        identity = clone_identity_from_record(task)
+        verify_clone_identity(cwd, **identity)
+        overwrite_clone_git_config(cwd, expected_commondir=identity['expected_commondir'])
         return self._collect_artifacts_with(
             task,
             cwd,
-            lambda *args, **kw: popen_clone_git(
-                cwd, *args,
-                expected_commondir=expected_commondir,
-                expected_dev=expected_dev,
-                expected_ino=expected_ino,
-                **kw),
-            lambda *args: run_clone_git(
-                cwd, *args,
-                expected_commondir=expected_commondir,
-                expected_dev=expected_dev,
-                expected_ino=expected_ino,
-                timeout=30,
-                check=True,
-            ).stdout,
+            lambda *args, **kw: popen_clone_git(cwd, *args, **identity, **kw),
+            lambda *args: run_clone_git(cwd, *args, **identity, timeout=30, check=True).stdout,
         )
 
     def cleanup(self, item):
@@ -922,7 +927,7 @@ ISOLATION_BACKENDS = {
 class Workspaces:
     """Facade dispatching workspace lifecycle operations by task.workspace_isolation."""
 
-    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES, backends=None):
+    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES, backends=None, on_event=None):
         self.data_dir = Path(data_dir)
         self.root = self.data_dir / 'worktrees'
         self.max_artifact_bytes = max_artifact_bytes
@@ -931,6 +936,8 @@ class Workspaces:
             name: cls(self.data_dir, max_artifact_bytes=max_artifact_bytes)
             for name, cls in registry.items()
         }
+        for backend in self._backends.values():
+            backend.on_event = on_event
 
     def backend_for(self, task_or_name):
         name = task_isolation(task_or_name)

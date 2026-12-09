@@ -37,11 +37,9 @@ class IsolationConfigTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
 
     def test_adapter_default_and_supported_isolation_declarations(self):
-        for cls in (Codex, Claude, GrokBuild, Antigravity, Command):
-            self.assertEqual(cls.default_isolation, 'worktree')
-            self.assertIn('worktree', cls.supported_isolation)
-            self.assertIn('clone', cls.supported_isolation)
-        for cls in (Remote, Muse, GrokBot):
+        self.assertEqual(Command.default_isolation, 'worktree')
+        self.assertEqual(tuple(Command.supported_isolation), ('worktree', 'clone'))
+        for cls in (Codex, Claude, GrokBuild, Antigravity, Remote, Muse, GrokBot):
             self.assertEqual(cls.default_isolation, 'worktree')
             self.assertEqual(tuple(cls.supported_isolation), ('worktree',))
 
@@ -78,22 +76,33 @@ class IsolationConfigTests(unittest.TestCase):
         self.assertEqual(loaded['codex'].isolation, 'worktree')
         self.assertEqual(loaded['cmd_tool'].isolation, 'worktree')
 
-    def test_clone_accepted_for_supported_adapters(self):
+    def test_clone_rejected_for_cli_adapters_until_t5(self):
+        for name in ('codex', 'claude', 'grok_build', 'antigravity'):
+            with self.subTest(agent=name):
+                _write_config(self.root, {
+                    'agents': {name: {'executable': sys.executable, 'isolation': 'clone'}},
+                })
+                with self.assertRaises(HubError) as ctx:
+                    adapters(self.root)
+                self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+                self.assertIn('T5 完成前不支持', str(ctx.exception))
+
+    def test_clone_accepted_for_command_and_test_only_fake_adapter(self):
         _write_config(self.root, {
             'agents': {
-                'codex': {'executable': sys.executable, 'isolation': 'clone'},
-                'claude': {'executable': sys.executable, 'isolation': 'clone'},
-                'grok_build': {'executable': sys.executable, 'isolation': 'clone'},
-                'antigravity': {'executable': sys.executable, 'isolation': 'clone'},
                 'cmd_tool': {
                     'kind': 'command', 'args': ['-c', 'print("ok")'],
                     'modes': ['edit_worktree'], 'isolation': 'clone',
                 },
             }
         })
-        loaded = adapters(self.root)
-        for name in ('codex', 'claude', 'grok_build', 'antigravity', 'cmd_tool'):
-            self.assertEqual(loaded[name].isolation, 'clone')
+        self.assertEqual(adapters(self.root)['cmd_tool'].isolation, 'clone')
+
+        class FakeCloneAdapter:
+            default_isolation = 'worktree'
+            supported_isolation = ('worktree', 'clone')
+
+        self.assertEqual(resolve_agent_isolation('fake', {'isolation': 'clone'}, FakeCloneAdapter()), 'clone')
 
     def test_container_rejected_as_not_implemented(self):
         _write_config(self.root, {

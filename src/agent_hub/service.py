@@ -10,7 +10,7 @@ from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
                      DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL)
 from .store import Store
 from .gateway import Gateway, result_fields
-from .workspaces import Workspaces, workspace_key
+from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, workspace_key
 from .verification import Verification, validate
 
 
@@ -37,7 +37,7 @@ class Service:
             setattr(self.verification, attribute, verification_config[key])
         self.verification_join_seconds = verification_config['join_seconds']
         self.max_auto_rework = verification_config['max_auto_rework']
-        self.workspaces = Workspaces(self.root)
+        self.workspaces = Workspaces(self.root, on_event=self.store.event)
         self.workspaces.cleanup_orphan_partials(records=self.store.list(), on_event=self.store.event)
         self.adapters = adapters
         self.concurrency = concurrency
@@ -493,6 +493,7 @@ class Service:
                            ', '.join(m for m in adapter.capabilities if m != 'continue'))
         if not Path(cwd).is_dir():
             raise HubError('INVALID_WORKSPACE', '目录不存在')
+        reject_cwd_in_hub_workspaces(cwd, self.root)
         resolved = workspace_key(cwd)
         if any(workspace_key(t.get('workspace') or t['cwd']) == resolved for t in self.store.list_quarantined()):
             raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态')
@@ -819,12 +820,8 @@ class Service:
                 logging.getLogger(__name__).debug('无法记录验收发现失败事件', exc_info=True)
 
     def _resolved_task_isolation(self, task):
-        if 'workspace_isolation' in task:
-            return task['workspace_isolation']
-        if task.get('workspace'):
-            return None
-        adapter = self.adapters.get(executor_id(task['agent']))
-        return getattr(adapter, 'isolation', None) or DEFAULT_WORKSPACE_ISOLATION
+        # Only submit() solidifies adapter.isolation; a legacy record without the key is worktree.
+        return task.get('workspace_isolation', DEFAULT_WORKSPACE_ISOLATION)
 
     def _dispatch_tasks(self):
         """Start queued tasks within global, per-agent and per-workspace limits."""
