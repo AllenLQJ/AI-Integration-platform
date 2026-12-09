@@ -5,6 +5,8 @@ process in a default-deny-write, default-allow-read Seatbelt sandbox.
 """
 import hashlib
 import os
+import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -25,6 +27,8 @@ DEFAULT_DEVICE_RULES = (
     '(regex #"^/dev/tty.*")',
     '(subpath "/dev/fd")',
 )
+
+_PRIVATE_PREFIX_ROOTS = ('/tmp', '/var', '/etc')
 
 
 def seatbelt_available(*, platform=None, sandbox_exec=SANDBOX_EXEC):
@@ -59,25 +63,172 @@ def darwin_user_temp_dir():
     return base or tempfile.gettempdir()
 
 
+class ManagedTmpdir:
+    """Exclusively created per-task temp directory with lstat-verified cleanup."""
+
+    def __init__(self, path, st_dev, st_ino):
+        self.path = Path(path)
+        self.st_dev = st_dev
+        self.st_ino = st_ino
+
+    def __fspath__(self):
+        return str(self.path)
+
+    def __str__(self):
+        return str(self.path)
+
+    def cleanup(self):
+        return cleanup_task_tmpdir(self)
+
+
+def _validate_namespace(namespace):
+    if (
+        not isinstance(namespace, str)
+        or not namespace
+        or '/' in namespace
+        or '\\' in namespace
+        or namespace in {'.', '..'}
+        or '\x00' in namespace
+    ):
+        raise HubError('SANDBOX_UNAVAILABLE', f'Invalid Seatbelt tmpdir namespace: {namespace!r}')
+
+
+def _ensure_private_parent_dir(parent_path):
+    """Ensure *parent_path* is an existing 0o700 directory owned by current user and not a symlink."""
+    parent = Path(parent_path)
+    try:
+        st = os.lstat(parent)
+    except FileNotFoundError:
+        try:
+            os.makedirs(parent.parent, exist_ok=True)
+            try:
+                os.mkdir(parent, 0o700)
+            except FileExistsError:
+                pass
+            st = os.lstat(parent)
+        except OSError as error:
+            raise HubError('SANDBOX_UNAVAILABLE', f'Failed to prepare Seatbelt tmpdir parent: {error}') from None
+    except OSError as error:
+        raise HubError('SANDBOX_UNAVAILABLE', f'Failed to inspect Seatbelt tmpdir parent: {error}') from None
+
+    if stat.S_ISLNK(st.st_mode):
+        raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt tmpdir parent must not be a symlink: {parent}')
+    if not stat.S_ISDIR(st.st_mode):
+        raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt tmpdir parent is not a directory: {parent}')
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt tmpdir parent is not owned by current user: {parent}')
+    if stat.S_IMODE(st.st_mode) != 0o700:
+        try:
+            os.chmod(parent, 0o700)
+            st = os.lstat(parent)
+        except OSError as error:
+            raise HubError('SANDBOX_UNAVAILABLE', f'Failed to tighten Seatbelt tmpdir parent permissions: {error}') from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+            raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt tmpdir parent permissions are unsafe: {parent}')
+    return Path(os.path.realpath(str(parent)))
+
+
+def create_task_tmpdir(namespace, *, prefix='task-', base_dir=None):
+    """Exclusively create a per-task 0o700 temp dir under a verified private parent."""
+    _validate_namespace(namespace)
+    root = Path(base_dir) if base_dir is not None else Path(darwin_user_temp_dir())
+    parent = _ensure_private_parent_dir(root / namespace)
+    try:
+        created = Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+        os.chmod(created, 0o700)
+        st = os.lstat(created)
+    except OSError as error:
+        raise HubError('SANDBOX_UNAVAILABLE', f'Failed to create Seatbelt task tmpdir: {error}') from None
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise HubError('SANDBOX_UNAVAILABLE', f'Created Seatbelt task tmpdir is not a directory: {created}')
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        raise HubError('SANDBOX_UNAVAILABLE', f'Created Seatbelt task tmpdir has unexpected owner: {created}')
+    return ManagedTmpdir(created, st.st_dev, st.st_ino)
+
+
+def cleanup_task_tmpdir(managed):
+    """Remove *managed* only if lstat confirms it is still the same non-symlink directory."""
+    try:
+        st = os.lstat(managed.path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        return False
+    if st.st_dev != managed.st_dev or st.st_ino != managed.st_ino:
+        return False
+    if hasattr(os, 'getuid') and st.st_uid != os.getuid():
+        return False
+    shutil.rmtree(managed.path, ignore_errors=True)
+    return True
+
+
 def task_tmpdir_path(namespace, key, *, base_dir=None, create=False):
-    """Return a per-task temp directory path under the macOS user temp dir."""
+    """Return a deterministic per-task temp dir preview path under the macOS user temp dir.
+
+    For actual task execution, prefer :func:`create_task_tmpdir` which exclusively
+    creates a fresh ``mkdtemp`` directory and returns a :class:`ManagedTmpdir`.
+    """
+    _validate_namespace(namespace)
     safe_key = hashlib.sha256(str(key).encode('utf-8')).hexdigest()[:32]
     root = Path(base_dir) if base_dir is not None else Path(darwin_user_temp_dir())
-    path = root / namespace / safe_key
     if create:
-        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        parent = _ensure_private_parent_dir(root / namespace)
+        path = parent / safe_key
+        path.mkdir(mode=0o700, exist_ok=True)
         try:
             path.chmod(0o700)
         except OSError:
             pass
-    return Path(os.path.realpath(str(path)))
+        return Path(os.path.realpath(str(path)))
+    return Path(os.path.realpath(str(root / namespace / safe_key)))
 
 
-def _canonical_path(path):
+def _validate_path_text(path):
     text = str(path)
     if not text or '\x00' in text or '\n' in text or '\r' in text:
         raise HubError('INVALID_WORKSPACE', 'Seatbelt path contains invalid control characters')
-    return os.path.realpath(text)
+    return text
+
+
+def _canonical_path(path):
+    return os.path.realpath(_validate_path_text(path))
+
+
+def _private_alias(norm_path):
+    """Return the /private-prefixed or stripped macOS alias for /tmp, /var, /etc paths."""
+    for root in _PRIVATE_PREFIX_ROOTS:
+        if norm_path == root or norm_path.startswith(root + '/'):
+            return '/private' + norm_path
+        priv_root = '/private' + root
+        if norm_path == priv_root or norm_path.startswith(priv_root + '/'):
+            return norm_path[len('/private'):]
+    return None
+
+
+def _path_variants(path):
+    """Return deduplicated canonical, normalized, and /private-alias forms of *path*."""
+    text = _validate_path_text(path)
+    norm = os.path.normpath(os.path.abspath(text))
+    real = os.path.realpath(norm)
+    variants = []
+    for base in (real, norm):
+        if base not in variants:
+            variants.append(base)
+        alias = _private_alias(base)
+        if alias and alias not in variants:
+            variants.append(alias)
+    return variants
+
+
+def _unique_variants(paths):
+    seen = set()
+    result = []
+    for path in paths:
+        for variant in _path_variants(path):
+            if variant not in seen:
+                seen.add(variant)
+                result.append(variant)
+    return result
 
 
 def _sbpl_quote(value):
@@ -188,12 +339,29 @@ def _parent_dir_literals(base_dir, parts):
     return literals
 
 
+def _append_rule(rules, seen, rule):
+    if rule not in seen:
+        seen.add(rule)
+        rules.append(rule)
+
+
+def _append_subpaths(rules, seen, paths):
+    for variant in _unique_variants(paths):
+        _append_rule(rules, seen, f'(subpath {_sbpl_quote(variant)})')
+
+
+def _append_literals(rules, seen, paths):
+    for variant in _unique_variants(paths):
+        _append_rule(rules, seen, f'(literal {_sbpl_quote(variant)})')
+
+
 def build_seatbelt_profile(
     *,
     workspace,
     tmpdir,
     workspace_writable=True,
     extra_write_subpaths=(),
+    extra_write_rules=(),
     git_context=None,
     home_dir=None,
     deny_read_subpaths=None,
@@ -204,8 +372,8 @@ def build_seatbelt_profile(
       - ``(allow default)`` (reads and network remain allowed by default).
       - ``(deny file-write* (subpath "/"))`` (all writes denied by default).
       - Selective ``(allow file-write* ...)`` for workspace (when writable),
-        per-task tmpdir, necessary ``/dev/*`` devices, executor state/cache
-        directories, and minimal git worktree/object paths.
+        per-task tmpdir, necessary ``/dev/*`` devices, optional executor-specific
+        allowlist entries, and minimal git worktree/object paths.
       - Explicit ``(deny file-write* ...)`` (placed AFTER broad allows, since
         SBPL evaluates last-matching-rule-wins) for ``<common>/config``,
         ``<common>/hooks``, ``<common>/info``, ``<common>/packed-refs``,
@@ -215,11 +383,13 @@ def build_seatbelt_profile(
         branch ref and reflog literals (and intermediate dir literals for mkdir
         when refs are packed).
       - Explicit ``(deny file-read* ...)`` for sensitive home directories
-        (``~/.ssh``, ``~/.aws``, ``~/.gnupg`` by default).
+        (``~/.ssh``, ``~/.aws``, ``~/.gnupg`` by default), denying both the
+        original path and any symlink realpath target (plus ``/private`` aliases).
     """
-    ws_real = _canonical_path(workspace)
-    tmp_real = _canonical_path(tmpdir)
-    home_real = _canonical_path(home_dir if home_dir is not None else Path.home())
+    ws_variants = _path_variants(workspace)
+    tmp_variants = _path_variants(tmpdir)
+    home_raw = _validate_path_text(home_dir if home_dir is not None else Path.home())
+    home_variants = _path_variants(home_raw)
 
     lines = [
         '(version 1)',
@@ -229,17 +399,20 @@ def build_seatbelt_profile(
 
     # 1. Broad allowed write locations.
     allow_rules = []
+    seen_allow = set()
     if workspace_writable:
-        allow_rules.append(f'(subpath {_sbpl_quote(ws_real)})')
-    allow_rules.append(f'(subpath {_sbpl_quote(tmp_real)})')
-    allow_rules.extend(DEFAULT_DEVICE_RULES)
+        _append_subpaths(allow_rules, seen_allow, ws_variants)
+    _append_subpaths(allow_rules, seen_allow, tmp_variants)
+    for dev_rule in DEFAULT_DEVICE_RULES:
+        _append_rule(allow_rules, seen_allow, dev_rule)
 
-    seen_extra = set()
-    for extra in extra_write_subpaths:
-        real_extra = _canonical_path(extra)
-        if real_extra not in seen_extra:
-            seen_extra.add(real_extra)
-            allow_rules.append(f'(subpath {_sbpl_quote(real_extra)})')
+    if extra_write_subpaths:
+        _append_subpaths(allow_rules, seen_allow, extra_write_subpaths)
+    for raw_rule in extra_write_rules:
+        text = str(raw_rule).strip()
+        if not text or '\x00' in text or '\n' in text or '\r' in text:
+            raise HubError('INVALID_WORKSPACE', 'Seatbelt rule contains invalid control characters')
+        _append_rule(allow_rules, seen_allow, text)
 
     gitdir = None
     commondir = None
@@ -251,9 +424,9 @@ def build_seatbelt_profile(
 
     if workspace_writable and git_context:
         if gitdir and gitdir != commondir:
-            allow_rules.append(f'(subpath {_sbpl_quote(gitdir)})')
+            _append_subpaths(allow_rules, seen_allow, [gitdir])
         if commondir:
-            allow_rules.append(f'(subpath {_sbpl_quote(os.path.join(commondir, "objects"))})')
+            _append_subpaths(allow_rules, seen_allow, [os.path.join(commondir, 'objects')])
 
     lines.append('(allow file-write*')
     for rule in allow_rules:
@@ -262,26 +435,31 @@ def build_seatbelt_profile(
 
     # 2. Explicit git metadata/config/hooks/info/ref denials (AFTER broad allows).
     deny_write_rules = []
+    seen_deny_write = set()
     if commondir:
-        deny_write_rules.extend([
-            f'(subpath {_sbpl_quote(os.path.join(commondir, "config"))})',
-            f'(literal {_sbpl_quote(os.path.join(commondir, "config.lock"))})',
-            f'(subpath {_sbpl_quote(os.path.join(commondir, "hooks"))})',
-            f'(subpath {_sbpl_quote(os.path.join(commondir, "info"))})',
-            f'(literal {_sbpl_quote(os.path.join(commondir, "packed-refs"))})',
-            f'(literal {_sbpl_quote(os.path.join(commondir, "packed-refs.lock"))})',
-            f'(subpath {_sbpl_quote(os.path.join(commondir, "refs", "heads"))})',
-            f'(subpath {_sbpl_quote(os.path.join(commondir, "logs", "refs", "heads"))})',
+        _append_subpaths(deny_write_rules, seen_deny_write, [
+            os.path.join(commondir, 'config'),
+            os.path.join(commondir, 'hooks'),
+            os.path.join(commondir, 'info'),
+            os.path.join(commondir, 'refs', 'heads'),
+            os.path.join(commondir, 'logs', 'refs', 'heads'),
+        ])
+        _append_literals(deny_write_rules, seen_deny_write, [
+            os.path.join(commondir, 'config.lock'),
+            os.path.join(commondir, 'packed-refs'),
+            os.path.join(commondir, 'packed-refs.lock'),
         ])
     if gitdir and gitdir != commondir:
-        deny_write_rules.extend([
-            f'(literal {_sbpl_quote(os.path.join(ws_real, ".git"))})',
-            f'(subpath {_sbpl_quote(os.path.join(gitdir, "config"))})',
-            f'(literal {_sbpl_quote(os.path.join(gitdir, "config.lock"))})',
-            f'(subpath {_sbpl_quote(os.path.join(gitdir, "config.worktree"))})',
-            f'(literal {_sbpl_quote(os.path.join(gitdir, "config.worktree.lock"))})',
-            f'(subpath {_sbpl_quote(os.path.join(gitdir, "commondir"))})',
-            f'(subpath {_sbpl_quote(os.path.join(gitdir, "gitdir"))})',
+        _append_literals(deny_write_rules, seen_deny_write, [
+            *(os.path.join(w, '.git') for w in ws_variants),
+            os.path.join(gitdir, 'config.lock'),
+            os.path.join(gitdir, 'config.worktree.lock'),
+        ])
+        _append_subpaths(deny_write_rules, seen_deny_write, [
+            os.path.join(gitdir, 'config'),
+            os.path.join(gitdir, 'config.worktree'),
+            os.path.join(gitdir, 'commondir'),
+            os.path.join(gitdir, 'gitdir'),
         ])
 
     if deny_write_rules:
@@ -293,38 +471,46 @@ def build_seatbelt_profile(
     # 3. Re-allow ONLY the task's own branch ref and reflog (AFTER refs/heads deny).
     if workspace_writable and commondir and branch:
         parts = _validate_branch_name(branch)
-        refs_heads = os.path.join(commondir, 'refs', 'heads')
-        logs_root = os.path.join(commondir, 'logs')
-        logs_refs = os.path.join(logs_root, 'refs')
-        logs_heads = os.path.join(logs_refs, 'heads')
-        ref_file = os.path.join(refs_heads, *parts)
-        log_file = os.path.join(logs_heads, *parts)
-
         branch_allow = []
-        for parent in _parent_dir_literals(refs_heads, parts):
-            branch_allow.append(f'(literal {_sbpl_quote(parent)})')
-        branch_allow.append(f'(literal {_sbpl_quote(ref_file)})')
-        branch_allow.append(f'(literal {_sbpl_quote(ref_file + ".lock")})')
+        seen_branch = set()
+        for common_variant in _path_variants(commondir):
+            refs_heads = os.path.join(common_variant, 'refs', 'heads')
+            logs_root = os.path.join(common_variant, 'logs')
+            logs_refs = os.path.join(logs_root, 'refs')
+            logs_heads = os.path.join(logs_refs, 'heads')
+            ref_file = os.path.join(refs_heads, *parts)
+            log_file = os.path.join(logs_heads, *parts)
 
-        branch_allow.append(f'(literal {_sbpl_quote(logs_root)})')
-        branch_allow.append(f'(literal {_sbpl_quote(logs_refs)})')
-        branch_allow.append(f'(literal {_sbpl_quote(logs_heads)})')
-        for parent in _parent_dir_literals(logs_heads, parts):
-            branch_allow.append(f'(literal {_sbpl_quote(parent)})')
-        branch_allow.append(f'(literal {_sbpl_quote(log_file)})')
-        branch_allow.append(f'(literal {_sbpl_quote(log_file + ".lock")})')
+            literals = [
+                *_parent_dir_literals(refs_heads, parts),
+                ref_file,
+                ref_file + '.lock',
+                logs_root,
+                logs_refs,
+                logs_heads,
+                *_parent_dir_literals(logs_heads, parts),
+                log_file,
+                log_file + '.lock',
+            ]
+            for lit in literals:
+                _append_rule(branch_allow, seen_branch, f'(literal {_sbpl_quote(lit)})')
 
         lines.append('(allow file-write*')
         for rule in branch_allow:
             lines.append(f'  {rule}')
         lines.append(')')
 
-    # 4. Sensitive read denials.
+    # 4. Sensitive read denials (both original path and symlink realpath target, plus /private aliases).
     if deny_read_subpaths is None:
-        read_targets = [os.path.join(home_real, rel) for rel in DEFAULT_DENY_READ_SUBPATHS]
+        raw_read_targets = [
+            os.path.join(home_variant, rel)
+            for rel in DEFAULT_DENY_READ_SUBPATHS
+            for home_variant in home_variants
+        ]
     else:
-        read_targets = [_canonical_path(p) for p in deny_read_subpaths]
+        raw_read_targets = list(deny_read_subpaths)
 
+    read_targets = _unique_variants(raw_read_targets)
     if read_targets:
         lines.append('(deny file-read*')
         for target in read_targets:

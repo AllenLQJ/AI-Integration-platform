@@ -104,24 +104,35 @@ Because `agy --sandbox` does not block writes outside the workspace or to `.git/
 `.git/hooks`, Hub wraps `Antigravity` (`read_only` and `edit_worktree` modes) in macOS
 `/usr/bin/sandbox-exec` using a reusable SBPL profile generator (`src/agent_hub/seatbelt.py`).
 
-- **Configuration & fallback**: `os_sandbox` defaults to `"seatbelt"` on macOS and may be set
-  to `"off"`. On non-macOS hosts or when `/usr/bin/sandbox-exec` is absent, Hub automatically
-  falls back to `"off"` and reports `os_sandbox: False` with the fallback reason in
-  `permission_policy()`. `delegate` mode is never wrapped.
+- **Configuration, fallback, and fail-closed**: `os_sandbox` defaults to `"seatbelt"` on macOS
+  and may be set to `"off"`. On non-macOS hosts or when `/usr/bin/sandbox-exec` is absent, Hub
+  falls back to `"off"` and reports `enforced: False`, `os_sandbox: False` in
+  `permission_policy()`, explicitly noting that write restrictions are not enforced and the
+  process can still write to the original repository via absolute paths. Once Seatbelt is
+  active, any failure in private `TMPDIR` preparation, SBPL profile generation, or
+  `sandbox-exec` launch fails the task closed with `SANDBOX_UNAVAILABLE` (never falling back to
+  unsandboxed execution). `delegate` mode is never wrapped.
 - **Policy structure**: `(version 1) (allow default) (deny file-write* (subpath "/"))` — reads
   and network remain allowed (required for `agy` model calls), while all filesystem writes are
-  denied by default except the minimal allowlist below.
+  denied by default except the minimal allowlist below. All allow and deny paths include both
+  canonical and normalized forms together with macOS `/private` prefix aliases (`/tmp`, `/var`,
+  `/etc`).
 - **Final writable allowlist & reasons** (empirically verified with `agy` 1.5.27 on macOS):
   - **Workspace `W`** (`edit_worktree` only; **denied** in `read_only` mode): allows editing
     project files inside the assigned worktree.
-  - **Per-task `TMPDIR`** (`<DARWIN_USER_TEMP_DIR>/agent-hub-antigravity/<hash>`, `0o700`,
-    cleaned up on exit and exported via `TMPDIR`): allows `python tempfile`, compilers, and
-    CLI scratch files without opening global `/tmp`.
+  - **Per-task `TMPDIR`**: exclusively created via `tempfile.mkdtemp` under a verified private
+    parent directory (`<DARWIN_USER_TEMP_DIR>/agent-hub-antigravity`, `0o700`, owned by the
+    current user, non-symlink) and exported via `TMPDIR`. Before cleanup, Hub verifies via
+    `lstat` that the path is still a non-symlink directory with the same `(st_dev, st_ino)` as
+    created; otherwise deletion is skipped.
   - **Devices** (`/dev/null`, `/dev/ptmx`, `/dev/tty*`, `/dev/fd`): required for standard shell
     redirection, PTY allocation by `agy`'s shell tool, and file-descriptor pipes.
-  - **`~/.gemini/antigravity-cli`**: empirically required by `agy` to persist its local
-    summary store (`jetbox_summaries_proto.pb.*.tmp` / SQLite summary DB); without it `agy`
-    logs `operation not permitted` / `readonly database` errors.
+  - **`~/.gemini/antigravity-cli`**: **not allowed** (zero writable paths). Empirical testing
+    with `agy` 1.5.27 confirmed that both `read_only` and `edit_worktree` turns (including tool
+    calls and `git commit`) complete cleanly with exit code 0 when `~/.gemini/antigravity-cli`
+    is completely read-only (all writes to logs, crashes, conversations, brain, cache, and
+    summary stores are non-fatal). Denying it completely prevents cross-task persistence and
+    protects `settings.json` and `bin/agentapi`.
   - **Task git metadata & objects** (`edit_worktree` only):
     - `<common>/worktrees/<name>` (worktree gitdir): index, `HEAD`, `COMMIT_EDITMSG`, `logs/HEAD`.
     - `<common>/objects`: writing loose objects during `git add` / `git commit`.
@@ -135,4 +146,7 @@ Because `agy --sandbox` does not block writes outside the workspace or to `.git/
     `<common>/logs/refs/heads`, `<workspace>/.git`, and worktree-local `config`,
     `config.worktree`, `commondir`, and `gitdir`. The task's own branch ref/reflog literals are
     re-allowed **after** the `refs/heads` deny.
-  - Sensitive read denials: `(deny file-read* ...)` on `~/.ssh`, `~/.aws`, and `~/.gnupg`.
+  - Sensitive read denials: `(deny file-read* ...)` on `~/.ssh`, `~/.aws`, and `~/.gnupg`,
+    denying both the original path and any symlink `realpath` target (plus `/private` aliases).
+- **Known limitations (已知限制)**:
+  - 共享 `<common>/objects` 可写，可能被删除或替换已有对象，计划由独立克隆/任务私有对象库解决。

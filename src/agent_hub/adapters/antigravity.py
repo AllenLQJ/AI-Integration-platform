@@ -5,10 +5,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from . import base as adapter_base
 from .base import CLI
 from ..models import HubError
 from ..seatbelt import (
     build_seatbelt_profile,
+    create_task_tmpdir,
     resolve_git_context,
     seatbelt_available,
     seatbelt_unavailable_reason,
@@ -104,40 +106,36 @@ class Antigravity(CLI):
         reason = seatbelt_unavailable_reason() or 'unavailable'
         return f'os_sandbox=seatbelt unavailable ({reason}); fell back to off'
 
-    def _task_tmpdir(self, task, *, create=False):
+    def _task_tmpdir(self, task):
         existing = task.get('_sandbox_tmpdir')
         if existing:
-            path = Path(existing)
-            if create:
-                path.mkdir(parents=True, exist_ok=True, mode=0o700)
-                try:
-                    path.chmod(0o700)
-                except OSError:
-                    pass
-            return path
+            return Path(existing)
         task_id = task.get('id')
         if task_id:
             key = f"{task.get('mode', '')}\0{task_id}"
         else:
             key = f"{task.get('mode', '')}\0{Path(task['workspace']).resolve()}"
-        return task_tmpdir_path('agent-hub-antigravity', key, create=create)
+        return task_tmpdir_path('agent-hub-antigravity', key, create=False)
 
     def _seatbelt_profile(self, task, tmpdir):
         mode = task['mode']
         workspace_writable = mode == 'edit_worktree'
-        git_context = resolve_git_context(
-            task['workspace'],
-            gitdir=task.get('workspace_gitdir'),
-            commondir=task.get('workspace_commondir'),
-            branch=task.get('workspace_branch'),
-        )
-        return build_seatbelt_profile(
-            workspace=task['workspace'],
-            tmpdir=tmpdir,
-            workspace_writable=workspace_writable,
-            extra_write_subpaths=(Path.home() / '.gemini' / 'antigravity-cli',),
-            git_context=git_context,
-        )
+        try:
+            git_context = resolve_git_context(
+                task['workspace'],
+                gitdir=task.get('workspace_gitdir'),
+                commondir=task.get('workspace_commondir'),
+                branch=task.get('workspace_branch'),
+            )
+            return build_seatbelt_profile(
+                workspace=task['workspace'],
+                tmpdir=tmpdir,
+                workspace_writable=workspace_writable,
+                extra_write_subpaths=(),
+                git_context=git_context,
+            )
+        except (HubError, OSError, ValueError) as error:
+            raise HubError('SANDBOX_UNAVAILABLE', f'Seatbelt profile generation failed: {error}') from None
 
     def permission_policy(self, mode):
         if mode == 'delegate':
@@ -164,22 +162,24 @@ class Antigravity(CLI):
                     'workspace': 'original',
                     'scope_note': (
                         'read_only runs in a disposable git worktree (or copy) wrapped in '
-                        'macOS Seatbelt (sandbox-exec) with workspace writes denied; only '
-                        'per-task TMPDIR, required devices, and ~/.gemini/antigravity-cli '
-                        'are writable, and ~/.ssh, ~/.aws, ~/.gnupg reads are denied'
+                        'macOS Seatbelt (sandbox-exec) with workspace and ~/.gemini/antigravity-cli '
+                        'writes denied; only per-task TMPDIR and required devices are writable, '
+                        'and ~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied'
                     ),
                 }
             return {
-                'enforced_by': 'antigravity_disposable_worktree',
-                'enforced': True,
+                'enforced_by': 'antigravity_disposable_worktree_without_os_sandbox',
+                'enforced': False,
                 'allows_file_read': True,
-                'allows_write': False,
+                'allows_write': True,
                 'allows_commands': True,
                 'os_sandbox': False,
                 'workspace': 'original',
                 'scope_note': (
                     'read_only runs in a disposable git worktree (or copy) with '
-                    '--dangerously-skip-permissions; the original directory is not modified ('
+                    '--dangerously-skip-permissions without OS sandbox; write restrictions '
+                    'are NOT enforced and the process can still write to the original '
+                    'repository or other paths via absolute paths ('
                     + self._seatbelt_disabled_reason() + ')'
                 ),
             }
@@ -195,22 +195,24 @@ class Antigravity(CLI):
                 'scope_note': (
                     'edit_worktree runs in a Hub git worktree wrapped in macOS Seatbelt '
                     '(sandbox-exec): writes are restricted to the worktree, per-task TMPDIR, '
-                    'required devices, ~/.gemini/antigravity-cli, and task branch git '
-                    'metadata/objects; .git config/hooks/info/other branches and ~/.ssh, '
-                    '~/.aws, ~/.gnupg reads are denied'
+                    'required devices, and task branch git metadata/objects; '
+                    '~/.gemini/antigravity-cli, .git config/hooks/info/other branches, and '
+                    '~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied'
                 ),
             }
         return {
             'enforced_by': 'antigravity_worktree_without_os_sandbox',
-            'enforced': True,
+            'enforced': False,
             'allows_file_read': True,
             'allows_write': True,
             'allows_commands': True,
             'os_sandbox': False,
             'workspace': 'git_worktree',
             'scope_note': (
-                'edit_worktree uses Hub git worktree + --dangerously-skip-permissions '
-                'without OS sandbox (' + self._seatbelt_disabled_reason() + ')'
+                'edit_worktree runs in a Hub git worktree with --dangerously-skip-permissions '
+                'without OS sandbox; write scope restrictions are NOT enforced and the process '
+                'can still write to the original repository or other paths via absolute paths ('
+                + self._seatbelt_disabled_reason() + ')'
             ),
         }
 
@@ -238,8 +240,10 @@ class Antigravity(CLI):
         if task.get('resume_session'):
             args += ['--conversation', task['resume_session']]
         if mode in {'read_only', 'edit_worktree'} and self.seatbelt_active():
-            tmpdir = self._task_tmpdir(task, create=False)
-            profile = self._seatbelt_profile(task, tmpdir)
+            profile = task.get('_sandbox_profile')
+            if profile is None:
+                tmpdir = self._task_tmpdir(task)
+                profile = self._seatbelt_profile(task, tmpdir)
             return wrap_command(args, profile)
         return args
 
@@ -287,20 +291,42 @@ class Antigravity(CLI):
     def _run_with_seatbelt_tmpdir(self, task, cancel, event):
         if not self.seatbelt_active():
             return CLI.run(self, task, cancel, event)
-        tmpdir = self._task_tmpdir(task, create=True)
+        resolved = self.resolve_executable()
+        if not adapter_base.executable_available(resolved):
+            raise self.unavailable(resolved, 'not found')
+        managed_tmpdir = create_task_tmpdir('agent-hub-antigravity')
         try:
-            env = dict(self.env, TMPDIR=str(tmpdir))
+            profile = self._seatbelt_profile(task, managed_tmpdir.path)
+            env = dict(self.env, TMPDIR=str(managed_tmpdir.path))
             isolated = Antigravity(
-                self.resolve_executable(),
+                resolved,
                 env,
                 self.args,
                 model=self.model,
                 os_sandbox=self.os_sandbox,
             )
-            run_task = dict(task, _sandbox_tmpdir=str(tmpdir))
-            return CLI.run(isolated, run_task, cancel, event)
+            run_task = dict(
+                task,
+                _sandbox_tmpdir=str(managed_tmpdir.path),
+                _sandbox_profile=profile,
+            )
+            try:
+                return CLI.run(isolated, run_task, cancel, event)
+            except HubError as error:
+                if error.code == 'AGENT_UNAVAILABLE' and adapter_base.executable_available(resolved):
+                    raise HubError(
+                        'SANDBOX_UNAVAILABLE',
+                        f'Seatbelt sandbox-exec launch failed: {error}',
+                    ) from None
+                if error.code == 'CLI_FAILED' and 'sandbox-exec:' in str(error):
+                    raise HubError(
+                        'SANDBOX_UNAVAILABLE',
+                        f'Seatbelt sandbox-exec failed: {error}',
+                        error.details,
+                    ) from None
+                raise
         finally:
-            shutil.rmtree(tmpdir, ignore_errors=True)
+            managed_tmpdir.cleanup()
 
     def run(self, task, cancel, event):
         mode = task.get('mode')

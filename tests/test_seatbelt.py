@@ -1,4 +1,6 @@
 import os
+import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -8,6 +10,8 @@ from agent_hub.models import HubError
 from agent_hub.seatbelt import (
     SANDBOX_EXEC,
     build_seatbelt_profile,
+    cleanup_task_tmpdir,
+    create_task_tmpdir,
     resolve_git_context,
     seatbelt_available,
     seatbelt_unavailable_reason,
@@ -167,6 +171,91 @@ class SeatbeltProfileTests(unittest.TestCase):
             self.assertTrue(p1.is_dir())
             self.assertTrue(p2.is_dir())
             self.assertNotEqual(p1, p2)
+
+    def test_sensitive_dir_symlinks_deny_both_original_and_realpath_and_private_aliases(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            home = root / 'home'
+            vault = root / 'vault'
+            home.mkdir()
+            (vault / 'ssh_real').mkdir(parents=True)
+            (vault / 'aws_real').mkdir(parents=True)
+            (vault / 'gnupg_real').mkdir(parents=True)
+            os.symlink(vault / 'ssh_real', home / '.ssh')
+            os.symlink(vault / 'aws_real', home / '.aws')
+            os.symlink(vault / 'gnupg_real', home / '.gnupg')
+
+            profile = build_seatbelt_profile(
+                workspace='/tmp/ws-link-check',
+                tmpdir='/tmp/tmp-link-check',
+                workspace_writable=True,
+                home_dir=home,
+            )
+
+        # Both /tmp and /private/tmp variants must appear for allowed paths.
+        self.assertIn('(subpath "/tmp/ws-link-check")', profile)
+        self.assertIn('(subpath "/private/tmp/ws-link-check")', profile)
+        self.assertIn('(subpath "/tmp/tmp-link-check")', profile)
+        self.assertIn('(subpath "/private/tmp/tmp-link-check")', profile)
+
+        # Both original ~/.ssh (~/.aws, ~/.gnupg) and symlink realpath targets must be denied.
+        for name, target in (
+            ('.ssh', vault / 'ssh_real'),
+            ('.aws', vault / 'aws_real'),
+            ('.gnupg', vault / 'gnupg_real'),
+        ):
+            self.assertIn(f'(subpath "{home / name}")', profile)
+            self.assertIn(f'(subpath "{target}")', profile)
+
+    def test_create_task_tmpdir_rejects_symlink_parent_and_enforces_0700(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            victim = root / 'victim'
+            victim.mkdir()
+            (victim / 'keep.txt').write_text('precious\n', encoding='utf-8')
+            # Pre-plant a symlink as the namespace parent directory.
+            os.symlink(victim, root / 'agent-hub-antigravity')
+
+            with self.assertRaises(HubError) as caught:
+                create_task_tmpdir('agent-hub-antigravity', base_dir=root)
+            self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
+            self.assertTrue((victim / 'keep.txt').is_file())
+
+    def test_create_and_cleanup_task_tmpdir_exclusive_and_symlink_safe(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            managed = create_task_tmpdir('agent-hub-antigravity', base_dir=root)
+            parent = root / 'agent-hub-antigravity'
+            self.assertEqual(stat.S_IMODE(os.lstat(parent).st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE(os.lstat(managed.path).st_mode), 0o700)
+            self.assertTrue(managed.path.is_dir())
+
+            # Normal cleanup deletes the exact directory.
+            self.assertTrue(managed.cleanup())
+            self.assertFalse(managed.path.exists())
+
+            # If path is swapped for a symlink pointing at a victim dir before cleanup,
+            # cleanup must refuse to delete the symlink or its target.
+            managed2 = create_task_tmpdir('agent-hub-antigravity', base_dir=root)
+            victim = root / 'victim'
+            victim.mkdir()
+            (victim / 'secret.txt').write_text('do-not-delete\n', encoding='utf-8')
+            shutil.rmtree(managed2.path)
+            os.symlink(victim, managed2.path)
+
+            self.assertFalse(cleanup_task_tmpdir(managed2))
+            self.assertTrue(managed2.path.is_symlink())
+            self.assertTrue((victim / 'secret.txt').is_file())
+            os.unlink(managed2.path)
+
+            # If path is replaced by a different real directory (different inode),
+            # cleanup must refuse to delete it.
+            managed3 = create_task_tmpdir('agent-hub-antigravity', base_dir=root)
+            shutil.rmtree(managed3.path)
+            managed3.path.mkdir(mode=0o700)
+            (managed3.path / 'new.txt').write_text('keep\n', encoding='utf-8')
+            self.assertFalse(managed3.cleanup())
+            self.assertTrue((managed3.path / 'new.txt').is_file())
 
 
 if __name__ == '__main__':

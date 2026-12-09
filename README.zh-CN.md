@@ -233,8 +233,8 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 | Claude | text_only | 无工具，仅文字分析 |
 | Claude | read_only | 仅 Read/Glob/Grep，无写入、命令或 MCP 工具 |
 | Claude | edit_worktree | 独立 worktree，Read/Glob/Grep/Edit/Write，无命令；不是 OS 沙箱 |
-| Antigravity | read_only | 一次性临时 worktree（或目录副本）+ macOS Seatbelt（`sandbox-exec`，默认 `os_sandbox="seatbelt"`），工作区也只读且禁止读取 `~/.ssh`/`~/.aws`/`~/.gnupg`；非 macOS 或 `os_sandbox="off"` 时回退为无 OS 沙箱 |
-| Antigravity | edit_worktree | Hub 独立 Git worktree + macOS Seatbelt（`sandbox-exec`，写默认拒绝，仅放行工作区、每任务 `TMPDIR`、必要设备、`~/.gemini/antigravity-cli` 及本任务分支 git 元数据/对象；拒绝 `.git` 的 `config`/`hooks`/`info`/其他分支及 `~/.ssh`/`~/.aws`/`~/.gnupg` 读取）；非 macOS 或 `os_sandbox="off"` 时回退为无 OS 沙箱 |
+| Antigravity | read_only | 一次性临时 worktree（或目录副本）+ macOS Seatbelt（`sandbox-exec`，默认 `os_sandbox="seatbelt"`），禁止写工作区与 `~/.gemini/antigravity-cli` 及读取 `~/.ssh`/`~/.aws`/`~/.gnupg`；无 OS 沙箱时（非 macOS 或 `os_sandbox="off"`）写限制不强制，仍可通过绝对路径写原仓库 |
+| Antigravity | edit_worktree | Hub 独立 Git worktree + macOS Seatbelt（`sandbox-exec`，写默认拒绝，仅放行工作区、每任务 `TMPDIR`、必要设备及本任务分支 git 元数据/对象；拒绝 `~/.gemini/antigravity-cli`、`.git` 的 `config`/`hooks`/`info`/其他分支及 `~/.ssh`/`~/.aws`/`~/.gnupg` 读取）；无 OS 沙箱时（非 macOS 或 `os_sandbox="off"`）写边界不强制 |
 | Antigravity | delegate | 纯文本 `-p` 输出；不强制工具权限（不包装 Seatbelt） |
 | Codex | read_only | Codex 只读沙箱 |
 | Codex | edit_worktree | Codex workspace-write 沙箱与独立 worktree |
