@@ -6,16 +6,25 @@ from ..models import HubError
 
 class Codex(CLI):
     def permission_policy(self, mode):
+        if mode == 'edit_worktree' and self.sandbox_mode == 'danger-full-access':
+            return {'enforced_by': 'none', 'enforced': False,
+                    'allows_file_read': True, 'allows_write': True,
+                    'allows_commands': True, 'os_sandbox': False,
+                    'workspace': 'git_worktree',
+                    'scope_note': '无沙箱：执行器拥有与用户终端相同的权限，仅用于可信代码'}
         return {'enforced_by': 'codex_sandbox', 'enforced': True,
                 'allows_file_read': True, 'allows_write': mode == 'edit_worktree',
                 'allows_commands': True, 'os_sandbox': True,
                 'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
                 'scope_note': '由 Codex 沙箱执行；写入按沙箱允许目录控制'}
 
-    def __init__(self, executable, env=None, windows_sandbox='mxc', model=None, reasoning_effort=None):
+    def __init__(self, executable, env=None, windows_sandbox='mxc', model=None, reasoning_effort=None,
+                 sandbox_mode='workspace-write'):
         super().__init__(executable, env)
         if windows_sandbox not in {'mxc', 'elevated', 'unelevated'}:
             raise ValueError('unsupported Windows sandbox')
+        if not isinstance(sandbox_mode, str) or sandbox_mode not in {'workspace-write', 'danger-full-access'}:
+            raise HubError('INVALID_CONFIG', 'Codex sandbox_mode 必须为 workspace-write 或 danger-full-access')
         if model is not None:
             if (not isinstance(model, str) or not model or model != model.strip()
                     or model.startswith('-')
@@ -29,6 +38,7 @@ class Codex(CLI):
         self.windows_sandbox = windows_sandbox
         self.model = model
         self.reasoning_effort = reasoning_effort
+        self.sandbox_mode = sandbox_mode
 
     def diagnose(self):
         result = super().diagnose()
@@ -42,7 +52,7 @@ class Codex(CLI):
         args = [self.executable, 'exec']
         if task.get('resume_session'):
             args += ['resume']
-        policy = 'read-only' if task['mode'] == 'read_only' else 'workspace-write'
+        policy = 'read-only' if task['mode'] == 'read_only' else self.sandbox_mode
         args += ['--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--json',
                  '-c', 'sandbox_mode=' + json.dumps(policy), '-c', 'approval_policy="never"',
                  '-c', 'features.apps=false']

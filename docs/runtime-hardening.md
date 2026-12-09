@@ -204,3 +204,33 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
 - **Backends**: `WorktreeBackend` preserves existing git worktree behavior unchanged;
   `CloneBackend` is registered as an explicit fail-closed placeholder until the clone
   isolation stages land.
+
+## Unsandboxed Executor Mode (无沙箱模式)
+
+For single-user local setups working exclusively on your own trusted code, each coding
+executor can opt out of its OS sandbox without losing command execution. Defaults remain
+sandboxed when omitted (`workspace-write` / `enabled` / `seatbelt`).
+
+One-line config per executor in `~/.agent-hub/config.json` (see `config.example.json` for
+the full default agent blocks):
+
+- **Codex (`codex` / `kind: "codex"`)**: `"sandbox_mode": "danger-full-access"`
+  - Default: `"workspace-write"`. Allowed values: `"workspace-write"` or
+    `"danger-full-access"` (any other value fails closed with `INVALID_CONFIG`).
+  - Takes effect in `edit_worktree` only; `read_only` tasks **always** pass
+    `sandbox_mode="read-only"` regardless of config.
+- **Cursor (`grok_build` / `kind: "grok_build"`)**: `"sandbox": "disabled"`
+  - Default: `"enabled"`. Allowed values: `"enabled"` or `"disabled"`.
+  - In `edit_worktree`, passes `--sandbox disabled --force`, grants `Shell(*)` in the
+    isolated `cli-config.json`, skips the `extensions.worktreeConfig` check, and keeps
+    `Mcp(*:*)` / `WebFetch(*)` denied. In `read_only`, behavior is unchanged (`--mode ask`,
+    no `--force`, `Shell(*)` and `Write(*)` remain denied).
+- **Antigravity (`antigravity` / `kind: "antigravity"`)**: `"os_sandbox": "off"`
+  - Default: `"seatbelt"`. Disables macOS `sandbox-exec` wrapping; `permission_policy()`
+    reports `os_sandbox: False` and `enforced: False`.
+
+**Risk & residual safeguards (含义与风险)**:
+
+- 无沙箱模式下，执行器拥有与当前用户终端相同的权限（可通过绝对路径读写工作区外文件），**仅用于可信代码**，切勿对不受信任仓库启用。
+- 各适配器的 `permission_policy()` 如实报告 `os_sandbox: False`、`enforced: False`（Codex / Cursor 在 `edit_worktree` 无沙箱时 `enforced_by: "none"`）。
+- **兜底机制仍在**：总控审核提交 SHA 与 diff 后才合并，且 Hub 的 `ref_integrity` 分支引用完整性校验仍会对越界修改分支引用触发 `merge_blocked=true` 与工作区隔离。

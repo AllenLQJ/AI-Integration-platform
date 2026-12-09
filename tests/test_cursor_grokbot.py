@@ -323,38 +323,85 @@ class GrokBuildTests(unittest.TestCase):
             self.assertIn('Shell(*)', permissions['deny'])
             self.assertIn(f'Write({wt}/**)', permissions['allow'])
 
-    def test_edit_worktree_sandbox_disabled_and_read_only_still_deny_shell(self):
+    def test_read_only_still_denies_shell_for_enabled_and_disabled(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             wt, git_common_dir = self._make_git_worktree(root)
-            cases = [
-                ('edit_worktree', 'disabled'),
-                ('read_only', 'enabled'),
-                ('read_only', 'disabled'),
-            ]
-            for mode, sandbox in cases:
-                with self.subTest(mode=mode, sandbox=sandbox):
-                    task = dict(workspace=str(wt), log_dir=str(root / f'data/logs/{mode}-{sandbox}'),
-                                mode=mode, prompt='inspect')
+            for sandbox in ('enabled', 'disabled'):
+                with self.subTest(sandbox=sandbox):
+                    task = dict(workspace=str(wt), log_dir=str(root / f'data/logs/ro-{sandbox}'),
+                                mode='read_only', prompt='inspect')
                     c = GrokBuild('unused', sandbox=sandbox)
                     with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
                         c.run(task, threading.Event(), lambda *args: None)
                     cfg_dir = Path(run.call_args.args[0].env['CURSOR_CONFIG_DIR'])
                     permissions = json.loads((cfg_dir / 'cli-config.json').read_text())['permissions']
                     self.assertIn('Shell(*)', permissions['deny'])
+                    self.assertIn('Write(*)', permissions['deny'])
                     self.assertIn('Mcp(*:*)', permissions['deny'])
                     self.assertIn('WebFetch(*)', permissions['deny'])
                     self.assertNotIn(f'Write({git_common_dir}/**)', permissions['allow'])
                     args = c.command(task)
-                    self.assertNotIn('--add-dir', args)
-                    if mode == 'read_only':
-                        self.assertIn('Write(*)', permissions['deny'])
-                        self.assertIn('--mode', args)
-                        self.assertIn('ask', args)
+                    self.assertIn('--mode', args)
+                    self.assertIn('ask', args)
+                    for flag in ('--add-dir', '--force', '--yolo', '--approve-mcps'):
+                        self.assertNotIn(flag, args)
+
+    def test_edit_worktree_sandbox_disabled_allows_shell_and_skips_worktree_config_check(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = (root / 'wt').resolve()
+            wt.mkdir()
+            task = dict(workspace=str(wt), log_dir=str(root / 'data/logs/edit-disabled'),
+                        mode='edit_worktree', prompt='run tests')
+            c = GrokBuild('unused', sandbox='disabled')
+            with patch.object(GrokBuild, '_worktree_config_enabled', side_effect=AssertionError('must not be called')) as wtc, \
+                 patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                c.run(task, threading.Event(), lambda *args: None)
+            wtc.assert_not_called()
+            isolated = run.call_args.args[0]
+            self.assertNotIn('TMPDIR', isolated.env)
+            cfg_dir = Path(isolated.env['CURSOR_CONFIG_DIR'])
+            permissions = json.loads((cfg_dir / 'cli-config.json').read_text())['permissions']
+            self.assertEqual(permissions['allow'], [f'Read({wt}/**)', f'Write({wt}/**)', 'Shell(*)'])
+            self.assertEqual(permissions['deny'], ['Mcp(*:*)', 'WebFetch(*)'])
+            self.assertNotIn('Shell(*)', permissions['deny'])
+            args = isolated.command(task)
+            self.assertEqual(args[args.index('--sandbox') + 1], 'disabled')
+            self.assertIn('--force', args)
+            for flag in ('--mode', 'ask', '--add-dir', '--approve-mcps'):
+                self.assertNotIn(flag, args)
+
+    def test_sandbox_enabled_edit_worktree_behavior_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wt = (root / 'wt').resolve()
+            wt.mkdir()
+            user_temp = root / 'user-temp'
+            task = dict(workspace=str(wt), log_dir=str(root / 'data/logs/edit-enabled'),
+                        mode='edit_worktree', prompt='run tests')
+            c = GrokBuild('unused', sandbox='enabled')
+            with patch.object(GrokBuild, '_worktree_config_enabled', return_value=False) as wtc, \
+                 patch.object(GrokBuild, '_user_temp_dir', return_value=str(user_temp)), \
+                 patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                c.run(task, threading.Event(), lambda *args: None)
+            wtc.assert_called_once_with(wt)
+            isolated = run.call_args.args[0]
+            self.assertIn('TMPDIR', isolated.env)
+            cfg_dir = Path(isolated.env['CURSOR_CONFIG_DIR'])
+            permissions = json.loads((cfg_dir / 'cli-config.json').read_text())['permissions']
+            self.assertEqual(permissions['allow'], [f'Read({wt}/**)', f'Write({wt}/**)'])
+            self.assertEqual(permissions['deny'], ['Mcp(*:*)', 'WebFetch(*)'])
+            args = isolated.command(task)
+            self.assertEqual(args[args.index('--sandbox') + 1], 'enabled')
+            for flag in ('--mode', 'ask', '--force', '--yolo', '--approve-mcps'):
+                self.assertNotIn(flag, args)
 
     def test_permission_policy_reflects_mode_and_sandbox(self):
         enabled = GrokBuild('unused', sandbox='enabled')
         edit_enabled = enabled.permission_policy('edit_worktree')
+        self.assertEqual(edit_enabled['enforced_by'], 'grok_build_mode_and_permissions')
+        self.assertTrue(edit_enabled['enforced'])
         self.assertTrue(edit_enabled['allows_commands'])
         self.assertTrue(edit_enabled['allows_write'])
         self.assertTrue(edit_enabled['allows_file_read'])
@@ -366,15 +413,31 @@ class GrokBuildTests(unittest.TestCase):
         self.assertIn('config/hooks/info', edit_enabled['scope_note'])
 
         ro_enabled = enabled.permission_policy('read_only')
+        self.assertEqual(ro_enabled['enforced_by'], 'grok_build_mode_and_permissions')
+        self.assertTrue(ro_enabled['enforced'])
         self.assertFalse(ro_enabled['allows_commands'])
         self.assertFalse(ro_enabled['allows_write'])
         self.assertEqual(ro_enabled['workspace'], 'original')
 
         disabled = GrokBuild('unused', sandbox='disabled')
         edit_disabled = disabled.permission_policy('edit_worktree')
-        self.assertFalse(edit_disabled['allows_commands'])
+        self.assertEqual(edit_disabled['enforced_by'], 'none')
+        self.assertFalse(edit_disabled['enforced'])
+        self.assertTrue(edit_disabled['allows_commands'])
         self.assertTrue(edit_disabled['allows_write'])
-        self.assertFalse(disabled.permission_policy('read_only')['allows_commands'])
+        self.assertTrue(edit_disabled['allows_file_read'])
+        self.assertFalse(edit_disabled['os_sandbox'])
+        self.assertEqual(edit_disabled['workspace'], 'git_worktree')
+        self.assertIn('无沙箱', edit_disabled['scope_note'])
+        self.assertIn('可信代码', edit_disabled['scope_note'])
+
+        ro_disabled = disabled.permission_policy('read_only')
+        self.assertEqual(ro_disabled['enforced_by'], 'grok_build_mode_and_permissions')
+        self.assertTrue(ro_disabled['enforced'])
+        self.assertFalse(ro_disabled['allows_commands'])
+        self.assertFalse(ro_disabled['allows_write'])
+        self.assertFalse(ro_disabled['os_sandbox'])
+        self.assertEqual(ro_disabled['workspace'], 'original')
 
 
 class GrokBotTests(unittest.TestCase):

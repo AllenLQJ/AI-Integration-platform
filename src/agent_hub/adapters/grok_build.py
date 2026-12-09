@@ -29,6 +29,9 @@ class GrokBuild(CLI):
     def _allows_sandboxed_shell(self, mode):
         return mode == 'edit_worktree' and self.sandbox == 'enabled'
 
+    def _allows_unsandboxed_shell(self, mode):
+        return mode == 'edit_worktree' and self.sandbox == 'disabled'
+
     @staticmethod
     def _worktree_config_enabled(workspace):
         # Cursor's sandbox lets Shell write .git/worktrees/<name>/config.worktree, which git
@@ -68,6 +71,13 @@ class GrokBuild(CLI):
         return path
 
     def permission_policy(self, mode):
+        if self._allows_unsandboxed_shell(mode):
+            return {'enforced_by': 'none', 'enforced': False,
+                    'allows_file_read': True, 'allows_write': True,
+                    'allows_commands': True, 'os_sandbox': False,
+                    'workspace': 'git_worktree',
+                    'scope_note': ('无沙箱：允许工作区读写并自动批准 Shell 命令（--force，仍拒绝 MCP/WebFetch）；'
+                                   '执行器拥有与用户终端相同的权限，仅用于可信代码')}
         allows_commands = self._allows_sandboxed_shell(mode)
         if allows_commands:
             scope_note = ('可在 Seatbelt 沙箱内于工作区进行文件操作、运行命令并 git commit；Hub 不额外放行任何目录。'
@@ -91,6 +101,8 @@ class GrokBuild(CLI):
             args += ['--mode', 'ask']
         elif task['mode'] != 'edit_worktree':
             raise HubError('UNSUPPORTED_MODE', 'Grok Build 不支持此模式')
+        elif self._allows_unsandboxed_shell(task['mode']):
+            args += ['--force']
         if task.get('resume_session'):
             args += ['--resume', task['resume_session']]
         return args + ['--', task['prompt']]
@@ -112,9 +124,13 @@ class GrokBuild(CLI):
         root.chmod(0o700)
         allow = ['Read(' + str(workspace) + '/**)']
         deny = ['Mcp(*:*)', 'WebFetch(*)']
-        sandboxed_shell = (self._allows_sandboxed_shell(task['mode'])
+        unsandboxed_shell = self._allows_unsandboxed_shell(task['mode'])
+        sandboxed_shell = (not unsandboxed_shell
+                           and self._allows_sandboxed_shell(task['mode'])
                            and not self._worktree_config_enabled(workspace))
-        if sandboxed_shell:
+        if unsandboxed_shell:
+            allow += ['Write(' + str(workspace) + '/**)', 'Shell(*)']
+        elif sandboxed_shell:
             # Do not add Shell(*) to allow: Cursor CLI treats explicit Shell(*) allow
             # as bypassing Seatbelt writes; leaving Shell out of deny lets --sandbox enabled
             # execute sandboxed shell commands within the workspace without opening .git.

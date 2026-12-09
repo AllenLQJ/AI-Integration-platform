@@ -43,14 +43,16 @@
     "codex": {
       "executable": "codex",
       "model": "gpt-6.2-astra",
-      "reasoning_effort": "medium"
+      "reasoning_effort": "medium",
+      "sandbox_mode": "workspace-write"
     },
     "codex_sol": {
       "enabled": true,
       "kind": "codex",
       "executable": "codex",
       "model": "gpt-6.2-sol",
-      "reasoning_effort": "medium"
+      "reasoning_effort": "medium",
+      "sandbox_mode": "workspace-write"
     },
     "claude": {
       "executable": "claude"

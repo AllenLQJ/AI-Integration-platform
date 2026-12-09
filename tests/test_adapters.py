@@ -87,8 +87,55 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(configured[name].model, model)
                 self.assertEqual(configured[name].reasoning_effort, 'medium')
+                self.assertEqual(configured[name].sandbox_mode, 'workspace-write')
                 self.assertIn('model_reasoning_effort="medium"',
                               configured[name].command({'prompt': 'hi', 'mode': 'read_only'}))
+
+    def test_codex_sandbox_mode_option_validation_and_config(self):
+        from agent_hub.config import adapters as load_adapters
+        default = Codex('codex.exe')
+        self.assertEqual(default.sandbox_mode, 'workspace-write')
+        self.assertIn('sandbox_mode="workspace-write"',
+                      default.command({'prompt': 'hi', 'mode': 'edit_worktree'}))
+        self.assertIn('sandbox_mode="read-only"',
+                      default.command({'prompt': 'hi', 'mode': 'read_only'}))
+
+        full = Codex('codex.exe', sandbox_mode='danger-full-access')
+        self.assertEqual(full.sandbox_mode, 'danger-full-access')
+        edit_args = full.command({'prompt': 'hi', 'mode': 'edit_worktree'})
+        ro_args = full.command({'prompt': 'hi', 'mode': 'read_only'})
+        self.assertIn('sandbox_mode="danger-full-access"', edit_args)
+        self.assertIn('sandbox_mode="read-only"', ro_args)
+        self.assertNotIn('sandbox_mode="danger-full-access"', ro_args)
+
+        for bad in ('', 'read-only', 'off', 'disabled', None, 123, True):
+            with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                Codex('codex.exe', sandbox_mode=bad)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.json'
+            cfg.write_text(json.dumps({'agents': {
+                'codex': {'executable': 'codex'},
+                'codex_full': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'danger-full-access'},
+                'grok_build': {'executable': 'cursor-agent'},
+                'antigravity': {'executable': 'agy'},
+            }}), encoding='utf-8')
+            loaded = load_adapters(td)
+            self.assertEqual(loaded['codex'].sandbox_mode, 'workspace-write')
+            self.assertEqual(loaded['codex_full'].sandbox_mode, 'danger-full-access')
+            self.assertEqual(loaded['grok_build'].sandbox, 'enabled')
+            self.assertEqual(loaded['antigravity'].os_sandbox, 'seatbelt')
+
+            for bad_agents in (
+                {'codex': {'executable': 'codex', 'sandbox_mode': 'invalid'}},
+                {'codex': {'executable': 'codex', 'sandbox_mode': None}},
+                {'codex_bad': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'read-only'}},
+            ):
+                cfg.write_text(json.dumps({'agents': bad_agents}), encoding='utf-8')
+                with self.subTest(bad_agents=bad_agents), self.assertRaises(HubError) as caught:
+                    load_adapters(td)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
     def test_claude_tools_and_parse(self):
         with tempfile.TemporaryDirectory() as td:
             adapter = Claude('claude.exe')
