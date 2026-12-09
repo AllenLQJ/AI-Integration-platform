@@ -681,7 +681,14 @@ def run_clone_git(
     """Run git inside a clone workspace with safety overrides, identity check, and config overwrite."""
     if not args:
         raise HubError('INVALID_WORKSPACE', 'git 命令参数为空')
-    if not allow_prepare_ops and args[0] not in CLONE_ALLOWED_HUB_COMMANDS:
+    # hash-object is not a general allowlisted command. The only permitted form is the
+    # fixed rehash used after checkout; allow_prepare_ops cannot widen it, and config is
+    # always overwritten first so .gitattributes filter drivers have no command to run.
+    if args[0] == 'hash-object':
+        if not _is_fixed_hash_object_command(args):
+            raise HubError('INVALID_WORKSPACE', 'Hub 禁止在克隆工作区执行该 git hash-object 形式')
+        overwrite_config = True
+    elif not allow_prepare_ops and args[0] not in CLONE_ALLOWED_HUB_COMMANDS:
         raise HubError('INVALID_WORKSPACE', f'Hub 禁止在克隆工作区执行 git {args[0]}')
     if verify:
         verify_clone_identity(
@@ -835,6 +842,32 @@ def check_object_format(repo_cwd):
     return fmt
 
 
+def _checkout_rel_path_ok(name):
+    """True for a repo-relative path Hub may place after `--` (no option, no traversal)."""
+    if not isinstance(name, str) or not name or os.path.splitdrive(name)[0]:
+        return False
+    if os.name == 'nt' and '\\' in name:
+        return False
+    return all(part not in {'', '.', '..'} for part in name.split('/'))
+
+
+def _fixed_hash_object_argv(rel_path):
+    """`hash-object -t blob --path=<ls-tree path> -- <same path>`. No other options."""
+    return ('hash-object', '-t', 'blob', '--path=' + rel_path, '--', rel_path)
+
+
+def _is_fixed_hash_object_command(args):
+    if (len(args) != 6 or args[0] != 'hash-object' or args[1] != '-t'
+            or args[2] != 'blob' or args[4] != '--'):
+        return False
+    path_opt, rel = args[3], args[5]
+    prefix = '--path='
+    if (not isinstance(path_opt, str) or not isinstance(rel, str)
+            or not path_opt.startswith(prefix) or path_opt[len(prefix):] != rel):
+        return False
+    return _checkout_rel_path_ok(rel)
+
+
 def _read_checkout_object(repo_cwd, *args):
     """Read tree records or symlink blob contents without decoding Git's output."""
     result = subprocess.run(
@@ -847,15 +880,41 @@ def _read_checkout_object(repo_cwd, *args):
     return result.stdout
 
 
-def verify_checkout_complete(repo_cwd, workspace, baseline):
+def _rehash_checkout_blob(workspace, rel_path, oid, expected_commondir):
+    """Blob id of a checked-out regular file, using the repo's attributes (eol) and no filter driver.
+
+    `hash-object --path` applies the same clean conversion checkout used, so a 4-byte `a\\n`
+    blob that lands on disk as `a\\r\\n` still matches. Byte length is not a match.
+    """
+    argv = _fixed_hash_object_argv(rel_path)
+    if not _is_fixed_hash_object_command(argv):
+        raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线路径: {rel_path!r}')
+    result = run_clone_git(
+        workspace, *argv,
+        timeout=120, verify=False, overwrite_config=True, allow_prepare_ops=False,
+        expected_commondir=expected_commondir,
+    )
+    digest = result.stdout.strip().lower()
+    if result.returncode != 0 or _HEX_SHA_RE.fullmatch(digest) is None:
+        raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线文件: {rel_path!r}')
+    return digest == oid.decode('ascii').lower()
+
+
+def verify_checkout_complete(repo_cwd, workspace, baseline, *, expected_commondir=None):
     """Prove checkout really wrote the baseline tree (git can exit 0 after ENOSPC short writes).
 
-    Check the baseline's paths and blob sizes independently of the checkout index.
+    Re-hash each regular file from the baseline tree (`ls-tree -r -z`, raw path bytes).
+    Equal size is not acceptance: `eol=crlf` changes the worktree length, and a short
+    write can leave a prefix of that length while the index still looks clean.
     """
     workspace = Path(workspace)
+    # Whole-file overwrite first, so a poisoned clone config cannot define filter.*.clean/smudge
+    # for the status or hash-object calls below.
+    overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
     status = run_clone_git(
         workspace, 'status', '--porcelain', '--untracked-files=no',
-        timeout=120, verify=False, overwrite_config=False, allow_prepare_ops=True,
+        timeout=120, verify=False, overwrite_config=True, allow_prepare_ops=True,
+        expected_commondir=expected_commondir,
     )
     if status.returncode != 0:
         raise HubError('WORKSPACE_PREPARE_FAILED', '检出后核验工作区失败：' + status.stderr.strip()[:500])
@@ -865,7 +924,7 @@ def verify_checkout_complete(repo_cwd, workspace, baseline):
             '检出后工作区与基线不一致（可能磁盘已满导致写入不完整）',
             {'status': status.stdout.strip()[:500]},
         )
-    tree = _read_checkout_object(repo_cwd, 'ls-tree', '-r', '-l', '-z', baseline)
+    tree = _read_checkout_object(repo_cwd, 'ls-tree', '-r', '-z', baseline)
     entries = tree.split(b'\0')
     if entries.pop():
         raise HubError('WORKSPACE_PREPARE_FAILED', '检出后基线文件列表不完整')
@@ -878,11 +937,13 @@ def verify_checkout_complete(repo_cwd, workspace, baseline):
             name = os.fsdecode(raw_name)
         except UnicodeError as exc:
             raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线路径: {raw_name!r}') from exc
-        if (not sep or len(parts) != 4 or os.path.splitdrive(name)[0]
+        if (not sep or len(parts) != 3 or not _checkout_rel_path_ok(name)
                 or (os.name == 'nt' and b'\\' in raw_name)
                 or any(part in {b'', b'.', b'..'} for part in components)):
             raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线路径: {name!r}')
-        mode, kind, oid, size = parts
+        mode, kind, oid = parts
+        if (kind, mode) == (b'commit', b'160000'):
+            continue
         path = workspace / name
         try:
             for parent in reversed(path.parents[:len(components) - 1]):
@@ -891,14 +952,12 @@ def verify_checkout_complete(repo_cwd, workspace, baseline):
                         raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后基线目录类型不符: {name!r}')
                     checked_dirs.add(parent)
             info = path.lstat()
-            if (kind, mode, size) == (b'commit', b'160000', b'-'):
-                # A non-recursive checkout leaves a directory for each gitlink.
-                valid = stat.S_ISDIR(info.st_mode)
-            elif kind == b'blob' and size.isdigit() and mode in {b'100644', b'100755'}:
-                # ls-tree -l reports the object size (as cat-file -s would).
-                valid = (stat.S_ISREG(info.st_mode) and info.st_size == int(size)
-                         and bool(info.st_mode & stat.S_IXUSR) == (mode == b'100755'))
-            elif (kind, mode) == (b'blob', b'120000') and size.isdigit():
+            if kind == b'blob' and mode in {b'100644', b'100755'}:
+                # Size is intentionally not consulted: it neither accepts nor rejects.
+                valid = (stat.S_ISREG(info.st_mode)
+                         and bool(info.st_mode & stat.S_IXUSR) == (mode == b'100755')
+                         and _rehash_checkout_blob(workspace, name, oid, expected_commondir))
+            elif (kind, mode) == (b'blob', b'120000'):
                 valid = (stat.S_ISLNK(info.st_mode)
                          and os.fsencode(os.readlink(path))
                          == _read_checkout_object(repo_cwd, 'cat-file', 'blob', oid.decode('ascii')))
@@ -1010,14 +1069,14 @@ def prepare_clone_workspace(clones_root, task, on_event=None):
         )
         if checkout_res.returncode != 0:
             raise HubError('WORKSPACE_PREPARE_FAILED', '检出克隆工作区失败：' + checkout_res.stderr.strip()[:500])
-        verify_checkout_complete(cwd, partial, baseline)
-
+        # Remove origin before verification rewrites .git/config (that rewrite drops remotes).
         remote_res = run_clone_git(
             partial, 'remote', 'remove', 'origin',
             timeout=30, verify=False, overwrite_config=False, allow_prepare_ops=True,
         )
         if remote_res.returncode != 0:
             raise HubError('WORKSPACE_PREPARE_FAILED', '移除克隆 origin 失败：' + remote_res.stderr.strip()[:500])
+        verify_checkout_complete(cwd, partial, baseline, expected_commondir=expected_commondir)
 
         overwrite_clone_git_config(partial, expected_commondir=expected_commondir)
 

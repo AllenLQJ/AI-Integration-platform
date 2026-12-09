@@ -86,6 +86,26 @@ class CloneHelperTests(unittest.TestCase):
         self.assertIn('symlinks = true', mirrored)
         self.assertNotIn('bogus', mirrored)
 
+    def test_hash_object_rejects_every_form_except_fixed_rehash(self):
+        rejected = (
+            ('hash-object', '-w', '--path=a.txt', '--', 'a.txt'),
+            ('hash-object', '-t', 'blob', '--stdin'),
+            ('hash-object', '-t', 'blob', '--path=a.txt', '--', 'a.txt', '--no-filters'),
+            ('hash-object', '-t', 'blob', '--no-filters', '--path=a.txt', '--', 'a.txt'),
+            ('hash-object', '-t', 'blob', '--path=a.txt', '--', 'b.txt'),
+            ('hash-object', '-t', 'blob', '--path=../a.txt', '--', '../a.txt'),
+            ('hash-object', '-t', 'blob', '--path=/tmp/a.txt', '--', '/tmp/a.txt'),
+            ('hash-object', '-t', 'blob', '--path=a/../../b.txt', '--', 'a/../../b.txt'),
+            ('hash-object', '-t', 'blob', '--literally', '--path=a.txt', '--', 'a.txt'),
+        )
+        for args in rejected:
+            with self.subTest(args=args):
+                with self.assertRaises(HubError) as ctx:
+                    run_clone_git(
+                        'unused', *args, verify=False, overwrite_config=False, allow_prepare_ops=True,
+                    )
+                self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+
 
 class CloneBackendTests(unittest.TestCase):
     def setUp(self):
@@ -1319,6 +1339,105 @@ class CloneBackendTests(unittest.TestCase):
         self.assertEqual((target / 'empty').read_bytes(), b'')
         self.assertEqual(os.readlink(target / 'link'), 'a.txt')
         self.assertTrue((target / 'script').stat().st_mode & stat.S_IXUSR)
+
+    def _commit_crlf_tree(self):
+        git(self.repo, 'config', 'core.autocrlf', 'false')
+        (self.repo / '.gitattributes').write_bytes(b'* text eol=crlf\n')
+        (self.repo / 'dir').mkdir()
+        (self.repo / 'dir' / 'crlf.txt').write_bytes(b'a\nb\n')
+        git(self.repo, 'add', '.gitattributes', 'dir/crlf.txt')
+        git(self.repo, 'commit', '-m', 'eol crlf')
+        self.assertEqual(git(self.repo, 'cat-file', '-s', 'HEAD:dir/crlf.txt').strip(), b'4')
+        # Smudge the source worktree so Hub's dirty check sees CRLF, not a false modification.
+        from agent_hub.workspaces import run_safe_git
+        restored = run_safe_git(self.repo, 'checkout', 'HEAD', '--', '.', check=True)
+        self.assertEqual(restored.returncode, 0, restored.stderr)
+
+    def test_crlf_attributes_checkout_prepares_successfully(self):
+        self._commit_crlf_tree()
+        prepared = self._prepare_clone('crlf-ok')
+        target = Path(prepared['workspace'])
+        self.assertEqual((target / 'dir' / 'crlf.txt').read_bytes(), b'a\r\nb\r\n')
+        self.assertEqual((target / 'a.txt').read_bytes(), b'hello\r\n')
+        self.assertNotEqual((target / 'dir' / 'crlf.txt').stat().st_size, 4)
+
+    def test_crlf_same_length_prefix_is_rejected_and_retry_succeeds(self):
+        from agent_hub import isolation_clone
+        self._commit_crlf_tree()
+        original = isolation_clone.run_clone_git
+        task_id = 'crlf-trunc'
+
+        def truncate_after_checkout(workspace, *args, **kwargs):
+            if args[:1] == ('status',):
+                return subprocess.CompletedProcess(args, 0, '', '')
+            result = original(workspace, *args, **kwargs)
+            if args[:1] == ('checkout',):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                path = Path(workspace) / 'dir' / 'crlf.txt'
+                self.assertEqual(path.read_bytes(), b'a\r\nb\r\n')
+                path.write_bytes(b'a\r\nb')
+                self.assertEqual(path.stat().st_size, 4)
+            return result
+
+        with patch('agent_hub.isolation_clone.run_clone_git', side_effect=truncate_after_checkout):
+            with self.assertRaises(HubError) as ctx:
+                self._prepare_clone(task_id)
+        self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+        self.assertIn('crlf.txt', str(ctx.exception))
+        clones_root = self.data_dir / 'clones'
+        self.assertFalse((clones_root / task_id).exists())
+        self.assertFalse((clones_root / (task_id + '.partial')).exists())
+        self.assertIsNone(self._branch_sha('hub/' + task_id))
+        self.assertFalse(self._journal(task_id).exists())
+
+        prepared = self._prepare_clone(task_id)
+        self.assertEqual((Path(prepared['workspace']) / 'dir' / 'crlf.txt').read_bytes(), b'a\r\nb\r\n')
+
+    def test_gitattributes_filter_driver_does_not_run_during_prepare(self):
+        from agent_hub import isolation_clone
+        marker = self.root / 'filter-x-marker'
+        script = self.root / 'filter-x.sh'
+        script.write_text(f'#!/bin/sh\ntouch "{marker}"\ncat\n', encoding='utf-8')
+        script.chmod(0o755)
+        (self.repo / '.gitattributes').write_text('* filter=x\n', encoding='utf-8')
+        (self.repo / 'secret.txt').write_text('payload\n', encoding='utf-8')
+        git(self.repo, 'config', 'filter.x.clean', str(script))
+        git(self.repo, 'config', 'filter.x.smudge', str(script))
+        git(self.repo, 'add', '.gitattributes', 'secret.txt')
+        git(self.repo, 'commit', '-m', 'filter attrs')
+        marker.unlink(missing_ok=True)
+
+        # Control: the same attributes do execute the driver when the config still defines it.
+        subprocess.run(
+            ['git', '-C', str(self.repo), 'hash-object', '-t', 'blob', '--path=secret.txt', '--', 'secret.txt'],
+            check=True, capture_output=True,
+        )
+        self.assertTrue(marker.exists(), 'control: filter=x must be able to create the marker')
+        marker.unlink()
+
+        original = isolation_clone.run_clone_git
+
+        def poison_clone_config(workspace, *args, **kwargs):
+            result = original(workspace, *args, **kwargs)
+            if args[:1] == ('checkout',) and result.returncode == 0:
+                cfg = Path(workspace) / '.git' / 'config'
+                text = cfg.read_text(encoding='utf-8')
+                if not text.endswith('\n'):
+                    text += '\n'
+                text += (
+                    '[filter "x"]\n'
+                    f'\tclean = {script}\n'
+                    f'\tsmudge = {script}\n'
+                    f'\tprocess = {script}\n'
+                )
+                cfg.write_text(text, encoding='utf-8')
+            return result
+
+        with patch('agent_hub.isolation_clone.run_clone_git', side_effect=poison_clone_config):
+            prepared = self._prepare_clone('no-filter')
+        self.assertFalse(marker.exists())
+        self.assertEqual((Path(prepared['workspace']) / 'secret.txt').read_text(encoding='utf-8'), 'payload\n')
+        self.assertNotIn('filter', (Path(prepared['workspace']) / '.git' / 'config').read_text(encoding='utf-8').lower())
 
     # --- P1: submodule hardening only on clone calls --------------------------------------
 
