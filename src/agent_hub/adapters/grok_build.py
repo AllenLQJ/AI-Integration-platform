@@ -2,6 +2,7 @@
 import json
 import hashlib
 import os
+import subprocess
 from pathlib import Path
 from .base import CLI
 from ..models import HubError
@@ -21,21 +22,66 @@ class GrokBuild(CLI):
     def version_command(self):
         return [self.executable, *self.args, '--version']
 
+    def _allows_sandboxed_shell(self, mode):
+        return mode == 'edit_worktree' and self.sandbox == 'enabled'
+
+    @staticmethod
+    def _git_writable_dirs(workspace):
+        ws = Path(workspace).resolve()
+        if not ws.is_dir():
+            return []
+        try:
+            proc = subprocess.run(
+                ['git', '-C', str(ws), 'rev-parse', '--git-dir', '--git-common-dir'],
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if proc.returncode != 0:
+            return []
+        candidates = []
+        for line in proc.stdout.splitlines():
+            raw = line.strip()
+            if not raw:
+                continue
+            path = Path(raw)
+            resolved = (path if path.is_absolute() else ws / path).resolve()
+            if resolved == ws or resolved.is_relative_to(ws):
+                continue
+            if resolved not in candidates:
+                candidates.append(resolved)
+        minimal = []
+        for path in candidates:
+            if any(other != path and path.is_relative_to(other) for other in candidates):
+                continue
+            minimal.append(path)
+        return minimal
+
     def permission_policy(self, mode):
+        allows_commands = self._allows_sandboxed_shell(mode)
+        if allows_commands:
+            scope_note = ('CLI 沙箱内允许工作区文件操作与受限 Shell，并额外放行当前 worktree 的 git 目录以支持提交；'
+                          '禁止 MCP/WebFetch，不自动批准非沙箱命令')
+        elif self.sandbox == 'enabled':
+            scope_note = 'ask 只读模式与文件读取白名单；请求 CLI 沙箱；禁止写入/Shell/MCP/WebFetch，不自动批准工具'
+        else:
+            scope_note = '显式权限白名单模式，无 OS 沙箱；禁止 Shell/MCP/WebFetch，不自动批准工具'
         return {'enforced_by': 'grok_build_mode_and_permissions', 'enforced': True,
                 'allows_file_read': True, 'allows_write': mode == 'edit_worktree',
-                'allows_commands': False, 'os_sandbox': False,
+                'allows_commands': allows_commands, 'os_sandbox': False,
                 'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
-                'scope_note': ('ask 模式或文件权限白名单；请求 CLI 沙箱，实际边界需实测；不自动批准工具'
-                               if self.sandbox == 'enabled' else
-                               '显式权限白名单模式，无 OS 沙箱；禁止 Shell/MCP/WebFetch，不自动批准工具')}
+                'scope_note': scope_note}
 
     def command(self, task):
         args = [self.executable, *self.args, '--print', '--output-format', 'stream-json',
                 '--sandbox', self.sandbox, '--workspace', task['workspace'], '--trust']
         if task['mode'] == 'read_only':
             args += ['--mode', 'ask']
-        elif task['mode'] != 'edit_worktree':
+        elif task['mode'] == 'edit_worktree':
+            if self._allows_sandboxed_shell(task['mode']):
+                for git_dir in self._git_writable_dirs(task['workspace']):
+                    args += ['--add-dir', str(git_dir)]
+        else:
             raise HubError('UNSUPPORTED_MODE', 'Grok Build 不支持此模式')
         if task.get('resume_session'):
             args += ['--resume', task['resume_session']]
@@ -53,10 +99,19 @@ class GrokBuild(CLI):
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root.chmod(0o700)
         allow = ['Read(' + str(workspace) + '/**)']
-        deny = ['Shell(*)', 'Mcp(*:*)', 'WebFetch(*)']
-        if task['mode'] == 'edit_worktree':
+        deny = ['Mcp(*:*)', 'WebFetch(*)']
+        if self._allows_sandboxed_shell(task['mode']):
+            # Do not add Shell(*) to allow: Cursor CLI treats explicit Shell(*) allow
+            # as bypassing Seatbelt writes; leaving Shell out of deny lets --sandbox enabled
+            # execute sandboxed shell commands while rejecting unsandboxed ones.
             allow += ['Write(' + str(workspace) + '/**)']
+            for git_dir in self._git_writable_dirs(workspace):
+                allow += ['Read(' + str(git_dir) + '/**)', 'Write(' + str(git_dir) + '/**)']
+        elif task['mode'] == 'edit_worktree':
+            allow += ['Write(' + str(workspace) + '/**)']
+            deny.insert(0, 'Shell(*)')
         else:
+            deny.insert(0, 'Shell(*)')
             deny += ['Write(*)']
         for name, payload in [('cli-config.json', {'version': 1, 'editor': {'vimMode': False},
                               'permissions': {'allow': allow, 'deny': deny}}),
