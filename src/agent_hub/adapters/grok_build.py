@@ -27,8 +27,9 @@ class GrokBuild(CLI):
     def permission_policy(self, mode):
         allows_commands = self._allows_sandboxed_shell(mode)
         if allows_commands:
-            scope_note = ('可在 Seatbelt 沙箱内于工作区进行文件操作与运行受限命令；不能写 .git，不能 git commit，'
-                          '提交由 Hub/代跑执行器完成；禁止 MCP/WebFetch，不自动批准非沙箱命令')
+            scope_note = ('可在 Seatbelt 沙箱内于工作区进行文件操作、运行命令并 git commit；Hub 不额外放行任何目录，'
+                          'Cursor 内置沙箱拦截工作区外写入及 .git 的 config/hooks/info，但允许写 git 对象与分支引用，'
+                          '合并前须核对提交 SHA；禁止 MCP/WebFetch，不自动批准非沙箱命令')
         elif self.sandbox == 'enabled':
             scope_note = 'ask 只读模式与文件读取白名单；请求 CLI 沙箱；禁止写入/Shell/MCP/WebFetch，不自动批准工具'
         else:

@@ -200,7 +200,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 ## 执行器限制
 
-- Grok Build：read_only 使用 ask（禁止写入与 Shell）；edit_worktree 在 sandbox="enabled" 时放行工作区文件工具与 Seatbelt 沙箱内工作区 Shell，支持原生 resume，不可写 .git 且不能 git commit（提交由 Hub/代跑执行器完成）；sandbox="disabled" 仍禁止 Shell。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；禁止 MCP/WebFetch，不使用 --force/--yolo。已完成本机文件、沙箱内 Shell、续接、取消及超时探针，未独立审计完整跨平台 OS 沙箱。
+- Grok Build：read_only 使用 ask（禁止写入与 Shell）；edit_worktree 在 sandbox="enabled" 时放行工作区文件工具与 Seatbelt 沙箱内工作区 Shell，支持原生 resume。Hub 不额外放行目录；Cursor 内置沙箱允许任务 git commit，但拦截工作区外写入及 .git 的 config、hooks、info（git 对象与分支引用仍可写，合并前须核对提交 SHA）；sandbox="disabled" 仍禁止 Shell。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；禁止 MCP/WebFetch，不使用 --force/--yolo。已完成本机文件、沙箱内 Shell、续接、取消及超时探针，未独立审计完整跨平台 OS 沙箱。
 - Grok Bot：delegate，通过 Cursor BDK 公布的 session API 接收并回收任务；使用专用 Bot，cwd 不自动同步。续接、远端取消、期限中断和正常后台退出已实测；只有 interrupt 后独立确认回合停止，或本任务已自然完成并确认 idle，才报告 `remote_cancelled=true`，已发生操作不回滚。不确定派发或停止保留跨数据目录的私有锁，先人工核对再续发。
 
 - Codex：read_only 使用自身 read-only 沙箱；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。可通过可选字段 `model`（例如 `"gpt-6.2-astra"`）传入 `-m <model>`，也可使用 `"kind": "codex"` 配置多模型命名实例（如 `codex_sol`）。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
@@ -239,7 +239,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 | Codex | read_only | Codex 只读沙箱 |
 | Codex | edit_worktree | Codex workspace-write 沙箱与独立 worktree |
 | Muse | delegate | Hub 不强制只读；实际操作由 Muse 和客户端权限决定 |
-| Grok Build | read_only / edit_worktree | read_only：ask，无写入/Shell/MCP/WebFetch；edit_worktree（sandbox=enabled）：仅工作区可写与 Seatbelt 沙箱内 Shell（不可写 .git，不能 git commit），禁止 MCP/WebFetch/--force；sandbox=disabled 禁止 Shell |
+| Grok Build | read_only / edit_worktree | read_only：ask，无写入/Shell/MCP/WebFetch；edit_worktree（sandbox=enabled）：仅工作区可写与 Seatbelt 沙箱内 Shell 与 git commit（不可写 .git 的 config/hooks/info），禁止 MCP/WebFetch/--force；sandbox=disabled 禁止 Shell |
 | Grok Bot | delegate | 云端专用 Bot，Hub 不强制只读；取消尝试远端中断，停止状态以 remote_cancelled 为准 |
 
 list_agents 的 permissions 按模式说明 enforced_by、enforced、allows_write、allows_commands、os_sandbox 及作用范围；submit_task、get_task、get_result 也返回 permissions。enforced 表示声明的模式限制由执行器强制，而非所有执行器拥有同等隔离保障。Muse 的 allows_write/commands 表示可能发生，不能据此认为已获客户端授权。

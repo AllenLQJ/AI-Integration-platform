@@ -192,7 +192,8 @@ class GrokBuildTests(unittest.TestCase):
         self.assertEqual(edit_enabled['workspace'], 'git_worktree')
         self.assertIn('Seatbelt', edit_enabled['scope_note'])
         self.assertIn('.git', edit_enabled['scope_note'])
-        self.assertIn('不能 git commit', edit_enabled['scope_note'])
+        self.assertIn('git commit', edit_enabled['scope_note'])
+        self.assertIn('config/hooks/info', edit_enabled['scope_note'])
 
         ro_enabled = enabled.permission_policy('read_only')
         self.assertFalse(ro_enabled['allows_commands'])
