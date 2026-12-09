@@ -7,6 +7,14 @@ from pathlib import Path
 
 from .base import CLI
 from ..models import HubError
+from ..seatbelt import (
+    build_seatbelt_profile,
+    resolve_git_context,
+    seatbelt_available,
+    seatbelt_unavailable_reason,
+    task_tmpdir_path,
+    wrap_command,
+)
 from ..workspaces import run_safe_git
 
 
@@ -50,10 +58,15 @@ class Antigravity(CLI):
     # chat-style Hub tasks that already worked before the adapter existed.
     capabilities = ['read_only', 'edit_worktree', 'delegate']
 
-    def __init__(self, executable, env=None, args=None, *, model=None):
+    def __init__(self, executable, env=None, args=None, *, model=None, os_sandbox='seatbelt'):
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise HubError('INVALID_CONFIG', 'Antigravity model 必须为非空字符串')
+        if os_sandbox is None:
+            os_sandbox = 'seatbelt'
+        if not isinstance(os_sandbox, str) or os_sandbox not in {'seatbelt', 'off'}:
+            raise HubError('INVALID_CONFIG', 'Antigravity os_sandbox 必须为 seatbelt 或 off')
         self.model = model
+        self.os_sandbox = os_sandbox
         merged = dict(env or {})
         agy_env_path = os.environ.get('AGENT_HUB_AGY_ENV', str(Path.home() / '.agent-hub' / 'agy.env'))
         for key, value in _load_agy_env(agy_env_path).items():
@@ -82,6 +95,50 @@ class Antigravity(CLI):
             raise ValueError('Antigravity args must be a string list')
         self.args = list(args or [])
 
+    def seatbelt_active(self):
+        return self.os_sandbox == 'seatbelt' and seatbelt_available()
+
+    def _seatbelt_disabled_reason(self):
+        if self.os_sandbox == 'off':
+            return 'os_sandbox=off'
+        reason = seatbelt_unavailable_reason() or 'unavailable'
+        return f'os_sandbox=seatbelt unavailable ({reason}); fell back to off'
+
+    def _task_tmpdir(self, task, *, create=False):
+        existing = task.get('_sandbox_tmpdir')
+        if existing:
+            path = Path(existing)
+            if create:
+                path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                try:
+                    path.chmod(0o700)
+                except OSError:
+                    pass
+            return path
+        task_id = task.get('id')
+        if task_id:
+            key = f"{task.get('mode', '')}\0{task_id}"
+        else:
+            key = f"{task.get('mode', '')}\0{Path(task['workspace']).resolve()}"
+        return task_tmpdir_path('agent-hub-antigravity', key, create=create)
+
+    def _seatbelt_profile(self, task, tmpdir):
+        mode = task['mode']
+        workspace_writable = mode == 'edit_worktree'
+        git_context = resolve_git_context(
+            task['workspace'],
+            gitdir=task.get('workspace_gitdir'),
+            commondir=task.get('workspace_commondir'),
+            branch=task.get('workspace_branch'),
+        )
+        return build_seatbelt_profile(
+            workspace=task['workspace'],
+            tmpdir=tmpdir,
+            workspace_writable=workspace_writable,
+            extra_write_subpaths=(Path.home() / '.gemini' / 'antigravity-cli',),
+            git_context=git_context,
+        )
+
     def permission_policy(self, mode):
         if mode == 'delegate':
             return {
@@ -94,7 +151,24 @@ class Antigravity(CLI):
                 'workspace': 'original',
                 'scope_note': 'delegate print mode; Hub does not enforce tool permissions',
             }
+        active = self.seatbelt_active()
         if mode == 'read_only':
+            if active:
+                return {
+                    'enforced_by': 'antigravity_seatbelt_and_disposable_worktree',
+                    'enforced': True,
+                    'allows_file_read': True,
+                    'allows_write': False,
+                    'allows_commands': True,
+                    'os_sandbox': True,
+                    'workspace': 'original',
+                    'scope_note': (
+                        'read_only runs in a disposable git worktree (or copy) wrapped in '
+                        'macOS Seatbelt (sandbox-exec) with workspace writes denied; only '
+                        'per-task TMPDIR, required devices, and ~/.gemini/antigravity-cli '
+                        'are writable, and ~/.ssh, ~/.aws, ~/.gnupg reads are denied'
+                    ),
+                }
             return {
                 'enforced_by': 'antigravity_disposable_worktree',
                 'enforced': True,
@@ -105,18 +179,39 @@ class Antigravity(CLI):
                 'workspace': 'original',
                 'scope_note': (
                     'read_only runs in a disposable git worktree (or copy) with '
-                    '--dangerously-skip-permissions; the original directory is not modified'
+                    '--dangerously-skip-permissions; the original directory is not modified ('
+                    + self._seatbelt_disabled_reason() + ')'
+                ),
+            }
+        if active:
+            return {
+                'enforced_by': 'antigravity_seatbelt_and_worktree',
+                'enforced': True,
+                'allows_file_read': True,
+                'allows_write': True,
+                'allows_commands': True,
+                'os_sandbox': True,
+                'workspace': 'git_worktree',
+                'scope_note': (
+                    'edit_worktree runs in a Hub git worktree wrapped in macOS Seatbelt '
+                    '(sandbox-exec): writes are restricted to the worktree, per-task TMPDIR, '
+                    'required devices, ~/.gemini/antigravity-cli, and task branch git '
+                    'metadata/objects; .git config/hooks/info/other branches and ~/.ssh, '
+                    '~/.aws, ~/.gnupg reads are denied'
                 ),
             }
         return {
-            'enforced_by': 'antigravity_mode_and_sandbox',
+            'enforced_by': 'antigravity_worktree_without_os_sandbox',
             'enforced': True,
             'allows_file_read': True,
             'allows_write': True,
             'allows_commands': True,
             'os_sandbox': False,
             'workspace': 'git_worktree',
-            'scope_note': 'edit_worktree uses Hub git worktree + --dangerously-skip-permissions',
+            'scope_note': (
+                'edit_worktree uses Hub git worktree + --dangerously-skip-permissions '
+                'without OS sandbox (' + self._seatbelt_disabled_reason() + ')'
+            ),
         }
 
     def version_command(self):
@@ -142,6 +237,10 @@ class Antigravity(CLI):
         ]
         if task.get('resume_session'):
             args += ['--conversation', task['resume_session']]
+        if mode in {'read_only', 'edit_worktree'} and self.seatbelt_active():
+            tmpdir = self._task_tmpdir(task, create=False)
+            profile = self._seatbelt_profile(task, tmpdir)
+            return wrap_command(args, profile)
         return args
 
     def parse(self, output):
@@ -185,11 +284,36 @@ class Antigravity(CLI):
             shutil.rmtree(tmp, ignore_errors=True)
         return str(tmp), cleanup
 
-    def run(self, task, cancel, event):
-        if task.get('mode') != 'read_only':
-            return super().run(task, cancel, event)
-        workspace, cleanup = self._prepare_readonly_workspace(task['workspace'])
+    def _run_with_seatbelt_tmpdir(self, task, cancel, event):
+        if not self.seatbelt_active():
+            return CLI.run(self, task, cancel, event)
+        tmpdir = self._task_tmpdir(task, create=True)
         try:
-            return super().run(dict(task, workspace=workspace), cancel, event)
+            env = dict(self.env, TMPDIR=str(tmpdir))
+            isolated = Antigravity(
+                self.resolve_executable(),
+                env,
+                self.args,
+                model=self.model,
+                os_sandbox=self.os_sandbox,
+            )
+            run_task = dict(task, _sandbox_tmpdir=str(tmpdir))
+            return CLI.run(isolated, run_task, cancel, event)
         finally:
-            cleanup()
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
+    def run(self, task, cancel, event):
+        mode = task.get('mode')
+        if mode == 'delegate':
+            return super().run(task, cancel, event)
+        if mode == 'read_only':
+            workspace, cleanup = self._prepare_readonly_workspace(task['workspace'])
+            try:
+                ro_task = dict(task, workspace=workspace)
+                ro_task.pop('workspace_gitdir', None)
+                ro_task.pop('workspace_commondir', None)
+                ro_task.pop('workspace_branch', None)
+                return self._run_with_seatbelt_tmpdir(ro_task, cancel, event)
+            finally:
+                cleanup()
+        return self._run_with_seatbelt_tmpdir(task, cancel, event)

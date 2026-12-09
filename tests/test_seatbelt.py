@@ -1,0 +1,173 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from agent_hub.models import HubError
+from agent_hub.seatbelt import (
+    SANDBOX_EXEC,
+    build_seatbelt_profile,
+    resolve_git_context,
+    seatbelt_available,
+    seatbelt_unavailable_reason,
+    task_tmpdir_path,
+    wrap_command,
+)
+
+
+class SeatbeltProfileTests(unittest.TestCase):
+    def test_edit_worktree_profile_contains_allows_denies_and_correct_order(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / 'wt'
+            tmp = root / 'tmp'
+            common = root / 'repo' / '.git'
+            gitdir = common / 'worktrees' / 'wt'
+            home = root / 'home'
+            agy_dir = home / '.gemini' / 'antigravity-cli'
+
+            profile = build_seatbelt_profile(
+                workspace=ws,
+                tmpdir=tmp,
+                workspace_writable=True,
+                extra_write_subpaths=(agy_dir,),
+                git_context={
+                    'gitdir': str(gitdir),
+                    'commondir': str(common),
+                    'branch': 'hub/task-123',
+                },
+                home_dir=home,
+            )
+
+        self.assertIn('(version 1)', profile)
+        self.assertIn('(allow default)', profile)
+        self.assertIn('(deny file-write* (subpath "/"))', profile)
+        self.assertIn(f'(subpath "{ws}")', profile)
+        self.assertIn(f'(subpath "{tmp}")', profile)
+        self.assertIn('(literal "/dev/null")', profile)
+        self.assertIn('(literal "/dev/ptmx")', profile)
+        self.assertIn('(regex #"^/dev/tty.*")', profile)
+        self.assertIn('(subpath "/dev/fd")', profile)
+        self.assertIn(f'(subpath "{agy_dir}")', profile)
+        self.assertIn(f'(subpath "{gitdir}")', profile)
+        self.assertIn(f'(subpath "{common}/objects")', profile)
+
+        # Explicit git denials must come AFTER broad allows (SBPL last-rule-wins).
+        allow_gitdir_pos = profile.index(f'(subpath "{gitdir}")')
+        deny_config_pos = profile.index(f'(subpath "{common}/config")')
+        deny_hooks_pos = profile.index(f'(subpath "{common}/hooks")')
+        deny_info_pos = profile.index(f'(subpath "{common}/info")')
+        deny_refs_pos = profile.index(f'(subpath "{common}/refs/heads")')
+        deny_worktree_cfg_pos = profile.index(f'(subpath "{gitdir}/config.worktree")')
+        deny_packed_pos = profile.index(f'(literal "{common}/packed-refs")')
+        self.assertLess(allow_gitdir_pos, deny_config_pos)
+        self.assertLess(allow_gitdir_pos, deny_hooks_pos)
+        self.assertLess(allow_gitdir_pos, deny_info_pos)
+        self.assertLess(allow_gitdir_pos, deny_refs_pos)
+        self.assertLess(allow_gitdir_pos, deny_worktree_cfg_pos)
+        self.assertLess(allow_gitdir_pos, deny_packed_pos)
+
+        # Task branch ref/reflog re-allow must come AFTER refs/heads deny.
+        allow_branch_ref_pos = profile.index(f'(literal "{common}/refs/heads/hub/task-123")')
+        allow_branch_lock_pos = profile.index(f'(literal "{common}/refs/heads/hub/task-123.lock")')
+        allow_branch_log_pos = profile.index(f'(literal "{common}/logs/refs/heads/hub/task-123")')
+        self.assertLess(deny_refs_pos, allow_branch_ref_pos)
+        self.assertLess(deny_refs_pos, allow_branch_lock_pos)
+        self.assertLess(deny_refs_pos, allow_branch_log_pos)
+
+        # Sensitive read denials.
+        self.assertIn('(deny file-read*', profile)
+        self.assertIn(f'(subpath "{home}/.ssh")', profile)
+        self.assertIn(f'(subpath "{home}/.aws")', profile)
+        self.assertIn(f'(subpath "{home}/.gnupg")', profile)
+
+    def test_read_only_profile_denies_workspace_and_git_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            ws = root / 'ro-ws'
+            tmp = root / 'tmp'
+            common = root / 'repo' / '.git'
+            gitdir = common / 'worktrees' / 'ro-ws'
+            home = root / 'home'
+            agy_dir = home / '.gemini' / 'antigravity-cli'
+
+            profile = build_seatbelt_profile(
+                workspace=ws,
+                tmpdir=tmp,
+                workspace_writable=False,
+                extra_write_subpaths=(agy_dir,),
+                git_context={
+                    'gitdir': str(gitdir),
+                    'commondir': str(common),
+                    'branch': 'hub/task-ro',
+                },
+                home_dir=home,
+            )
+
+        self.assertNotIn(f'(subpath "{ws}")', profile)
+        self.assertNotIn(f'(subpath "{common}/objects")', profile)
+        self.assertNotIn(f'(literal "{common}/refs/heads/hub/task-ro")', profile)
+        self.assertIn(f'(subpath "{tmp}")', profile)
+        self.assertIn(f'(subpath "{agy_dir}")', profile)
+        self.assertIn(f'(subpath "{home}/.ssh")', profile)
+
+    def test_unsafe_branch_name_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            for bad in ('../main', '/abs', 'hub//x', 'hub/..', 'a\\b'):
+                with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                    build_seatbelt_profile(
+                        workspace=root / 'wt',
+                        tmpdir=root / 'tmp',
+                        workspace_writable=True,
+                        git_context={
+                            'gitdir': str(root / 'gitdir'),
+                            'commondir': str(root / 'common'),
+                            'branch': bad,
+                        },
+                        home_dir=root / 'home',
+                    )
+                self.assertEqual(caught.exception.code, 'INVALID_WORKSPACE')
+
+    def test_resolve_git_context_from_worktree(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            repo = root / 'repo'
+            wt = root / 'wt'
+            repo.mkdir()
+            subprocess.check_call(['git', 'init', '-q', '-b', 'main'], cwd=repo)
+            (repo / 'a.txt').write_text('hi\n', encoding='utf-8')
+            subprocess.check_call(['git', 'add', 'a.txt'], cwd=repo)
+            subprocess.check_call(
+                ['git', '-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-qm', 'init'],
+                cwd=repo,
+            )
+            subprocess.check_call(['git', 'worktree', 'add', '-q', '-b', 'hub/demo', str(wt), 'HEAD'], cwd=repo)
+
+            ctx = resolve_git_context(wt)
+            self.assertIsNotNone(ctx)
+            self.assertEqual(ctx['commondir'], os.path.realpath(str(repo / '.git')))
+            self.assertEqual(ctx['gitdir'], os.path.realpath(str(repo / '.git' / 'worktrees' / 'wt')))
+            self.assertEqual(ctx['branch'], 'hub/demo')
+
+    def test_availability_and_wrapping(self):
+        self.assertFalse(seatbelt_available(platform='linux', sandbox_exec=SANDBOX_EXEC))
+        self.assertIn('non-macOS', seatbelt_unavailable_reason(platform='linux'))
+        self.assertFalse(seatbelt_available(platform='darwin', sandbox_exec='/nonexistent/sandbox-exec'))
+        self.assertIn('not found', seatbelt_unavailable_reason(platform='darwin', sandbox_exec='/nonexistent/sandbox-exec'))
+
+        wrapped = wrap_command(['agy', '-p', 'hi'], '(version 1)\n')
+        self.assertEqual(wrapped, [SANDBOX_EXEC, '-p', '(version 1)\n', '--', 'agy', '-p', 'hi'])
+
+    def test_task_tmpdir_path_creates_isolated_dir(self):
+        with tempfile.TemporaryDirectory() as td:
+            p1 = task_tmpdir_path('agent-hub-test', 'task-a', base_dir=td, create=True)
+            p2 = task_tmpdir_path('agent-hub-test', 'task-b', base_dir=td, create=True)
+            self.assertTrue(p1.is_dir())
+            self.assertTrue(p2.is_dir())
+            self.assertNotEqual(p1, p2)
+
+
+if __name__ == '__main__':
+    unittest.main()

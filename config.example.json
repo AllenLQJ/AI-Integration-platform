@@ -103,6 +103,7 @@
       "enabled": true,
       "executable": "agy",
       "model": "Gemini 4 Neon (Medium)",
+      "os_sandbox": "seatbelt",
       "args": []
     },
     "antigravity_hydrogen": {
@@ -110,6 +111,7 @@
       "kind": "antigravity",
       "executable": "agy",
       "model": "Gemini 4 Hydrogen (Medium)",
+      "os_sandbox": "seatbelt",
       "args": []
     }
   }

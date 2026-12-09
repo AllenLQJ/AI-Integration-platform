@@ -228,9 +228,9 @@ Designs, plans, and retained records live in [docs](docs). Authentication/runtim
 | Claude | `text_only` | Text analysis without tools |
 | Claude | `read_only` | Read/Glob/Grep; no writes, commands, or MCP tools |
 | Claude | `edit_worktree` | Isolated worktree; Read/Glob/Grep/Edit/Write; no commands or OS sandbox |
-| Antigravity | `read_only` | Disposable git worktree (or copy) + `--dangerously-skip-permissions`; no OS/filesystem sandbox enforced |
-| Antigravity | `edit_worktree` | Hub git worktree + skip-permissions |
-| Antigravity | `delegate` | Plain print; permissions unenforced |
+| Antigravity | `read_only` | Disposable git worktree (or copy) + macOS Seatbelt (`sandbox-exec`, `os_sandbox="seatbelt"` default) denying workspace writes and `~/.ssh`/`~/.aws`/`~/.gnupg` reads; falls back to disposable tree without OS sandbox on non-macOS or `os_sandbox="off"` |
+| Antigravity | `edit_worktree` | Hub git worktree + macOS Seatbelt (`sandbox-exec`, default-deny writes except worktree, per-task `TMPDIR`, devices, `~/.gemini/antigravity-cli`, and task branch git metadata/objects; denies `.git` `config`/`hooks`/`info`/other branches and `~/.ssh`/`~/.aws`/`~/.gnupg` reads); falls back to worktree without OS sandbox on non-macOS or `os_sandbox="off"` |
+| Antigravity | `delegate` | Plain print; permissions unenforced (not wrapped in Seatbelt) |
 | Codex | `read_only` | Codex read-only sandbox |
 | Codex | `edit_worktree` | Codex workspace-write sandbox and isolated worktree |
 | Muse | `delegate` | Muse/client permissions; no Hub-enforced read-only guarantee |

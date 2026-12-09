@@ -93,3 +93,42 @@ helper (`run_safe_git` / `popen_safe_git`):
   outside the task's own branch are reported in `result['ref_integrity']` and a `system`
   event on a report-only basis (no blame, no auto-rollback; concurrent task branches or
   controller merges also appear in the diff).
+
+## macOS Seatbelt OS Sandbox (`seatbelt.py` & Antigravity)
+
+Because `agy --sandbox` does not block writes outside the workspace or to `.git/config` and
+`.git/hooks`, Hub wraps `Antigravity` (`read_only` and `edit_worktree` modes) in macOS
+`/usr/bin/sandbox-exec` using a reusable SBPL profile generator (`src/agent_hub/seatbelt.py`).
+
+- **Configuration & fallback**: `os_sandbox` defaults to `"seatbelt"` on macOS and may be set
+  to `"off"`. On non-macOS hosts or when `/usr/bin/sandbox-exec` is absent, Hub automatically
+  falls back to `"off"` and reports `os_sandbox: False` with the fallback reason in
+  `permission_policy()`. `delegate` mode is never wrapped.
+- **Policy structure**: `(version 1) (allow default) (deny file-write* (subpath "/"))` — reads
+  and network remain allowed (required for `agy` model calls), while all filesystem writes are
+  denied by default except the minimal allowlist below.
+- **Final writable allowlist & reasons** (empirically verified with `agy` 1.5.27 on macOS):
+  - **Workspace `W`** (`edit_worktree` only; **denied** in `read_only` mode): allows editing
+    project files inside the assigned worktree.
+  - **Per-task `TMPDIR`** (`<DARWIN_USER_TEMP_DIR>/agent-hub-antigravity/<hash>`, `0o700`,
+    cleaned up on exit and exported via `TMPDIR`): allows `python tempfile`, compilers, and
+    CLI scratch files without opening global `/tmp`.
+  - **Devices** (`/dev/null`, `/dev/ptmx`, `/dev/tty*`, `/dev/fd`): required for standard shell
+    redirection, PTY allocation by `agy`'s shell tool, and file-descriptor pipes.
+  - **`~/.gemini/antigravity-cli`**: empirically required by `agy` to persist its local
+    summary store (`jetbox_summaries_proto.pb.*.tmp` / SQLite summary DB); without it `agy`
+    logs `operation not permitted` / `readonly database` errors.
+  - **Task git metadata & objects** (`edit_worktree` only):
+    - `<common>/worktrees/<name>` (worktree gitdir): index, `HEAD`, `COMMIT_EDITMSG`, `logs/HEAD`.
+    - `<common>/objects`: writing loose objects during `git add` / `git commit`.
+    - `<common>/refs/heads/<branch>` (+ `.lock`) and `<common>/logs/refs/heads/<branch>`
+      (+ `.lock`), plus parent directory literals (e.g. `refs/heads/hub`) for `mkdir` when refs
+      are packed: allows `git commit` to advance only the task's own branch (`hub/<task_id>`).
+- **Explicit denials (SBPL last-rule-wins ordering)**:
+  - Placed **after** broad allows: `<common>/config` (+ `.lock`), `<common>/hooks`,
+    `<common>/info`, `<common>/packed-refs` (+ `.lock`, intentionally excluded because it holds
+    other branches such as `main`; `git commit` still exits 0), `<common>/refs/heads`,
+    `<common>/logs/refs/heads`, `<workspace>/.git`, and worktree-local `config`,
+    `config.worktree`, `commondir`, and `gitdir`. The task's own branch ref/reflog literals are
+    re-allowed **after** the `refs/heads` deny.
+  - Sensitive read denials: `(deny file-read* ...)` on `~/.ssh`, `~/.aws`, and `~/.gnupg`.

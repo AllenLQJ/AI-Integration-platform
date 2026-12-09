@@ -1,5 +1,7 @@
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -7,6 +9,7 @@ from unittest import mock
 from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.config import adapters, scheduler_options
 from agent_hub.models import HubError
+from agent_hub.seatbelt import SANDBOX_EXEC
 
 
 class AntigravityTests(unittest.TestCase):
@@ -17,39 +20,140 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(self.adapter.capabilities,
                          ['read_only', 'edit_worktree', 'delegate'])
 
-    def test_read_only_uses_skip_permissions_and_disposable_policy(self):
-        argv = self.adapter.command({
-            'prompt': 'summarize README', 'mode': 'read_only',
-            'workspace': '/tmp/ws',
-        })
-        self.assertEqual(argv[0], '/usr/bin/true')
-        self.assertIn('--dangerously-skip-permissions', argv)
-        self.assertNotIn('--mode', argv)
-        policy = self.adapter.permission_policy('read_only')
+    def test_read_only_wraps_with_seatbelt_when_available(self):
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            argv = self.adapter.command({
+                'id': 'task-ro-1',
+                'prompt': 'summarize README',
+                'mode': 'read_only',
+                'workspace': '/tmp/ws',
+            })
+            policy = self.adapter.permission_policy('read_only')
+        self.assertEqual(argv[0], SANDBOX_EXEC)
+        self.assertEqual(argv[1], '-p')
+        self.assertEqual(argv[3], '--')
+        self.assertEqual(argv[4], '/usr/bin/true')
+        self.assertIn('--dangerously-skip-permissions', argv[4:])
+        self.assertNotIn('--mode', argv[4:])
+        # read_only profile must not allow writing workspace.
+        self.assertNotIn('(subpath "/private/tmp/ws")', argv[2])
+        self.assertNotIn('(subpath "/tmp/ws")', argv[2])
         self.assertTrue(policy['enforced'])
         self.assertFalse(policy['allows_write'])
-        self.assertEqual(policy['enforced_by'], 'antigravity_disposable_worktree')
+        self.assertTrue(policy['os_sandbox'])
+        self.assertEqual(policy['enforced_by'], 'antigravity_seatbelt_and_disposable_worktree')
 
-    def test_edit_worktree_skips_permissions(self):
-        argv = self.adapter.command({
-            'prompt': 'fix bug', 'mode': 'edit_worktree',
-            'workspace': '/tmp/wt',
-        })
-        self.assertIn('--dangerously-skip-permissions', argv)
-        policy = self.adapter.permission_policy('edit_worktree')
+    def test_edit_worktree_wraps_with_seatbelt_when_available(self):
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            argv = self.adapter.command({
+                'id': 'task-edit-1',
+                'prompt': 'fix bug',
+                'mode': 'edit_worktree',
+                'workspace': '/tmp/wt',
+                'workspace_gitdir': '/tmp/repo/.git/worktrees/wt',
+                'workspace_commondir': '/tmp/repo/.git',
+                'workspace_branch': 'hub/task-edit-1',
+            })
+            policy = self.adapter.permission_policy('edit_worktree')
+        self.assertEqual(argv[0], SANDBOX_EXEC)
+        self.assertEqual(argv[3], '--')
+        self.assertIn('--dangerously-skip-permissions', argv[4:])
+        self.assertIn('(deny file-write* (subpath "/"))', argv[2])
+        self.assertIn('hub/task-edit-1', argv[2])
         self.assertTrue(policy['enforced'])
         self.assertTrue(policy['allows_write'])
+        self.assertTrue(policy['os_sandbox'])
         self.assertEqual(policy['workspace'], 'git_worktree')
+        self.assertEqual(policy['enforced_by'], 'antigravity_seatbelt_and_worktree')
 
-    def test_delegate_is_plain_print(self):
-        argv = self.adapter.command({
-            'prompt': 'hi', 'mode': 'delegate', 'workspace': '/tmp/ws',
-        })
+    def test_os_sandbox_off_disables_seatbelt_wrapping(self):
+        off_adapter = Antigravity('/usr/bin/true', env={'DISPLAY': ':0'}, os_sandbox='off')
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            argv_ro = off_adapter.command({
+                'prompt': 'read', 'mode': 'read_only', 'workspace': '/tmp/ws',
+            })
+            argv_edit = off_adapter.command({
+                'prompt': 'edit', 'mode': 'edit_worktree', 'workspace': '/tmp/wt',
+            })
+            policy_ro = off_adapter.permission_policy('read_only')
+            policy_edit = off_adapter.permission_policy('edit_worktree')
+        self.assertEqual(argv_ro[0], '/usr/bin/true')
+        self.assertEqual(argv_edit[0], '/usr/bin/true')
+        self.assertFalse(policy_ro['os_sandbox'])
+        self.assertFalse(policy_edit['os_sandbox'])
+        self.assertIn('os_sandbox=off', policy_ro['scope_note'])
+        self.assertIn('os_sandbox=off', policy_edit['scope_note'])
+
+    def test_non_macos_fallback_disables_seatbelt_and_reports_in_policy(self):
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=False), \
+                mock.patch('agent_hub.adapters.antigravity.seatbelt_unavailable_reason',
+                           return_value='non-macOS platform (linux)'):
+            argv = self.adapter.command({
+                'prompt': 'fix bug', 'mode': 'edit_worktree', 'workspace': '/tmp/wt',
+            })
+            policy_ro = self.adapter.permission_policy('read_only')
+            policy_edit = self.adapter.permission_policy('edit_worktree')
+        self.assertEqual(argv[0], '/usr/bin/true')
+        self.assertFalse(policy_ro['os_sandbox'])
+        self.assertFalse(policy_edit['os_sandbox'])
+        self.assertEqual(policy_ro['enforced_by'], 'antigravity_disposable_worktree')
+        self.assertIn('non-macOS platform (linux)', policy_ro['scope_note'])
+        self.assertIn('non-macOS platform (linux)', policy_edit['scope_note'])
+
+    def test_invalid_os_sandbox_is_rejected(self):
+        for bad in ('invalid', '', 123, True):
+            with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                Antigravity('agy', os_sandbox=bad)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+    def test_delegate_is_plain_print_and_never_wrapped(self):
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            argv = self.adapter.command({
+                'prompt': 'hi', 'mode': 'delegate', 'workspace': '/tmp/ws',
+            })
+            policy = self.adapter.permission_policy('delegate')
+        self.assertEqual(argv[0], '/usr/bin/true')
         self.assertNotIn('--dangerously-skip-permissions', argv)
         self.assertNotIn('--sandbox', argv)
         self.assertNotIn('--model', argv)
-        policy = self.adapter.permission_policy('delegate')
         self.assertFalse(policy['enforced'])
+        self.assertFalse(policy['os_sandbox'])
+
+    def test_run_sets_per_task_tmpdir_in_env_and_profile(self):
+        captured = {}
+
+        def fake_run_process(argv, cwd, env, cancel, deadline, log_dir, observed, allow_hub_events=False):
+            captured['argv'] = argv
+            captured['env'] = dict(env)
+            captured['tmpdir_existed_during_run'] = Path(env['TMPDIR']).is_dir()
+            return 0, 'ok\n', '', {'stdout': 'out', 'stderr': 'err'}
+
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / 'wt'
+            logs = Path(td) / 'logs'
+            ws.mkdir()
+            logs.mkdir()
+            task = {
+                'id': 'task-tmpdir-check',
+                'mode': 'edit_worktree',
+                'workspace': str(ws),
+                'prompt': 'hello',
+                'deadline': time.time() + 30,
+                'log_dir': str(logs),
+            }
+            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True), \
+                    mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
+                    mock.patch('agent_hub.adapters.base.run_process', side_effect=fake_run_process):
+                result = self.adapter.run(task, threading.Event(), lambda *_: None)
+
+        self.assertEqual(result['answer'], 'ok')
+        self.assertEqual(captured['argv'][0], SANDBOX_EXEC)
+        tmpdir = captured['env']['TMPDIR']
+        self.assertIn('agent-hub-antigravity', tmpdir)
+        self.assertTrue(captured['tmpdir_existed_during_run'])
+        self.assertIn(f'(subpath "{tmpdir}")', captured['argv'][2])
+        # Per-task tmpdir is cleaned up after run completes.
+        self.assertFalse(Path(tmpdir).exists())
 
     def test_example_config_routes_each_antigravity_model(self):
         example = Path(__file__).resolve().parents[1] / 'config.example.json'
