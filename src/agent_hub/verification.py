@@ -379,7 +379,8 @@ class Verification:
     def snapshot(self, task, cancel=None):
         if self.remote_workspace(task):
             return
-        if not task.get('acceptance') or not any(c['kind'] == 'artifact_required' for c in task['acceptance']['criteria']):
+        criteria = (task.get('acceptance') or {}).get('criteria') or ()
+        if not any(c['kind'] == 'artifact_required' for c in criteria):
             return
         self.local.cancel = cancel
         self.local.budget = dict(files=0, bytes=0, entries=0, started=time.monotonic())

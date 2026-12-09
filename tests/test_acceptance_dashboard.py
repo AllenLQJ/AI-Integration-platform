@@ -82,6 +82,18 @@ class AcceptanceDashboardTests(unittest.TestCase):
             self.service.verification.fields(self.service.store.get(child['id']))['verification']['state'],
             'passed')
 
+    def test_no_extra_task_executes(self):
+        # policy=no_extra has no criteria; the real execution path must not KeyError on it.
+        service = Service(self.root / 'run-data', {'fake': Fake()})
+        self.addCleanup(service.close)
+        wid = ensure_work_item(service, 'wi-run', acceptance=conversation_acceptance())
+        task = service.call('submit_task', dict(
+            request_id='run-1', agent='fake', prompt='hi', cwd=str(self.root),
+            mode='read_only', work_item_id=wid))
+        result = service.call('wait_for_task', dict(task_id=task['id'], timeout_seconds=10))
+        self.assertEqual(result['state'], 'succeeded')
+        self.assertEqual(service.call('get_result', dict(task_id=task['id']))['answer'], 'hi')
+
     def test_conversation_no_extra_and_hub_verifier_rejected(self):
         wid = ensure_work_item(self.service, 'wi-chat2', acceptance=conversation_acceptance())
         task = self.service.call('submit_task', dict(
