@@ -230,11 +230,13 @@ the full default agent blocks):
     （已写入拒绝规则，但在 `--force`（无沙箱）下是否生效未经验证，请勿依赖）. In `read_only`,
     behavior is unchanged (`--mode ask`, no `--force`, `Shell(*)` and `Write(*)` remain
     denied).
-  - **Migration note (升级提示)**: After upgrading, existing Cursor configs with
-    `"sandbox": "disabled"` will **auto-approve Shell** in `edit_worktree` tasks (whereas
-    `main` previously denied Shell for the same configuration). Users relying on the old
-    Shell-denied behavior must explicitly adjust their config (e.g., set
-    `"sandbox": "enabled"`).
+  - **Migration note (升级提示)**: On `main`, `"sandbox": "disabled"` denied Shell in
+    `edit_worktree` tasks; after upgrading, `"sandbox": "disabled"` means **unsandboxed with
+    auto-approved Shell** (`--force`). Under `"sandbox": "enabled"`, Cursor still normally
+    allows Shell inside its Seatbelt sandbox (so switching back to `"enabled"` does **not**
+    restore the old Shell-denied behavior). If you need to **completely disable Shell** for
+    Cursor in `edit_worktree`, **no existing config switch provides that** (a dedicated
+    switch is not currently available).
 - **Antigravity (`antigravity` / `kind: "antigravity"`)**: `"os_sandbox": "off"`
   - Default: `"seatbelt"` (requests macOS Seatbelt; falls back to `"off"` when
     `/usr/bin/sandbox-exec` is unavailable, and `permission_policy()` reports this
@@ -242,9 +244,10 @@ the full default agent blocks):
   - Disables macOS `sandbox-exec` wrapping; `permission_policy()` reports
     `os_sandbox: False` and `enforced: False`.
   - **Applies to `read_only` as well**: explicit `"os_sandbox": "off"` also disables OS
-    sandboxing for `read_only` tasks, so the process can write to the original repository
-    — without OS sandboxing, `read_only` is no longer OS-enforced and only relies on the
-    CLI's own permission switches.
+    sandboxing for `read_only` tasks. Because `read_only` still invokes `agy` with
+    `--dangerously-skip-permissions`, there are **no write restrictions at all** under
+    `"os_sandbox": "off"` — the process can write to the original repository (including in
+    `read_only`), and the CLI itself has no permission switch to rely on.
 
 **Risk & residual safeguards (含义与风险)**:
 

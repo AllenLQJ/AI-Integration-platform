@@ -11,8 +11,9 @@ from ..workspaces import run_safe_git
 
 
 _FORBIDDEN_ARGS = frozenset({
-    '-f', '--force', '--yolo', '--auto-review', '--approve-mcps',
+    '--', '-f', '--force', '--yolo', '--auto-review', '--approve-mcps',
     '--sandbox', '--mode', '--plan', '--add-dir', '--plugin-dir', '--workspace',
+    '-w', '--worktree', '--worktree-base', '--skip-worktree-setup',
 })
 
 
@@ -25,8 +26,10 @@ class GrokBuild(CLI):
         self.args = list(args or [])
         for arg in self.args:
             opt = arg.split('=', 1)[0]
-            if opt in _FORBIDDEN_ARGS or (opt.startswith('-') and not opt.startswith('--')
-                                          and opt[1:].isalpha() and 'f' in opt[1:]):
+            is_short = opt.startswith('-') and not opt.startswith('--')
+            if (opt in _FORBIDDEN_ARGS
+                    or (is_short and (opt.startswith('-w')
+                                      or (opt[1:].isalpha() and any(ch in opt[1:] for ch in ('f', 'w')))))):
                 raise HubError('INVALID_CONFIG',
                                f'Grok Build args 不允许包含 {arg}：批准/沙箱/模式/工作区边界参数由 Hub 配置控制')
         self.credentials_file = credentials_file

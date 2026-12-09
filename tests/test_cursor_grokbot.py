@@ -460,6 +460,19 @@ class GrokBuildTests(unittest.TestCase):
             ['--add-dir=/tmp'],
             ['--plugin-dir', '/tmp/p'],
             ['--workspace', '/tmp/w'],
+            ['--'],
+            ['-w'],
+            ['-w', 'wt-1'],
+            ['-w=wt-1'],
+            ['-wwt1'],
+            ['-pw'],
+            ['-wp'],
+            ['--worktree'],
+            ['--worktree', 'wt-1'],
+            ['--worktree=wt-1'],
+            ['--worktree-base', 'main'],
+            ['--worktree-base=main'],
+            ['--skip-worktree-setup'],
             ['--model', 'claude-opus-5-5-medium', '--force'],
         ):
             with self.subTest(bad_args=bad_args), self.assertRaises(HubError) as caught:
@@ -472,6 +485,9 @@ class GrokBuildTests(unittest.TestCase):
                 {'grok_build': {'executable': 'cursor-agent', 'args': ['--force']}},
                 {'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
                                    'args': ['--sandbox=disabled']}},
+                {'grok_build': {'executable': 'cursor-agent', 'args': ['--']}},
+                {'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
+                                   'args': ['-w', 'other']}},
             ):
                 cfg.write_text(json.dumps({'agents': bad}), encoding='utf-8')
                 with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
@@ -479,8 +495,10 @@ class GrokBuildTests(unittest.TestCase):
                 self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
         # 合法参数照常允许。
-        ok = GrokBuild('unused', args=['--model', 'claude-opus-5-5-medium', '-H', 'X-Test: 1'])
-        self.assertEqual(ok.args, ['--model', 'claude-opus-5-5-medium', '-H', 'X-Test: 1'])
+        ok = GrokBuild('unused', args=['--model', 'claude-opus-5-5-medium', '--output-format', 'stream-json',
+                                       '-p', '--trust', '-H', 'X-Test: 1'])
+        self.assertEqual(ok.args, ['--model', 'claude-opus-5-5-medium', '--output-format', 'stream-json',
+                                   '-p', '--trust', '-H', 'X-Test: 1'])
 
 
 class GrokBotTests(unittest.TestCase):

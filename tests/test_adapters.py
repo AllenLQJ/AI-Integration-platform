@@ -192,6 +192,52 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(loaded['grok_build'].sandbox, 'disabled')
             self.assertEqual(loaded['cursor_claude'].sandbox, 'enabled')
             self.assertEqual(loaded['antigravity'].os_sandbox, 'off')
+
+    def test_sandbox_key_case_variants_and_disabled_instances(self):
+        from agent_hub.config import adapters as load_adapters
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.json'
+            case_variants = [
+                ({'Sandbox_Mode': 'danger-full-access', 'agents': {'codex': {'executable': 'codex'}}},
+                 'sandbox_mode', 'codex'),
+                ({'SANDBOX': 'disabled', 'agents': {'grok_build': {'executable': 'cursor-agent'}}},
+                 'sandbox', 'grok_build'),
+                ({'Os_Sandbox': 'off', 'agents': {'antigravity': {'executable': 'agy'}}},
+                 'os_sandbox', 'antigravity'),
+                ({'agents': {'codex': {'executable': 'codex', 'Sandbox_Mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'grok_build': {'executable': 'cursor-agent', 'SANDBOX': 'disabled'}}},
+                 'sandbox', 'grok_build'),
+                ({'agents': {'antigravity': {'executable': 'agy', 'Os_Sandbox': 'off'}}},
+                 'os_sandbox', 'antigravity'),
+                ({'agents': {'claude': {'executable': 'claude', 'enabled': False,
+                                        'sandbox_mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'codex': {'executable': 'codex', 'enabled': False,
+                                       'Sandbox_Mode': 'danger-full-access'}}},
+                 'sandbox_mode', 'codex'),
+                ({'agents': {'codex_sol': {'kind': 'codex', 'executable': 'codex', 'enabled': False,
+                                           'sandbox': 'disabled'}}},
+                 'sandbox', 'grok_build'),
+            ]
+            for payload, canonical, owner in case_variants:
+                cfg.write_text(json.dumps(payload), encoding='utf-8')
+                with self.subTest(payload=payload), self.assertRaises(HubError) as caught:
+                    load_adapters(td)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+                self.assertIn(canonical, str(caught.exception))
+                self.assertIn(owner, str(caught.exception))
+
+            # 正常停用实例（无沙箱键，或含合法归属的小写沙箱键）仍可加载且不实例化。
+            cfg.write_text(json.dumps({'agents': {
+                'claude': {'executable': 'claude', 'enabled': False},
+                'codex_sol': {'kind': 'codex', 'executable': 'codex', 'enabled': False,
+                              'sandbox_mode': 'danger-full-access'},
+                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent', 'enabled': False,
+                                  'sandbox': 'enabled'},
+            }}), encoding='utf-8')
+            self.assertEqual(load_adapters(td), {})
+
     def test_claude_tools_and_parse(self):
         with tempfile.TemporaryDirectory() as td:
             adapter = Claude('claude.exe')
