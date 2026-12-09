@@ -20,3 +20,4 @@ dist/
 *.db
 *.db-wal
 *.db-shm
+docs/probes/results/

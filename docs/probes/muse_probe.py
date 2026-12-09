@@ -35,6 +35,7 @@ async def main():
           result.update(session_id=sid,baseline=baseline,sent_ok=sent.get('ok') if isinstance(sent,dict) else False,marker=marker,reply_seq=reply.get('seq'),reply_text=reply.get('text'),reply_to_message_id=reply.get('reply_to_message_id'),marker_pass=reply.get('text','').strip()==marker)
           history=await call('muse_history',{'thread':sid,'limit':6})
           result['events']=[{k:x.get(k) for k in ('seq','role','message_id','reply_to_message_id','text')} for x in history if x.get('seq',0)>baseline] if isinstance(history,list) else history
+        OUT.parent.mkdir(exist_ok=True)
         OUT.write_text(json.dumps(result,ensure_ascii=False,indent=2),encoding='utf-8')
         print(json.dumps(result,ensure_ascii=False),flush=True)
 if __name__ == '__main__':
