@@ -119,7 +119,8 @@ def adapters(root):
             executable = item.get('executable')
             if not isinstance(executable, str) or not executable.strip():
                 raise HubError('INVALID_CONFIG', 'Codex executable 必须为非空字符串')
-            result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'), item.get('model'))
+            result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'),
+                                 item.get('model'), item.get('reasoning_effort'))
         elif item.get('kind') == 'antigravity' or (name == 'antigravity' and item.get('kind') is None):
             if name != 'antigravity':
                 validate_instance_name(name)
@@ -142,7 +143,9 @@ def adapters(root):
                 result[name] = cls(item['bot_name'], item.get('credentials_file'),
                                    item.get('state_file'), item.get('env'), item.get('session_id'))
             elif name == 'muse': result[name] = cls(item['executable'], item.get('args'), item.get('env'), item.get('session_id'))
-            elif name == 'codex': result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'), item.get('model'))
+            elif name == 'codex':
+                result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'),
+                                   item.get('model'), item.get('reasoning_effort'))
             elif name == 'grok_build':
                 result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),
                                    item.get('sandbox', 'enabled'))

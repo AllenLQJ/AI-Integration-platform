@@ -64,6 +64,31 @@ class AdapterTests(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
                 Codex('codex.exe', model=bad)
             self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+    def test_codex_reasoning_effort_option_and_example_config(self):
+        from agent_hub.config import adapters as load_adapters
+        adapter = Codex('codex.exe', model='gpt-6.2-astra', reasoning_effort='medium')
+        for task in ({'prompt': 'hi', 'mode': 'read_only'},
+                     {'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid'}):
+            argv = adapter.command(task)
+            self.assertIn('model_reasoning_effort="medium"', argv)
+        self.assertEqual(adapter.diagnose()['reasoning_effort'], 'medium')
+        self.assertNotIn('reasoning_effort', Codex('codex.exe').diagnose())
+        for bad in ('', '  ', '-c', 'medium high', 'medium\n', 123):
+            with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                Codex('codex.exe', reasoning_effort=bad)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+        example = Path(__file__).resolve().parents[1] / 'config.example.json'
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'config.json').write_text(example.read_text(encoding='utf-8'), encoding='utf-8')
+            configured = load_adapters(td)
+        for name, model in [('codex', 'gpt-6.2-astra'), ('codex_sol', 'gpt-6.2-sol')]:
+            with self.subTest(name=name):
+                self.assertEqual(configured[name].model, model)
+                self.assertEqual(configured[name].reasoning_effort, 'medium')
+                self.assertIn('model_reasoning_effort="medium"',
+                              configured[name].command({'prompt': 'hi', 'mode': 'read_only'}))
     def test_claude_tools_and_parse(self):
         with tempfile.TemporaryDirectory() as td:
             adapter = Claude('claude.exe')

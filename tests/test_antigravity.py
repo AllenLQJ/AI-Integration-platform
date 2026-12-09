@@ -61,8 +61,8 @@ class AntigravityTests(unittest.TestCase):
 
         self.assertIn('codex_sol', configured)
         self.assertIn('codex_sol', limits)
-        for name, model in [('antigravity', 'Gemini 4 Neon'),
-                            ('antigravity_hydrogen', 'Gemini 4 Hydrogen')]:
+        for name, model in [('antigravity', 'Gemini 4 Neon (Medium)'),
+                            ('antigravity_hydrogen', 'Gemini 4 Hydrogen (Medium)')]:
             with self.subTest(name=name):
                 self.assertIsInstance(configured[name], Antigravity)
                 self.assertEqual(configured[name].command(task)[1:3], ['--model', model])

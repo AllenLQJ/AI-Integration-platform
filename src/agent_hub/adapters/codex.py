@@ -12,7 +12,7 @@ class Codex(CLI):
                 'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
                 'scope_note': '由 Codex 沙箱执行；写入按沙箱允许目录控制'}
 
-    def __init__(self, executable, env=None, windows_sandbox='mxc', model=None):
+    def __init__(self, executable, env=None, windows_sandbox='mxc', model=None, reasoning_effort=None):
         super().__init__(executable, env)
         if windows_sandbox not in {'mxc', 'elevated', 'unelevated'}:
             raise ValueError('unsupported Windows sandbox')
@@ -21,13 +21,21 @@ class Codex(CLI):
                     or model.startswith('-')
                     or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in model)):
                 raise HubError('INVALID_CONFIG', 'Codex model 必须为不含空白、控制字符或前导连字符的非空字符串')
+        if reasoning_effort is not None:
+            if (not isinstance(reasoning_effort, str) or not reasoning_effort or reasoning_effort != reasoning_effort.strip()
+                    or reasoning_effort.startswith('-')
+                    or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in reasoning_effort)):
+                raise HubError('INVALID_CONFIG', 'Codex reasoning_effort 必须为不含空白、控制字符或前导连字符的非空字符串')
         self.windows_sandbox = windows_sandbox
         self.model = model
+        self.reasoning_effort = reasoning_effort
 
     def diagnose(self):
         result = super().diagnose()
         if self.model is not None:
             result['model'] = self.model
+        if self.reasoning_effort is not None:
+            result['reasoning_effort'] = self.reasoning_effort
         return result
 
     def command(self, task):
@@ -40,6 +48,8 @@ class Codex(CLI):
                  '-c', 'features.apps=false']
         if self.model is not None:
             args += ['-m', self.model]
+        if self.reasoning_effort is not None:
+            args += ['-c', 'model_reasoning_effort=' + json.dumps(self.reasoning_effort)]
         if os.name == 'nt':
             args += ['-c', 'windows.sandbox=' + json.dumps(self.windows_sandbox)]
         if task.get('resume_session'):
