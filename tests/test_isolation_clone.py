@@ -44,11 +44,14 @@ def _init_repo(path):
 class _DummyAdapter:
     capabilities = ('edit_worktree', 'read_only', 'text_only')
     remote_cancel = True
+    supported_isolation = ('worktree', 'clone')
 
     def __init__(self, isolation='worktree'):
         self.isolation = isolation
+        self.calls = 0
 
     def run(self, task, cancel, event):
+        self.calls += 1
         target = Path(task['workspace'])
         if task['mode'] == 'edit_worktree':
             (target / 'a.txt').write_text('hello\nfrom-clone\n', encoding='utf-8')
@@ -480,13 +483,19 @@ class CloneBackendTests(unittest.TestCase):
         other = self._other_commit()
         git(self.repo, 'update-ref', 'refs/heads/hub/moved-anchor', other)
         events = []
-        self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a))
+        self.assertEqual(
+            self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a)), [])
         self.assertEqual(self._branch_sha('hub/moved-anchor'), other)
+        # dir_dev/ino still prove this prepare created the clone dir, so that dir is reclaimed.
+        # The moved ref's reflog does not prove anchor ownership, so the anchor and journal stay.
         self.assertFalse((self.data_dir / 'clones' / 'moved-anchor').exists())
-        self.assertFalse(self._journal('moved-anchor').exists())
+        self.assertTrue(self._journal('moved-anchor').is_file())
         kept = [e for e in events if e[0] == 'moved-anchor' and e[1] == 'workspace_anchor_kept']
         self.assertEqual(len(kept), 1)
-        self.assertEqual(kept[0][2]['actual'], other)
+        self.assertEqual(kept[0][2].get('reason'), 'ownership_unproven')
+        journals = [e for e in events if e[0] == 'moved-anchor' and e[1] == 'workspace_prepare_journal_kept']
+        self.assertEqual(len(journals), 1)
+        self.assertEqual(journals[0][2].get('reason'), 'rollback_incomplete')
 
     def test_startup_scan_never_removes_recorded_clone_or_anchor(self):
         prepared = self._prepare_clone('recorded')
@@ -674,6 +683,9 @@ class CloneBackendTests(unittest.TestCase):
             prepared = self._prepare_clone('order')
         first, anchor_at_first_write = seen[0]
         self.assertIsNone(anchor_at_first_write)
+        self.assertEqual([j['phase'] for j, _ in seen], ['intent', 'anchor', 'partial'])
+        self.assertIsNotNone(seen[1][1], 'phase=anchor is written right after update-ref succeeds')
+        self.assertEqual(seen[0][0]['nonce'], seen[2][0]['nonce'])
         self.assertEqual(first['task_id'], 'order')
         self.assertEqual(first['baseline'], prepared['baseline'])
         self.assertEqual(first['repo']['commondir'], str(git_common_dir(self.repo)))
@@ -776,7 +788,9 @@ class CloneBackendTests(unittest.TestCase):
         self.assertTrue((self.data_dir / 'clones' / 'branch-only').is_dir())
         self.assertIsNotNone(self._branch_sha('hub/branch-only'))
 
-    def test_startup_scan_rmdirs_only_empty_unidentified_partial(self):
+    def test_startup_scan_never_deletes_partial_without_recorded_identity(self):
+        # Crash after mkdir but before the dev/ino journal write: even an empty .partial has no
+        # proof of ownership, so it, the journal and the anchor are all kept and reported.
         for task_id, content in (('empty-part', False), ('full-part', True)):
             with self.subTest(task_id=task_id):
                 from agent_hub import isolation_clone
@@ -794,10 +808,16 @@ class CloneBackendTests(unittest.TestCase):
                         self._prepare_clone(task_id)
                 partial = self.data_dir / 'clones' / (task_id + '.partial')
                 self.assertTrue(partial.is_dir())
-                self.ws.cleanup_orphan_partials(records=[])
-                self.assertEqual(partial.exists(), content)
-                self.assertEqual(self._journal(task_id).exists(), content)
-                self.assertEqual(self._branch_sha('hub/' + task_id) is not None, content)
+                events = []
+                self.assertEqual(self.ws.cleanup_orphan_partials(
+                    records=[], on_event=lambda *a: events.append(a)), [])
+                self.assertTrue(partial.is_dir())
+                self.assertEqual((partial / 'foreign.txt').exists(), content)
+                self.assertTrue(self._journal(task_id).exists())
+                self.assertIsNotNone(self._branch_sha('hub/' + task_id))
+                reasons = {(e[1], e[2].get('reason')) for e in events if e[0] == task_id}
+                self.assertIn(('workspace_orphan_kept', 'identity_unrecorded'), reasons)
+                self.assertIn(('workspace_prepare_journal_kept', 'rollback_incomplete'), reasons)
 
     def test_real_sigkill_during_prepare_then_startup_scan_allows_same_id_retry(self):
         kill_points = {
@@ -859,6 +879,195 @@ class CloneBackendTests(unittest.TestCase):
                 self.assertFalse(self._journal(task_id).exists())
                 prepared = self._prepare_clone(task_id)
                 self.assertEqual(self._branch_sha('hub/' + task_id), prepared['baseline'])
+
+    # --- Rework 3: journal phases and anchor ownership -----------------------------------
+
+    def _crash_before_anchor(self, task_id):
+        """Hub exits after the intent journal is durable but before update-ref runs."""
+        from agent_hub import isolation_clone
+        original = isolation_clone._pinned_main_git
+
+        def die_on_create(commondir, *args, **kwargs):
+            if args[:1] == ('update-ref',) and '-d' not in args:
+                raise KeyboardInterrupt
+            return original(commondir, *args, **kwargs)
+
+        with patch('agent_hub.isolation_clone._pinned_main_git', side_effect=die_on_create):
+            with self.assertRaises(KeyboardInterrupt):
+                self._prepare_clone(task_id)
+        journal = json.loads(self._journal(task_id).read_text(encoding='utf-8'))
+        self.assertEqual(journal['phase'], 'intent')
+        self.assertIsNone(self._branch_sha('hub/' + task_id))
+
+    def test_intent_only_journal_never_deletes_external_same_sha_anchor(self):
+        self._crash_before_anchor('intent-ext')
+        head = git(self.repo, 'rev-parse', 'HEAD').decode().strip()
+        git(self.repo, 'branch', 'hub/intent-ext', head)  # someone else's branch, same name and SHA
+        events = []
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a)), [])
+        self.assertEqual(self._branch_sha('hub/intent-ext'), head)
+        self.assertTrue(self._journal('intent-ext').is_file())
+        reasons = {(e[1], e[2].get('reason')) for e in events if e[0] == 'intent-ext'}
+        self.assertIn(('workspace_anchor_kept', 'ownership_unproven'), reasons)
+        self.assertIn(('workspace_prepare_journal_kept', 'rollback_incomplete'), reasons)
+
+    def test_intent_only_journal_without_anchor_settles_and_allows_retry(self):
+        self._crash_before_anchor('intent-none')
+        self.assertIn('intent-none', self.ws.cleanup_orphan_partials(records=[]))
+        self.assertFalse(self._journal('intent-none').exists())
+        prepared = self._prepare_clone('intent-none')
+        self.assertEqual(self._branch_sha('hub/intent-none'), prepared['baseline'])
+
+    def test_anchor_created_before_phase_update_is_proven_by_reflog_nonce(self):
+        from agent_hub import isolation_clone
+
+        def die_on_anchor_phase(clones_root, journal, _orig=isolation_clone._write_prepare_journal):
+            if journal['phase'] == 'anchor':
+                raise KeyboardInterrupt
+            return _orig(clones_root, journal)
+
+        with patch('agent_hub.isolation_clone._write_prepare_journal', side_effect=die_on_anchor_phase):
+            with self.assertRaises(KeyboardInterrupt):
+                self._prepare_clone('nonce-own')
+        self.assertEqual(json.loads(self._journal('nonce-own').read_text(encoding='utf-8'))['phase'], 'intent')
+        self.assertIsNotNone(self._branch_sha('hub/nonce-own'))
+        self.assertIn('nonce-own', self.ws.cleanup_orphan_partials(records=[]))
+        self.assertIsNone(self._branch_sha('hub/nonce-own'))
+        self.assertFalse(self._journal('nonce-own').exists())
+        self._prepare_clone('nonce-own')
+
+    def test_recreated_same_sha_anchor_without_nonce_is_kept(self):
+        self._kill_after_rename('recreated')
+        sha = self._branch_sha('hub/recreated')
+        git(self.repo, 'update-ref', '-d', 'refs/heads/hub/recreated')
+        git(self.repo, 'branch', 'hub/recreated', sha)
+        events = []
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[], on_event=lambda *a: events.append(a)), [])
+        self.assertEqual(self._branch_sha('hub/recreated'), sha)
+        self.assertFalse((self.data_dir / 'clones' / 'recreated').exists())
+        self.assertTrue(self._journal('recreated').is_file())
+        reasons = {e[2].get('reason') for e in events if e[1] == 'workspace_anchor_kept'}
+        self.assertEqual(reasons, {'ownership_unproven'})
+
+    def test_ref_probe_error_after_failed_cas_keeps_journal(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone._pinned_main_git
+        Result = namedtuple('Result', 'returncode stdout stderr')
+        for failing in ('show-ref', 'rev-parse'):
+            with self.subTest(failing=failing):
+                task_id = 'probe-' + failing
+                self._kill_after_rename(task_id)
+                calls = {'show-ref': 0}
+
+                def injected(commondir, *args, **kwargs):
+                    if args[:1] == ('update-ref',) and '-d' in args:
+                        return Result(1, '', 'error: injected lock failure')
+                    if args[:1] == ('show-ref',):
+                        calls['show-ref'] += 1
+                        if failing == 'show-ref' and calls['show-ref'] > 1:
+                            return Result(128, '', 'fatal: injected corrupt ref store')
+                    if args[:1] == ('rev-parse',) and failing == 'rev-parse':
+                        return Result(128, '', 'fatal: injected read failure')
+                    return original(commondir, *args, **kwargs)
+
+                events = []
+                with patch('agent_hub.isolation_clone._pinned_main_git', side_effect=injected):
+                    self.assertEqual(self.ws.cleanup_orphan_partials(
+                        records=[], on_event=lambda *a: events.append(a)), [])
+                self.assertIsNotNone(self._branch_sha('hub/' + task_id))
+                self.assertTrue(self._journal(task_id).is_file())
+                reasons = {(e[1], e[2].get('reason')) for e in events if e[0] == task_id}
+                self.assertIn(('workspace_anchor_kept', 'ref_read_failed'), reasons)
+                self.assertIn(('workspace_prepare_journal_kept', 'rollback_incomplete'), reasons)
+                # Once git reads work again the journal settles normally.
+                self.ws.cleanup_orphan_partials(records=[])
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+                self.assertFalse(self._journal(task_id).exists())
+
+    def test_journal_dir_or_fsync_failure_stops_before_anchor(self):
+        from agent_hub import isolation_clone
+        real_mkdir = os.mkdir
+
+        def mkdir_fails(path, *a, **k):
+            if Path(path).name == '.journal':
+                raise PermissionError('injected')
+            return real_mkdir(path, *a, **k)
+
+        injections = {
+            'file_fsync': patch('agent_hub.isolation_clone.os.fsync', side_effect=OSError('injected fsync')),
+            'dir_fsync': patch('agent_hub.isolation_clone._fsync_dir', side_effect=OSError('injected dir fsync')),
+            'mkdir': patch('agent_hub.isolation_clone.os.mkdir', side_effect=mkdir_fails),
+        }
+        for label, patcher in injections.items():
+            with self.subTest(injection=label):
+                task_id = 'jfail-' + label.replace('_', '-')
+                journal_dir = self.data_dir / 'clones' / '.journal'
+                shutil.rmtree(journal_dir, ignore_errors=True)
+                if label == 'file_fsync':
+                    journal_dir.mkdir(parents=True)  # exercise the journal file's own fsync
+                with patcher:
+                    with self.assertRaises(HubError) as ctx:
+                        self._prepare_clone(task_id)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+                self.assertFalse(self._journal(task_id).exists())
+                self.assertFalse((self.data_dir / 'clones' / (task_id + '.partial')).exists())
+
+        # First creation of the journal directory fsyncs its parent; later writes do not re-create it.
+        shutil.rmtree(self.data_dir / 'clones' / '.journal', ignore_errors=True)
+        synced = []
+        original = isolation_clone._fsync_dir
+        with patch('agent_hub.isolation_clone._fsync_dir',
+                   side_effect=lambda p: (synced.append(Path(p)), original(p))):
+            self._prepare_clone('jfail-ok')
+        clones_root = self.data_dir / 'clones'
+        self.assertEqual(synced.count(clones_root), 1)
+        self.assertEqual(synced[0], clones_root)
+        self.assertIn(clones_root / '.journal', synced)
+
+    def test_startup_scan_keeps_partial_referenced_by_record(self):
+        with patch('agent_hub.isolation_clone.run_clone_git', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._prepare_clone('rec-part')
+        partial = self.data_dir / 'clones' / 'rec-part.partial'
+        self.assertTrue(partial.is_dir())
+        record = {'id': 'other', 'cwd': str(self.repo), 'workspace': str(partial)}
+        events = []
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[record], on_event=lambda *a: events.append(a)), [])
+        self.assertTrue(partial.is_dir())
+        self.assertIsNotNone(self._branch_sha('hub/rec-part'))
+        self.assertTrue(self._journal('rec-part').is_file())
+        reasons = {(e[1], e[2].get('reason')) for e in events if e[0] == 'rec-part'}
+        self.assertIn(('workspace_prepare_journal_kept', 'partial_referenced'), reasons)
+
+    def test_checkout_that_silently_truncates_files_fails_and_rolls_back(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone.run_clone_git
+        Result = namedtuple('Result', 'returncode stdout stderr')
+        for variant in ('status_detects', 'size_check_detects'):
+            with self.subTest(variant=variant):
+                task_id = 'enospc-' + variant.replace('_', '-')
+
+                def truncating(workspace, *args, **kwargs):
+                    if args[:1] == ('status',) and variant == 'size_check_detects':
+                        return Result(0, '', '')
+                    result = original(workspace, *args, **kwargs)
+                    if args[:1] == ('checkout',):
+                        # Simulate ENOSPC: git exits 0 but leaves a 0-byte file.
+                        (Path(workspace) / 'a.txt').write_bytes(b'')
+                    return result
+
+                with patch('agent_hub.isolation_clone.run_clone_git', side_effect=truncating):
+                    with self.assertRaises(HubError) as ctx:
+                        self._prepare_clone(task_id)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+                clones_root = self.data_dir / 'clones'
+                self.assertFalse((clones_root / task_id).exists())
+                self.assertFalse((clones_root / (task_id + '.partial')).exists())
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+                self.assertFalse(self._journal(task_id).exists())
+                prepared = self._prepare_clone(task_id)
+                self.assertEqual((Path(prepared['workspace']) / 'a.txt').read_text(encoding='utf-8'), 'hello\n')
 
     # --- P1: submodule hardening only on clone calls --------------------------------------
 
@@ -1087,6 +1296,93 @@ class CloneServiceWiringTests(unittest.TestCase):
                         self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
         self.assertFalse(any(t['cwd'] in {str(Path(c).resolve()) for c in candidates}
                              for t in service.store.list()))
+
+    def _queue_clone_task_then_stop(self, request_id):
+        paused = Service(self.data_dir, {'agent': _DummyAdapter(isolation='clone')},
+                         per_agent_concurrency={'agent': 0})
+        try:
+            task = paused.submit(request_id, 'agent', 'w', str(self.repo), 'edit_worktree')
+            self.assertEqual(paused.store.get(task['id'])['workspace_isolation'], 'clone')
+        finally:
+            paused.close()
+        return task
+
+    def test_restart_refuses_queued_clone_task_on_worktree_only_adapter(self):
+        from agent_hub.adapters.base import CLI
+
+        class _WorktreeOnly(_DummyAdapter):
+            supported_isolation = ('worktree',)
+
+        class _FakeCLI(CLI):
+            capabilities = ['edit_worktree', 'read_only']
+            supported_isolation = ('worktree', 'clone')  # even a wrong declaration cannot unlock clone
+
+            def __init__(self):
+                self.calls = 0
+
+            def run(self, task, cancel, event):
+                self.calls += 1
+                return {'state': 'succeeded'}
+
+        for label, make in (('worktree_only', lambda: _WorktreeOnly(isolation='worktree')),
+                            ('cli', _FakeCLI)):
+            with self.subTest(adapter=label):
+                task = self._queue_clone_task_then_stop('req-legacy-' + label)
+                adapter = make()
+                restarted = Service(self.data_dir, {'agent': adapter})
+                try:
+                    done = self._wait_terminal(restarted, task['id'])
+                finally:
+                    restarted.close()
+                self.assertEqual(done['state'], 'failed')
+                self.assertEqual(done['result']['error_code'], 'UNSUPPORTED_ISOLATION')
+                self.assertEqual(adapter.calls, 0)
+                self.assertFalse((self.data_dir / 'clones' / task['id']).exists())
+                self.assertFalse((self.data_dir / 'worktrees' / task['id']).exists())
+                self.assertEqual(git(self.repo, 'branch', '--list', 'hub/' + task['id']).strip(), b'')
+
+    def test_crash_between_insert_and_update_keeps_requested_clone(self):
+        paused = Service(self.data_dir, {'agent': _DummyAdapter(isolation='clone')},
+                         per_agent_concurrency={'agent': 0})
+        try:
+            with patch.object(paused.store, 'update', side_effect=RuntimeError('crash after insert')):
+                with self.assertRaises(RuntimeError):
+                    paused.submit('req-crash', 'agent', 'w', str(self.repo), 'edit_worktree')
+            row = paused.store.by_request('req-crash')
+            self.assertEqual(row['workspace_isolation'], 'clone')
+        finally:
+            paused.close()
+        restarted = Service(self.data_dir, {'agent': _DummyAdapter(isolation='clone')})
+        self.addCleanup(restarted.close)
+        # Idempotent replay still matches: isolation is outside the request digest.
+        self.assertEqual(restarted.submit('req-crash', 'agent', 'w', str(self.repo), 'edit_worktree')['id'], row['id'])
+        done = self._wait_terminal(restarted, row['id'])
+        self.assertEqual(done['state'], 'succeeded', done.get('result'))
+        self.assertEqual(done['workspace_isolation'], 'clone')
+        self.assertEqual(Path(done['workspace']).parent, self.data_dir / 'clones')
+
+    def test_clone_child_missing_gitdir_is_not_backfilled_from_parent(self):
+        adapter = _DummyAdapter(isolation='clone')
+        service = Service(self.data_dir, {'agent': adapter})
+        self.addCleanup(service.close)
+        parent = self._wait_terminal(service, service.submit(
+            'req-parent', 'agent', 'w', str(self.repo), 'edit_worktree')['id'])
+        self.assertEqual(parent['state'], 'succeeded')
+        calls = adapter.calls
+        child_spec = dict(
+            agent='agent', prompt='again', cwd=str(self.repo), mode='edit_worktree', timeout_seconds=60,
+            parent_id=parent['id'], workspace=parent['workspace'], baseline=parent['baseline'],
+            workspace_isolation='clone', workspace_commondir=parent['workspace_commondir'],
+            workspace_branch=parent['workspace_branch'], workspace_dev=parent['workspace_dev'],
+            workspace_ino=parent['workspace_ino'])  # workspace_gitdir deliberately missing
+        child = service.store.create('req-child', child_spec)
+        self.assertEqual(service._recover_workspace_lineage(child), {})
+        service.scheduler_wakeup.set()
+        done = self._wait_terminal(service, child['id'])
+        self.assertEqual(done['state'], 'failed')
+        self.assertEqual(done['result']['error_code'], 'WORKSPACE_GIT_TAMPERED')
+        self.assertEqual(adapter.calls, calls)
+        self.assertNotIn('workspace_gitdir', done)
 
 
 if __name__ == '__main__':

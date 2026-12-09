@@ -10,7 +10,7 @@ from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
                      DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL)
 from .store import Store
 from .gateway import Gateway, result_fields
-from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, workspace_key
+from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, task_isolation, workspace_key
 from .verification import Verification, validate
 
 
@@ -497,11 +497,9 @@ class Service:
         resolved = workspace_key(cwd)
         if any(workspace_key(t.get('workspace') or t['cwd']) == resolved for t in self.store.list_quarantined()):
             raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态')
-        task = self.store.create(request_id, spec)
+        task = self.store.create(request_id, spec, initial=self._initial_isolation(spec, adapter))
         policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(task)
         updates = {'permissions': policy}
-        if 'workspace_isolation' not in task and not task.get('workspace'):
-            updates['workspace_isolation'] = getattr(adapter, 'isolation', None) or DEFAULT_WORKSPACE_ISOLATION
         self.store.update(task['id'], **updates)
         task = self.store.get(task['id'])
         self.verification.track(task)
@@ -823,6 +821,40 @@ class Service:
         # Only submit() solidifies adapter.isolation; a legacy record without the key is worktree.
         return task.get('workspace_isolation', DEFAULT_WORKSPACE_ISOLATION)
 
+    @staticmethod
+    def _initial_isolation(spec, adapter):
+        """Isolation solidified in the same INSERT as the task (outside the idempotency digest)."""
+        if 'workspace_isolation' in spec or spec.get('workspace'):
+            return None
+        return {'workspace_isolation': getattr(adapter, 'isolation', None) or DEFAULT_WORKSPACE_ISOLATION}
+
+    @staticmethod
+    def _adapter_supported_isolation(adapter):
+        supported = getattr(adapter, 'supported_isolation', None)
+        inner = getattr(adapter, '_executor', None)
+        if supported is None and inner is not None:
+            supported = getattr(inner, 'supported_isolation', None)
+        if supported is None:
+            supported = (DEFAULT_WORKSPACE_ISOLATION,)
+        if not isinstance(supported, (list, tuple, set, frozenset)):
+            return ()
+        return tuple(supported)
+
+    def _check_task_isolation_supported(self, task):
+        """Re-check the recorded isolation against the adapter that will actually run the task.
+
+        A task queued under an older config (e.g. explicit clone) must never reach an adapter
+        that only supports worktree after a restart or config change.
+        """
+        from .adapters.base import CLI
+        isolation = task_isolation(task)
+        adapter = self.adapters[executor_id(task['agent'])]
+        if isolation not in self._adapter_supported_isolation(adapter) or (
+                isolation == 'clone' and isinstance(adapter, CLI)):
+            raise HubError('UNSUPPORTED_ISOLATION',
+                           f'执行器 {executor_id(task["agent"])} 不支持任务记录的工作区隔离方式 {isolation}，已拒绝准备工作区',
+                           {'workspace_isolation': isolation})
+
     def _dispatch_tasks(self):
         """Start queued tasks within global, per-agent and per-workspace limits."""
         with self.lock:
@@ -985,6 +1017,10 @@ class Service:
         workspace = task.get('workspace')
         if task.get('mode') != 'edit_worktree' or not workspace:
             return {}
+        # Lineage back-fill is a worktree-only legacy repair: a clone record missing identity
+        # fields is tampered and must fail closed in the backend, never be patched from ancestors.
+        if task_isolation(task) != 'worktree':
+            return {}
         target_key = workspace_key(workspace)
         needed = ('workspace_gitdir', 'workspace_commondir', 'workspace_branch')
         recovered = {k: task[k] for k in needed if task.get(k)}
@@ -1101,11 +1137,12 @@ class Service:
         if not task.get("acceptance"):
             timer.start()
         try:
+            if 'workspace_isolation' not in task and not task.get('workspace'):
+                task['workspace_isolation'] = self._resolved_task_isolation(task)
+            self._check_task_isolation_supported(task)
             recovered = self._recover_workspace_lineage(task)
             if recovered:
                 task.update(recovered)
-            if 'workspace_isolation' not in task and not task.get('workspace'):
-                task['workspace_isolation'] = self._resolved_task_isolation(task)
             prepared = self.workspaces.prepare(task)
             task.update(prepared, deadline=deadline, log_dir=str(self.root / 'logs' / ident),
                         media_artifact_root=str(self.gateway.artifact_root))

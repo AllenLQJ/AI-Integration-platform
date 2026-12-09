@@ -273,7 +273,12 @@ class ServiceTests(unittest.TestCase):
                 break
             time.sleep(.03)
         self.assertTrue(workspace)
-        reader = self.submit(request_id='dynamic-read', cwd=workspace, prompt='wait')
+        # The cwd guard forbids Hub worktrees as a task cwd, so target the same dynamic worktree
+        # the way continuations do: cwd is the real repo, workspace is the occupied worktree.
+        reader = self.service.submit('dynamic-read', 'fake', 'wait', str(repo), 'read_only',
+                                     workspace=workspace)
+        self.assertEqual(self.service.workspaces.planned_workspace(self.service.store.get(reader['id'])),
+                         workspace)
         time.sleep(.2)
         self.assertEqual(self.service.store.get(reader['id'])['state'], 'queued')
         self.assertEqual(self.fake.calls, 1)

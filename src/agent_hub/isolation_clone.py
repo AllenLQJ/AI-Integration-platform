@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import shutil
 import stat
 import tempfile
@@ -37,8 +38,14 @@ _CLONE_SUBMODULE_GUARDED_COMMANDS = frozenset({'status', 'diff'})
 _MIRRORED_CORE_FLAGS = ('ignorecase', 'precomposeunicode', 'symlinks')
 _JOURNAL_DIRNAME = '.journal'
 _JOURNAL_MAX_BYTES = 16 * 1024
-_JOURNAL_VERSION = 2
+_JOURNAL_VERSION = 3
 _JOURNAL_TMP_PREFIX = '.hub-journal-'
+# intent: written before update-ref (anchor may or may not exist); anchor: update-ref succeeded;
+# partial: .partial was created and its dev/ino journaled.
+_JOURNAL_PHASES = ('intent', 'anchor', 'partial')
+_ANCHOR_MESSAGE_PREFIX = 'agent-hub: clone anchor '
+_NONCE_RE = re.compile(r'^[0-9a-f]{32}$')
+_SHOW_REF_MISSING = 2
 _REFNAME_FORBIDDEN_CHARS = frozenset(' ~^:?*[\\/')
 
 
@@ -78,36 +85,50 @@ def _journal_path(clones_root, task_id):
     return Path(clones_root) / _JOURNAL_DIRNAME / (task_id + '.json')
 
 
-def _write_prepare_journal(clones_root, journal):
-    """Durably persist the prepare intent (repo identity, baseline, owned dir identity)."""
-    journal_dir = Path(clones_root) / _JOURNAL_DIRNAME
-    journal_dir.mkdir(exist_ok=True)
-    if not _is_real_dir(journal_dir):
-        raise HubError('WORKSPACE_PREPARE_FAILED', f'克隆准备日志目录不是真实目录: {journal_dir}')
-    payload = json.dumps(journal, ensure_ascii=False, sort_keys=True).encode('utf-8')
-    fd, tmp_name = tempfile.mkstemp(prefix=_JOURNAL_TMP_PREFIX, dir=str(journal_dir))
-    try:
-        with os.fdopen(fd, 'wb') as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_name, _journal_path(clones_root, journal['task_id']))
-    except BaseException:
-        try:
-            os.unlink(tmp_name)
-        except OSError:
-            pass
-        raise
-    try:
-        dir_fd = os.open(journal_dir, os.O_RDONLY)
-    except OSError:
+def _fsync_dir(path):
+    """fsync a directory so a create/rename inside it is durable; any failure is raised.
+
+    Windows cannot open a directory for fsync (NTFS journals metadata), so it is skipped there.
+    """
+    if os.name == 'nt':
         return
+    dir_fd = os.open(str(path), os.O_RDONLY)
     try:
         os.fsync(dir_fd)
-    except OSError:
-        pass
     finally:
         os.close(dir_fd)
+
+
+def _write_prepare_journal(clones_root, journal):
+    """Durably persist the prepare journal; any mkdir/open/write/fsync failure stops prepare."""
+    journal_dir = Path(clones_root) / _JOURNAL_DIRNAME
+    try:
+        try:
+            os.mkdir(journal_dir)
+            created = True
+        except FileExistsError:
+            created = False
+        if not _is_real_dir(journal_dir):
+            raise HubError('WORKSPACE_PREPARE_FAILED', f'克隆准备日志目录不是真实目录: {journal_dir}')
+        if created:
+            _fsync_dir(clones_root)
+        payload = json.dumps(journal, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        fd, tmp_name = tempfile.mkstemp(prefix=_JOURNAL_TMP_PREFIX, dir=str(journal_dir))
+        try:
+            with os.fdopen(fd, 'wb') as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, _journal_path(clones_root, journal['task_id']))
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        _fsync_dir(journal_dir)
+    except OSError as exc:
+        raise HubError('WORKSPACE_PREPARE_FAILED', f'写入克隆准备日志失败：{exc}') from exc
 
 
 def _remove_prepare_journal(clones_root, task_id):
@@ -131,7 +152,9 @@ def _read_prepare_journal(path):
     if not isinstance(data, dict) or data.get('version') != _JOURNAL_VERSION:
         return None
     if not all(isinstance(data.get(k), str) and data.get(k)
-               for k in ('task_id', 'branch', 'baseline', 'target', 'partial')):
+               for k in ('task_id', 'branch', 'baseline', 'target', 'partial', 'phase', 'nonce')):
+        return None
+    if data['phase'] not in _JOURNAL_PHASES or not _NONCE_RE.match(data['nonce']):
         return None
     repo = data.get('repo')
     if (not isinstance(repo, dict) or not isinstance(repo.get('commondir'), str) or not repo['commondir']
@@ -139,6 +162,8 @@ def _read_prepare_journal(path):
         return None
     dev, ino = data.get('dir_dev'), data.get('dir_ino')
     if not ((dev is None and ino is None) or (type(dev) is int and type(ino) is int)):
+        return None
+    if (data['phase'] == 'partial') != (dev is not None):
         return None
     return data
 
@@ -176,11 +201,38 @@ def _pinned_main_git(commondir, *args, timeout=30):
                             git_dir=str(commondir), ceiling=str(commondir.parent))
 
 
+def _anchor_message(nonce):
+    return _ANCHOR_MESSAGE_PREFIX + nonce
+
+
+def _ref_state(commondir, ref):
+    """Return 'present', 'absent' or 'error'; only show-ref's documented missing code means absent."""
+    probe = _pinned_main_git(commondir, 'show-ref', '--exists', ref)
+    if probe.returncode == 0:
+        return 'present'
+    if probe.returncode == _SHOW_REF_MISSING and 'fatal' not in (probe.stderr or '').lower():
+        return 'absent'
+    return 'error'
+
+
+def _anchor_owned(commondir, ref, journal):
+    """Prove the anchor is the one this prepare created: its reflog must be exactly one entry,
+    at the baseline, carrying this prepare's one-time nonce. Anything else is unproven.
+    """
+    log = _pinned_main_git(commondir, 'log', '-g', '--no-abbrev', '--format=%H %gs', ref, '--')
+    if log.returncode != 0:
+        return False
+    lines = [line for line in log.stdout.splitlines() if line.strip()]
+    expected = journal['baseline'].lower() + ' ' + _anchor_message(journal['nonce'])
+    return len(lines) == 1 and lines[0].strip().lower() == expected.lower()
+
+
 def _release_anchor(journal):
     """CAS-delete the journaled anchor in the identity-pinned main repository.
 
-    Never dereferences a symref. Returns (outcome, details): deleted / missing / moved are
-    settled; symref / failed leave the anchor in place and the journal must be kept.
+    Never dereferences a symref and never deletes an anchor whose reflog does not prove this
+    prepare created it. Returns (outcome, details): deleted / missing / moved are settled;
+    symref / unowned / failed leave the anchor in place and the journal must be kept.
     """
     repo = journal['repo']
     commondir = Path(repo['commondir'])
@@ -199,38 +251,44 @@ def _release_anchor(journal):
     symbolic = _pinned_main_git(commondir, 'symbolic-ref', '-q', ref)
     if symbolic.returncode == 0:
         return 'symref', dict(details, reason='anchor_is_symref', target=symbolic.stdout.strip())
+    state = _ref_state(commondir, ref)
+    if state == 'absent':
+        return 'missing', details
+    if state == 'error':
+        return 'failed', dict(details, reason='ref_read_failed')
+    if not _anchor_owned(commondir, ref, journal):
+        return 'unowned', dict(details, reason='ownership_unproven')
     deleted = _pinned_main_git(commondir, 'update-ref', '--no-deref', '-d', ref, baseline)
     if deleted.returncode == 0:
         return 'deleted', details
+    state = _ref_state(commondir, ref)
+    if state == 'absent':
+        return 'missing', details
+    if state == 'error':
+        return 'failed', dict(details, reason='ref_read_failed', stderr=deleted.stderr.strip()[:200])
     current = _pinned_main_git(commondir, 'rev-parse', '--verify', '--quiet', ref)
     actual = current.stdout.strip() if current.returncode == 0 else ''
     if not actual:
-        return 'missing', details
+        return 'failed', dict(details, reason='ref_read_failed', stderr=current.stderr.strip()[:200])
     if actual.lower() == baseline.lower():
         return 'failed', dict(details, reason='update_ref_failed', stderr=deleted.stderr.strip()[:200])
     return 'moved', dict(details, reason='anchor_moved', actual=actual)
 
 
-def _reclaim_owned_dir(path, dev, ino, allow_unidentified_empty=False):
+def _reclaim_owned_dir(path, dev, ino):
     """Remove a prepare-created directory only while lstat still shows the journaled dev/ino.
 
-    Returns 'absent', 'removed' or 'mismatch'. Without a journaled identity only an empty
-    directory (the instant after prepare's mkdir) may be removed, via rmdir.
+    Returns 'absent', 'removed', 'unrecorded' (no journaled identity: never removed, even
+    when empty) or 'mismatch'.
     """
     try:
         info = path.lstat()
     except FileNotFoundError:
         return 'absent'
+    if dev is None:
+        return 'unrecorded'
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         return 'mismatch'
-    if dev is None:
-        if not allow_unidentified_empty:
-            return 'mismatch'
-        try:
-            os.rmdir(path)
-        except OSError:
-            return 'mismatch'
-        return 'removed'
     if (info.st_dev, info.st_ino) != (dev, ino):
         return 'mismatch'
     shutil.rmtree(path)
@@ -241,14 +299,14 @@ def _rollback_journal(clones_root, journal, *, anchor_created, on_event):
     """Undo a failed prepare described by its journal; drop the journal only if fully settled."""
     task_id = journal['task_id']
     settled = True
-    for path, allow_empty in ((Path(journal['target']), False), (Path(journal['partial']), True)):
+    for path in (Path(journal['target']), Path(journal['partial'])):
         try:
-            state = _reclaim_owned_dir(path, journal['dir_dev'], journal['dir_ino'], allow_empty)
-            reason = 'identity_unverified'
+            state = _reclaim_owned_dir(path, journal['dir_dev'], journal['dir_ino'])
+            reason = 'identity_unrecorded' if state == 'unrecorded' else 'identity_unverified'
         except OSError:
             _log.warning('回收克隆目录失败: %s', path, exc_info=True)
             state, reason = 'mismatch', 'remove_failed'
-        if state == 'mismatch':
+        if state in {'mismatch', 'unrecorded'}:
             settled = False
             _emit(on_event, task_id, 'workspace_orphan_kept', {'path': str(path), 'reason': reason})
     if settled and anchor_created:
@@ -256,9 +314,9 @@ def _rollback_journal(clones_root, journal, *, anchor_created, on_event):
             outcome, details = _release_anchor(journal)
         except Exception as exc:
             outcome, details = 'failed', {'branch': journal['branch'], 'reason': f'release_error: {exc}'}
-        if outcome in {'moved', 'symref', 'failed'}:
+        if outcome in {'moved', 'symref', 'unowned', 'failed'}:
             _emit(on_event, task_id, 'workspace_anchor_kept', dict(details, cwd=journal['repo']['commondir']))
-        if outcome in {'symref', 'failed'}:
+        if outcome in {'symref', 'unowned', 'failed'}:
             settled = False
     if settled:
         _remove_prepare_journal(clones_root, task_id)
@@ -272,8 +330,9 @@ def cleanup_orphan_clones(clones_root, records=None, on_event=None):
     """Startup scan: roll back crashed prepares that a journal proves Hub started.
 
     Without records nothing is touched. Only a journaled target/partial whose dev/ino still
-    matches, with no task record referencing its path or branch, is removed; everything else
-    under clones/ (no journal, recorded, or identity unverified) is kept and reported.
+    matches, with no task record referencing its path, .partial path or branch, is removed;
+    everything else under clones/ (no journal, recorded, no or mismatched identity) is kept and
+    reported. An anchor is deleted only when its reflog proves this prepare created it.
     """
     root = Path(clones_root)
     if records is None or not _is_real_dir(root):
@@ -310,9 +369,16 @@ def cleanup_orphan_clones(clones_root, records=None, on_event=None):
                       {'journal': str(entry), 'reason': 'journal_invalid'})
                 continue
             journaled.update({task_id, task_id + '.partial'})
+            if _ws.workspace_key(partial) in paths:
+                # A record pointing at the .partial path is never ours to settle.
+                _emit(on_event, task_id, 'workspace_prepare_journal_kept',
+                      {'journal': str(entry), 'reason': 'partial_referenced'})
+                continue
             if _ws.workspace_key(target) in paths or journal['branch'] in branches:
                 _remove_prepare_journal(root, task_id)
                 continue
+            # Every phase may own an anchor (intent: update-ref may have run before the crash);
+            # _release_anchor only deletes one whose reflog carries this journal's nonce.
             if _rollback_journal(root, journal, anchor_created=True, on_event=on_event):
                 removed.append(task_id)
 
@@ -748,6 +814,49 @@ def check_object_format(repo_cwd):
     return fmt
 
 
+def verify_checkout_complete(repo_cwd, workspace, baseline):
+    """Prove checkout really wrote the baseline tree (git can exit 0 after ENOSPC short writes).
+
+    status --porcelain --untracked-files=no must be empty, and every non-empty regular blob in
+    ls-tree must exist as a non-empty regular file. Any doubt fails WORKSPACE_PREPARE_FAILED.
+    """
+    workspace = Path(workspace)
+    status = run_clone_git(
+        workspace, 'status', '--porcelain', '--untracked-files=no',
+        timeout=120, verify=False, overwrite_config=False, allow_prepare_ops=True,
+    )
+    if status.returncode != 0:
+        raise HubError('WORKSPACE_PREPARE_FAILED', '检出后核验工作区失败：' + status.stderr.strip()[:500])
+    if status.stdout.strip():
+        raise HubError(
+            'WORKSPACE_PREPARE_FAILED',
+            '检出后工作区与基线不一致（可能磁盘已满导致写入不完整）',
+            {'status': status.stdout.strip()[:500]},
+        )
+    tree = _ws.run_safe_git(repo_cwd, 'ls-tree', '-r', '-l', '-z', baseline, timeout=120)
+    if tree.returncode != 0:
+        raise HubError('WORKSPACE_PREPARE_FAILED', '检出后读取基线文件列表失败：' + tree.stderr.strip()[:500])
+    for entry in tree.stdout.split('\0'):
+        if not entry or '\t' not in entry:
+            continue
+        meta, name = entry.split('\t', 1)
+        parts = meta.split()
+        if len(parts) < 4 or parts[1] != 'blob' or not parts[0].startswith('100') or not parts[3].isdigit():
+            continue
+        if '\ufffd' in name:
+            continue  # Non-UTF-8 name cannot be mapped back reliably; status above still covers it.
+        try:
+            info = (workspace / name).lstat()
+        except OSError:
+            raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后缺少基线文件: {name}') from None
+        if not stat.S_ISREG(info.st_mode) or (int(parts[3]) > 0 and info.st_size == 0):
+            raise HubError(
+                'WORKSPACE_PREPARE_FAILED',
+                f'检出后文件不完整（可能磁盘已满）: {name}',
+                {'path': name, 'expected_bytes': int(parts[3]), 'actual_bytes': info.st_size},
+            )
+
+
 def prepare_clone_workspace(clones_root, task, on_event=None):
     """Prepare a new shared git clone workspace with anchor branch, config overwrite, and dev/ino capture.
 
@@ -785,11 +894,14 @@ def prepare_clone_workspace(clones_root, task, on_event=None):
 
     branch = 'hub/' + task['id']
     ref = 'refs/heads/' + branch
-    if _pinned_main_git(expected_commondir, 'show-ref', '--verify', '--quiet', ref).returncode == 0:
-        raise HubError('WORKSPACE_PREPARE_FAILED', f'锚分支 {branch} 已存在，拒绝复用')
+    if _ref_state(expected_commondir, ref) != 'absent':
+        raise HubError('WORKSPACE_PREPARE_FAILED', f'锚分支 {branch} 已存在或无法确认不存在，拒绝复用')
 
+    nonce = secrets.token_hex(16)
     journal = {
         'version': _JOURNAL_VERSION,
+        'phase': 'intent',
+        'nonce': nonce,
         'task_id': task['id'],
         'branch': branch,
         'baseline': baseline,
@@ -803,16 +915,18 @@ def prepare_clone_workspace(clones_root, task, on_event=None):
     anchor_created = False
     try:
         branch_res = _pinned_main_git(
-            expected_commondir, 'update-ref', '--no-deref', '-m', 'agent-hub: clone anchor',
+            expected_commondir, 'update-ref', '--no-deref', '--create-reflog', '-m', _anchor_message(nonce),
             ref, baseline, '0' * 40,
         )
         if branch_res.returncode != 0:
             raise HubError('WORKSPACE_PREPARE_FAILED', '创建锚分支失败：' + branch_res.stderr.strip()[:500])
         anchor_created = True
+        journal = dict(journal, phase='anchor')
+        _write_prepare_journal(clones_root, journal)
 
         os.mkdir(partial)
         partial_info = partial.lstat()
-        journal = dict(journal, dir_dev=partial_info.st_dev, dir_ino=partial_info.st_ino)
+        journal = dict(journal, phase='partial', dir_dev=partial_info.st_dev, dir_ino=partial_info.st_ino)
         _write_prepare_journal(clones_root, journal)
 
         with tempfile.TemporaryDirectory(prefix='hub-git-template-') as empty_template:
@@ -833,6 +947,7 @@ def prepare_clone_workspace(clones_root, task, on_event=None):
         )
         if checkout_res.returncode != 0:
             raise HubError('WORKSPACE_PREPARE_FAILED', '检出克隆工作区失败：' + checkout_res.stderr.strip()[:500])
+        verify_checkout_complete(cwd, partial, baseline)
 
         remote_res = run_clone_git(
             partial, 'remote', 'remove', 'origin',

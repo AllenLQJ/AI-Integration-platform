@@ -217,9 +217,12 @@ class Store:
             return dict(evidence, result_available=False, result_error_code='RESULT_UNAVAILABLE',
                         result_error='执行结果文件不可用，请检查数据目录或备份。')
 
-    def create(self, request_id, spec):
+    def create(self, request_id, spec, initial=None):
+        """Insert a queued task; `initial` fields are stored in the same INSERT but kept out of
+        the idempotency digest (derived server-side, e.g. solidified workspace_isolation)."""
         serialized = json.dumps(spec, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(serialized.encode()).hexdigest()
+        stored = json.dumps(dict(spec, **initial), sort_keys=True, ensure_ascii=False) if initial else serialized
         with self.connection(write=True) as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM tasks WHERE request_id=?', (request_id,)).fetchone()
@@ -232,7 +235,7 @@ class Store:
             db.execute(
                 'INSERT INTO tasks(id, request_id, digest, state, data, created, updated, '
                 'workspace_quarantined) VALUES (?,?,?,?,?,?,?,?)',
-                (ident, request_id, digest, 'queued', serialized, now, now, quarantined))
+                (ident, request_id, digest, 'queued', stored, now, now, quarantined))
             db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
                        (ident, 'state', '{"state":"queued"}', now))
             return self.decode(db.execute('SELECT * FROM tasks WHERE id=?', (ident,)).fetchone())
