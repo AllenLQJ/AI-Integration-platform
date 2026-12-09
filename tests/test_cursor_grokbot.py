@@ -126,12 +126,12 @@ class GrokBuildTests(unittest.TestCase):
         common_dir = (common_dir if common_dir.is_absolute() else wt / common_dir).resolve()
         return wt.resolve(), common_dir
 
-    def test_edit_worktree_sandbox_enabled_allows_shell_and_git_worktree_dirs(self):
+    def test_edit_worktree_sandbox_enabled_allows_shell_without_git_dir_access(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             wt, git_common_dir = self._make_git_worktree(root)
             task = dict(workspace=str(wt), log_dir=str(root / 'data/logs/task-wt'),
-                        mode='edit_worktree', prompt='run tests and commit')
+                        mode='edit_worktree', prompt='run tests')
             c = GrokBuild('unused', sandbox='enabled')
             with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
                 c.run(task, threading.Event(), lambda *args: None)
@@ -143,14 +143,13 @@ class GrokBuildTests(unittest.TestCase):
             self.assertNotIn('Write(*)', permissions['deny'])
             self.assertIn('Mcp(*:*)', permissions['deny'])
             self.assertIn('WebFetch(*)', permissions['deny'])
-            self.assertIn(f'Write({wt}/**)', permissions['allow'])
-            self.assertIn(f'Write({git_common_dir}/**)', permissions['allow'])
-            self.assertIn(f'Read({git_common_dir}/**)', permissions['allow'])
+            self.assertEqual(permissions['allow'], [f'Read({wt}/**)', f'Write({wt}/**)'])
+            self.assertFalse(any(str(git_common_dir) in entry or '.git' in entry for entry in permissions['allow']))
             args = c.command(task)
             self.assertIn('--sandbox', args)
             self.assertEqual(args[args.index('--sandbox') + 1], 'enabled')
-            self.assertIn('--add-dir', args)
-            self.assertEqual(args[args.index('--add-dir') + 1], str(git_common_dir))
+            self.assertNotIn('--add-dir', args)
+            self.assertNotIn(str(git_common_dir), args)
             for flag in ('--mode', 'ask', '--force', '--yolo', '--approve-mcps'):
                 self.assertNotIn(flag, args)
 
@@ -191,7 +190,9 @@ class GrokBuildTests(unittest.TestCase):
         self.assertTrue(edit_enabled['allows_file_read'])
         self.assertFalse(edit_enabled['os_sandbox'])
         self.assertEqual(edit_enabled['workspace'], 'git_worktree')
-        self.assertIn('git', edit_enabled['scope_note'])
+        self.assertIn('Seatbelt', edit_enabled['scope_note'])
+        self.assertIn('.git', edit_enabled['scope_note'])
+        self.assertIn('不能 git commit', edit_enabled['scope_note'])
 
         ro_enabled = enabled.permission_policy('read_only')
         self.assertFalse(ro_enabled['allows_commands'])
