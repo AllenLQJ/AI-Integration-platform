@@ -16,6 +16,8 @@ class GrokBot:
     remote_cancel = True
     cancel_scope = 'remote_session'
     cancellation_timeout = 12
+    default_isolation = 'worktree'
+    supported_isolation = ('worktree',)
 
     def __init__(self, name, credentials_file=None, state_file=None, env=None, session_id=None):
         if not isinstance(name, str) or not name.strip() or len(name) > 255:

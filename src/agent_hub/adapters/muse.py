@@ -16,6 +16,8 @@ class Muse:
     remote_cancel = True
     cancel_scope = 'remote_session'
     cancellation_timeout = 12
+    default_isolation = 'worktree'
+    supported_isolation = ('worktree',)
 
     def __init__(self, executable, args=None, env=None, session_id=None):
         self.executable = executable

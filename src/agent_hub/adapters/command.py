@@ -28,6 +28,9 @@ def _arguments(value):
 
 
 class Command(Executor):
+    default_isolation = 'worktree'
+    supported_isolation = ('worktree', 'clone')
+
     def __init__(self, config, context):
         if not isinstance(config, dict) or set(config) - _FIELDS:
             raise HubError('INVALID_CONFIG', 'Unknown command setting; use env_from for private environment references')

@@ -3,7 +3,7 @@ import os
 import stat
 import subprocess
 from pathlib import Path
-from .models import HubError
+from .models import DEFAULT_WORKSPACE_ISOLATION, WORKSPACE_ISOLATIONS, HubError
 
 _log = logging.getLogger(__name__)
 
@@ -296,10 +296,46 @@ def _utf8_len(text):
     return len(text.encode('utf-8'))
 
 
-class Workspaces:
+def task_isolation(task_or_name, default=DEFAULT_WORKSPACE_ISOLATION):
+    """Resolve the solidified workspace isolation backend name for a task or explicit name."""
+    raw = task_or_name.get('workspace_isolation') if isinstance(task_or_name, dict) else task_or_name
+    if raw is None:
+        return default
+    if not isinstance(raw, str) or raw not in WORKSPACE_ISOLATIONS:
+        raise HubError('INVALID_WORKSPACE', f'不支持的工作区隔离方式: {raw!r}')
+    return raw
+
+
+class IsolationBackend:
+    """Base interface for pluggable workspace isolation backends."""
+    name = None
+
     def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
-        self.root = Path(data_dir) / 'worktrees'
+        self.data_dir = Path(data_dir)
         self.max_artifact_bytes = max_artifact_bytes
+
+    def prepare(self, task):
+        raise NotImplementedError
+
+    def artifacts(self, task):
+        raise NotImplementedError
+
+    def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
+        raise NotImplementedError
+
+    def check_ref_integrity(self, task):
+        raise NotImplementedError
+
+    def cleanup(self, item):
+        raise NotImplementedError
+
+
+class WorktreeBackend(IsolationBackend):
+    name = 'worktree'
+
+    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
+        super().__init__(data_dir, max_artifact_bytes=max_artifact_bytes)
+        self.root = self.data_dir / 'worktrees'
 
     def prepare(self, task):
         cwd = Path(task['cwd']).resolve()
@@ -312,9 +348,11 @@ class Workspaces:
             preserved = {
                 k: task[k]
                 for k in ('workspace', 'baseline', 'excluded_untracked_files',
-                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch')
+                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch',
+                          'workspace_isolation')
                 if k in task
             }
+            preserved.setdefault('workspace_isolation', self.name)
             if task['mode'] == 'edit_worktree':
                 managed = (
                     'workspace_gitdir' in preserved
@@ -338,7 +376,7 @@ class Workspaces:
                             preserved['workspace_branch'] = candidate
             return preserved
         if task['mode'] in {'read_only', 'text_only', 'delegate'}:
-            return {'workspace': str(cwd)}
+            return {'workspace': str(cwd), 'workspace_isolation': self.name}
         if git(cwd, 'status', '--porcelain', '--untracked-files=no').strip():
             raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
         excluded = list(filter(None, git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
@@ -359,7 +397,33 @@ class Workspaces:
             'workspace_commondir': str(actual_common),
             'workspace_branch': branch,
             'ref_snapshot': ref_snapshot,
+            'workspace_isolation': self.name,
         }
+
+    def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
+        return verify_worktree_git_pointers(
+            workspace, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
+
+    def cleanup(self, item):
+        path = Path(item['path'])
+        if path.is_symlink():
+            raise HubError('WORKSPACE_GIT_TAMPERED', '工作区目录为符号链接，已拒绝清理')
+        if path.is_dir():
+            expected_gitdir = item.get('expected_gitdir')
+            expected_commondir = item.get('expected_commondir')
+            if expected_commondir is None and item.get('cwd'):
+                expected_commondir = str(git_common_dir(item['cwd']))
+            self.verify(
+                path,
+                expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir,
+            )
+            removed = run_safe_git(item['cwd'], 'worktree', 'remove', str(path), timeout=60)
+            if removed.returncode:
+                return '移除 worktree 失败：' + removed.stderr.strip()[:200]
+        branch_name = item.get('workspace_branch') or ('hub/' + item['task_id'])
+        branch = run_safe_git(item['cwd'], 'branch', '-d', branch_name, timeout=60)
+        return None if not branch.returncode else '保留分支 ' + branch_name + '：' + branch.stderr.strip()[:200]
 
     def _bounded_diff(self, cwd, baseline, budget, expected_gitdir=None, expected_commondir=None):
         """Stream git diff under a byte budget; kill before any blocking stderr EOF on overflow.
@@ -651,3 +715,92 @@ class Workspaces:
             if any(item.get('reason') == 'diff_budget_exceeded' for item in omitted):
                 result['diff'] = ''
         return result
+
+
+class CloneBackend(IsolationBackend):
+    """Placeholder for git-clone workspace isolation (implemented in T2/T3/T6)."""
+    name = 'clone'
+
+    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
+        super().__init__(data_dir, max_artifact_bytes=max_artifact_bytes)
+        self.root = self.data_dir / 'clones'
+
+    def _not_implemented(self, operation):
+        raise HubError(
+            'ISOLATION_NOT_IMPLEMENTED',
+            f'clone 工作区隔离后端尚未实现（{operation}），由后续任务提供',
+        )
+
+    def prepare(self, task):
+        self._not_implemented('prepare')
+
+    def artifacts(self, task):
+        self._not_implemented('artifacts')
+
+    def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
+        self._not_implemented('verify')
+
+    def check_ref_integrity(self, task):
+        self._not_implemented('check_ref_integrity')
+
+    def cleanup(self, item):
+        self._not_implemented('cleanup')
+
+
+ISOLATION_BACKENDS = {
+    'worktree': WorktreeBackend,
+    'clone': CloneBackend,
+}
+
+
+class Workspaces:
+    """Facade dispatching workspace lifecycle operations by task.workspace_isolation."""
+
+    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES, backends=None):
+        self.data_dir = Path(data_dir)
+        self.root = self.data_dir / 'worktrees'
+        self.max_artifact_bytes = max_artifact_bytes
+        registry = ISOLATION_BACKENDS if backends is None else backends
+        self._backends = {
+            name: cls(self.data_dir, max_artifact_bytes=max_artifact_bytes)
+            for name, cls in registry.items()
+        }
+
+    def backend_for(self, task_or_name):
+        name = task_isolation(task_or_name)
+        backend = self._backends.get(name)
+        if backend is None:
+            if name == 'container':
+                raise HubError('ISOLATION_NOT_IMPLEMENTED', 'container 工作区隔离后端尚未实现')
+            raise HubError('INVALID_WORKSPACE', f'未注册的工作区隔离后端: {name}')
+        return backend
+
+    def prepare(self, task):
+        return self.backend_for(task).prepare(task)
+
+    def _bounded_diff(self, cwd, baseline, budget, expected_gitdir=None, expected_commondir=None):
+        return self.backend_for(DEFAULT_WORKSPACE_ISOLATION)._bounded_diff(
+            cwd, baseline, budget,
+            expected_gitdir=expected_gitdir,
+            expected_commondir=expected_commondir,
+        )
+
+    def verify(self, task, workspace=None, *, expected_gitdir=None, expected_commondir=None):
+        target = workspace if workspace is not None else (task.get('workspace') if isinstance(task, dict) else None)
+        exp_gitdir = expected_gitdir if expected_gitdir is not None else (task.get('workspace_gitdir') if isinstance(task, dict) else None)
+        exp_common = expected_commondir if expected_commondir is not None else (task.get('workspace_commondir') if isinstance(task, dict) else None)
+        return self.backend_for(task).verify(
+            target,
+            expected_gitdir=exp_gitdir,
+            expected_commondir=exp_common,
+            task=task if isinstance(task, dict) else None,
+        )
+
+    def check_ref_integrity(self, task):
+        return self.backend_for(task).check_ref_integrity(task)
+
+    def artifacts(self, task):
+        return self.backend_for(task).artifacts(task)
+
+    def cleanup(self, item):
+        return self.backend_for(item).cleanup(item)

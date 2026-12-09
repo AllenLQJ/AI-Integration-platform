@@ -8,7 +8,8 @@ from .adapters.muse import Muse
 from .adapters.grok_build import GrokBuild
 from .adapters.grokbot import GrokBot
 from .adapters.remote import Remote
-from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError
+from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_WORKSPACE_ISOLATION,
+                     WORKSPACE_ISOLATIONS, HubError)
 
 
 def scheduler_options(root):
@@ -110,7 +111,7 @@ def adapters(root):
         elif item.get('kind') == 'command':
             from .adapters.command import Command
             from .plugins import ValidatedExecutor, plugin_context
-            options = {k: v for k, v in item.items() if k not in {'kind', 'enabled'}}
+            options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation'}}
             result[name] = ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
         elif item.get('kind') == 'codex':
             if name != 'codex':
@@ -158,7 +159,48 @@ def adapters(root):
                 result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),
                                    item.get('sandbox', 'enabled'), name)
             else: result[name] = cls(item['executable'], item.get('env'))
+    for name, adapter in result.items():
+        adapter.isolation = resolve_agent_isolation(name, items[name], adapter)
     return result
+
+
+def _adapter_isolation_spec(adapter):
+    inner = getattr(adapter, '_executor', None)
+    default = getattr(adapter, 'default_isolation', None)
+    if default is None and inner is not None:
+        default = getattr(inner, 'default_isolation', None)
+    if default is None:
+        default = DEFAULT_WORKSPACE_ISOLATION
+    supported = getattr(adapter, 'supported_isolation', None)
+    if supported is None and inner is not None:
+        supported = getattr(inner, 'supported_isolation', None)
+    if supported is None:
+        supported = (DEFAULT_WORKSPACE_ISOLATION,)
+    return default, supported
+
+
+def resolve_agent_isolation(name, item, adapter):
+    """Validate agents.<name>.isolation against valid enum values and adapter capabilities."""
+    raw = item.get('isolation')
+    if raw is not None:
+        if not isinstance(raw, str) or raw not in WORKSPACE_ISOLATIONS:
+            raise HubError('INVALID_CONFIG', f'agents.{name}.isolation 必须为 worktree、clone 或 container')
+        if raw == 'container':
+            raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
+    default_isolation, supported_isolation = _adapter_isolation_spec(adapter)
+    if not isinstance(default_isolation, str) or default_isolation not in WORKSPACE_ISOLATIONS:
+        raise HubError('INVALID_CONFIG', f'执行器 {name} 声明的 default_isolation 无效')
+    if (not isinstance(supported_isolation, (list, tuple, set, frozenset))
+            or any(not isinstance(v, str) or v not in WORKSPACE_ISOLATIONS for v in supported_isolation)):
+        raise HubError('INVALID_CONFIG', f'执行器 {name} 声明的 supported_isolation 无效')
+    isolation = raw if raw is not None else default_isolation
+    if isolation == 'container':
+        raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
+    if isolation not in supported_isolation:
+        raise HubError('INVALID_CONFIG', f'执行器 {name} 不支持 isolation={isolation}')
+    if isolation == 'clone':
+        raise HubError('INVALID_CONFIG', 'clone 尚未实现，由后续任务提供')
+    return isolation
 
 
 def remote_node_declaration(name, item, host):

@@ -12,6 +12,8 @@ class Remote:
     remote_cancel = True
     cancel_scope = 'remote_hub_task'
     cancellation_timeout = 12
+    default_isolation = 'worktree'
+    supported_isolation = ('worktree',)
 
     def __init__(self, host, python, data_dir, agent, cwd, mode, *, platform='posix', shell=None, node_id=None):
         self.client = SshClient(host, python, data_dir, platform=platform, shell=shell)

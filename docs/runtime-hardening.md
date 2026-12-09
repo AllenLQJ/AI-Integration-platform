@@ -183,3 +183,24 @@ Because `agy --sandbox` does not block writes outside the workspace or to `.git/
   - agy 没有可配置状态目录（`agy --help` 与二进制中均无）。`brain/`、`presence/`、`log/` 与摘要库
     `jetbox_summaries_proto.pb` 为所有 agy 会话共享，任务可改写其他会话的命令输出、锁、日志与摘要。
     不试图用伪造 `HOME` 等方式绕开。缓解：不信任执行器自述的检查结果，代跑检查以 Hub/总控直接运行命令的结果为准。
+
+## Pluggable Workspace Isolation
+
+Workspace lifecycle operations (`prepare`, `artifacts`, `verify`, `check_ref_integrity`,
+`cleanup`) are routed through a backend registry (`ISOLATION_BACKENDS` in `workspaces.py`)
+based on the per-task `workspace_isolation` field solidified at `prepare()` time:
+
+- **Configuration (`agents.<name>.isolation`)**: accepts `worktree`, `clone`, or `container`.
+  When omitted, Hub uses the adapter's declared `default_isolation` (currently `worktree` for
+  all adapters). Each adapter also declares `supported_isolation`; startup fails closed with
+  `INVALID_CONFIG` if the resolved isolation is not supported by the adapter, is unknown, or
+  is not yet implemented (`container` is a reserved enum value; `clone` is reserved for
+  subsequent stages and raises `INVALID_CONFIG` on startup / `ISOLATION_NOT_IMPLEMENTED` if
+  dispatched directly).
+- **Per-task solidification and legacy compatibility**: `prepare()` persists
+  `workspace_isolation` in task data. Legacy tasks without `workspace_isolation` default to
+  `worktree`. Continuation, executor switching, and cleanup consult the task record rather
+  than the current agent configuration.
+- **Backends**: `WorktreeBackend` preserves existing git worktree behavior unchanged;
+  `CloneBackend` is registered as an explicit fail-closed placeholder until the clone
+  isolation stages land.
