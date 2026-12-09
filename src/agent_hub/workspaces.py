@@ -17,6 +17,9 @@ _SAFE_GIT_CONFIG = (
     '-c', 'core.sshCommand=false',
     '-c', 'core.askPass=',
     '-c', 'credential.helper=',
+    '-c', 'diff.ignoreSubmodules=all',
+    '-c', 'submodule.recurse=false',
+    '-c', 'status.submoduleSummary=false',
 )
 
 
@@ -34,26 +37,38 @@ _STDERR_LIMIT = 64 * 1024
 _DIFF_READ_TIMEOUT = 30
 
 
-def safe_git_env(base_env=None):
+def safe_git_env(base_env=None, ceiling=None):
     """Build an isolated environment for Hub git invocations outside the sandbox."""
     source = os.environ if base_env is None else base_env
     env = {k: v for k, v in source.items() if not k.upper().startswith('GIT_')}
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = os.devnull
     env['GIT_TERMINAL_PROMPT'] = '0'
+    if ceiling is not None:
+        env['GIT_CEILING_DIRECTORIES'] = str(ceiling)
     return env
 
 
-def _filter_disable_config(cwd, extra_config=()):
+def _git_location_args(cwd, git_dir=None, work_tree=None):
+    location = ['-C', str(cwd)]
+    if git_dir is not None:
+        location.append(f'--git-dir={git_dir}')
+    if work_tree is not None:
+        location.append(f'--work-tree={work_tree}')
+    return location
+
+
+def _filter_disable_config(cwd, extra_config=(), git_dir=None, work_tree=None, ceiling=None):
     """Discover configured filter.<name>.* drivers safely and return -c overrides to disable them."""
     try:
         result = subprocess.run(
-            ['git', *_SAFE_GIT_CONFIG, *extra_config, '-C', str(cwd), 'config', '--name-only', '--null', '--get-regexp', r'^filter\.'],
+            ['git', *_SAFE_GIT_CONFIG, *extra_config, *_git_location_args(cwd, git_dir, work_tree),
+             'config', '--name-only', '--null', '--get-regexp', r'^filter\.'],
             capture_output=True,
             encoding='utf-8',
             errors='replace',
             timeout=10,
-            env=safe_git_env(),
+            env=safe_git_env(ceiling=ceiling),
         )
     except (OSError, subprocess.SubprocessError):
         return ()
@@ -80,7 +95,7 @@ def _filter_disable_config(cwd, extra_config=()):
     return tuple(overrides)
 
 
-def safe_git_command(cwd, *args, extra_config=()):
+def safe_git_command(cwd, *args, extra_config=(), git_dir=None, work_tree=None, ceiling=None):
     """Construct a hardened git argv with safe -c overrides, filter disables, and diff protections."""
     normalized = list(args)
     if normalized and normalized[0] == 'diff':
@@ -91,8 +106,10 @@ def safe_git_command(cwd, *args, extra_config=()):
             extra.append('--no-textconv')
         if extra:
             normalized = [normalized[0], *extra, *normalized[1:]]
-    filter_overrides = () if (normalized and normalized[0] == 'config') else _filter_disable_config(cwd, extra_config=extra_config)
-    return ['git', *_SAFE_GIT_CONFIG, *extra_config, *filter_overrides, '-C', str(cwd), *normalized]
+    filter_overrides = () if (normalized and normalized[0] == 'config') else _filter_disable_config(
+        cwd, extra_config=extra_config, git_dir=git_dir, work_tree=work_tree, ceiling=ceiling)
+    return ['git', *_SAFE_GIT_CONFIG, *extra_config, *filter_overrides,
+            *_git_location_args(cwd, git_dir, work_tree), *normalized]
 
 
 def _same_path(left, right):
@@ -248,32 +265,38 @@ def verify_worktree_git_pointers(workspace, expected_gitdir=None, expected_commo
     return actual_gitdir, actual_common
 
 
-def run_safe_git(cwd, *args, timeout=30, check=False, expected_gitdir=None, expected_commondir=None, extra_config=()):
+def run_safe_git(cwd, *args, timeout=30, check=False, expected_gitdir=None, expected_commondir=None, extra_config=(),
+                 git_dir=None, work_tree=None, ceiling=None):
     """Run git outside the sandbox with hardened config, isolated env, and optional pointer check."""
     if expected_gitdir is not None or expected_commondir is not None:
         verify_worktree_git_pointers(cwd, expected_gitdir=expected_gitdir,
                                      expected_commondir=expected_commondir)
     result = subprocess.run(
-        safe_git_command(cwd, *args, extra_config=extra_config),
+        safe_git_command(cwd, *args, extra_config=extra_config,
+                         git_dir=git_dir, work_tree=work_tree, ceiling=ceiling),
         capture_output=True,
         encoding='utf-8',
         errors='replace',
         timeout=timeout,
-        env=safe_git_env(),
+        env=safe_git_env(ceiling=ceiling),
     )
     if check and result.returncode:
         raise HubError('INVALID_WORKSPACE', 'Git 操作失败：' + result.stderr[:500])
     return result
 
 
-def popen_safe_git(cwd, *args, expected_gitdir=None, expected_commondir=None, extra_config=(), **popen_kwargs):
+def popen_safe_git(cwd, *args, expected_gitdir=None, expected_commondir=None, extra_config=(),
+                   git_dir=None, work_tree=None, ceiling=None, **popen_kwargs):
     """Launch a hardened git subprocess with isolated env and optional pointer check."""
     if expected_gitdir is not None or expected_commondir is not None:
         verify_worktree_git_pointers(cwd, expected_gitdir=expected_gitdir,
                                      expected_commondir=expected_commondir)
     popen_kwargs = dict(popen_kwargs)
-    popen_kwargs['env'] = safe_git_env(popen_kwargs.get('env'))
-    return subprocess.Popen(safe_git_command(cwd, *args, extra_config=extra_config), **popen_kwargs)
+    popen_kwargs['env'] = safe_git_env(popen_kwargs.get('env'), ceiling=ceiling)
+    return subprocess.Popen(
+        safe_git_command(cwd, *args, extra_config=extra_config,
+                         git_dir=git_dir, work_tree=work_tree, ceiling=ceiling),
+        **popen_kwargs)
 
 
 def git(cwd, *args, expected_gitdir=None, expected_commondir=None):
@@ -774,9 +797,9 @@ class CloneBackend(IsolationBackend):
             f'clone 工作区隔离后端尚未实现（{operation}），由后续任务提供',
         )
 
-    def cleanup_orphan_partials(self):
-        from .isolation_clone import cleanup_orphan_partials
-        return cleanup_orphan_partials(self.root)
+    def cleanup_orphan_partials(self, records=None, on_event=None):
+        from .isolation_clone import cleanup_orphan_clones
+        return cleanup_orphan_clones(self.root, records=records, on_event=on_event)
 
     def prepare(self, task):
         from .isolation_clone import (
@@ -810,7 +833,7 @@ class CloneBackend(IsolationBackend):
                     expected_dev=preserved.get('workspace_dev'),
                     expected_ino=preserved.get('workspace_ino'),
                 )
-                overwrite_clone_git_config(workspace)
+                overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
                 preserved['workspace_gitdir'] = str(actual_gitdir)
                 preserved['workspace_commondir'] = str(actual_common)
                 preserved['workspace_dev'] = dev
@@ -866,7 +889,7 @@ class CloneBackend(IsolationBackend):
             expected_dev=expected_dev,
             expected_ino=expected_ino,
         )
-        overwrite_clone_git_config(cwd)
+        overwrite_clone_git_config(cwd, expected_commondir=expected_commondir)
         return self._collect_artifacts_with(
             task,
             cwd,
@@ -930,13 +953,13 @@ class Workspaces:
         backend = self.backend_for(isolation if isolation is not None else task)
         return str(backend.root / task['id'])
 
-    def cleanup_orphan_partials(self):
-        """Scan and remove orphan *.partial clone directories at startup."""
+    def cleanup_orphan_partials(self, records=None, on_event=None):
+        """Startup scan: remove *.partial dirs and, given task records, unowned clones/anchors."""
         removed = []
         for backend in self._backends.values():
             hook = getattr(backend, 'cleanup_orphan_partials', None)
             if callable(hook):
-                removed.extend(hook())
+                removed.extend(hook(records=records, on_event=on_event))
         return removed
 
     def prepare(self, task):

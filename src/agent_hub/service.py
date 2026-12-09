@@ -38,7 +38,7 @@ class Service:
         self.verification_join_seconds = verification_config['join_seconds']
         self.max_auto_rework = verification_config['max_auto_rework']
         self.workspaces = Workspaces(self.root)
-        self.workspaces.cleanup_orphan_partials()
+        self.workspaces.cleanup_orphan_partials(records=self.store.list(), on_event=self.store.event)
         self.adapters = adapters
         self.concurrency = concurrency
         self.per_agent_concurrency = dict(per_agent_concurrency or {})

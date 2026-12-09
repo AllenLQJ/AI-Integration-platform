@@ -1,9 +1,9 @@
+import json
 import logging
 import os
 import re
 import shutil
 import stat
-import sys
 import tempfile
 from pathlib import Path
 
@@ -30,6 +30,11 @@ _FORBIDDEN_GIT_ENTRIES = (
     ('info', 'grafts'),
     ('objects', 'info', 'http-alternates'),
 )
+_CLONE_SUBMODULE_GUARDED_COMMANDS = frozenset({'status', 'diff'})
+_MIRRORED_CORE_FLAGS = ('ignorecase', 'precomposeunicode', 'symlinks')
+_JOURNAL_DIRNAME = '.journal'
+_JOURNAL_MAX_BYTES = 16 * 1024
+_REFNAME_FORBIDDEN_CHARS = frozenset(' ~^:?*[\\/')
 
 
 def _safe_remove_path(path):
@@ -67,6 +72,178 @@ def cleanup_orphan_partials(clones_root):
     return removed
 
 
+def _is_real_dir(path):
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        return False
+    return stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode)
+
+
+def _journal_path(clones_root, task_id):
+    return Path(clones_root) / _JOURNAL_DIRNAME / (task_id + '.json')
+
+
+def _write_prepare_journal(clones_root, task_id, *, cwd, branch, baseline):
+    """Persist which anchor branch a prepare created so a crashed prepare can be undone at startup."""
+    journal_dir = Path(clones_root) / _JOURNAL_DIRNAME
+    journal_dir.mkdir(exist_ok=True)
+    if not _is_real_dir(journal_dir):
+        raise HubError('WORKSPACE_PREPARE_FAILED', f'克隆准备日志目录不是真实目录: {journal_dir}')
+    payload = json.dumps(
+        {'task_id': task_id, 'cwd': str(cwd), 'branch': branch, 'baseline': baseline},
+        ensure_ascii=False,
+    ).encode('utf-8')
+    fd, tmp_name = tempfile.mkstemp(prefix='.hub-journal-', dir=str(journal_dir))
+    try:
+        with os.fdopen(fd, 'wb') as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, _journal_path(clones_root, task_id))
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _remove_prepare_journal(clones_root, task_id):
+    try:
+        _safe_remove_path(_journal_path(clones_root, task_id))
+    except OSError:
+        _log.warning('清理克隆准备日志失败: %s', task_id, exc_info=True)
+
+
+def _read_prepare_journal(path):
+    try:
+        info = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or info.st_size > _JOURNAL_MAX_BYTES:
+        return None
+    try:
+        data = json.loads(path.read_bytes().decode('utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if not all(isinstance(data.get(k), str) and data.get(k) for k in ('task_id', 'cwd', 'branch', 'baseline')):
+        return None
+    return data
+
+
+def _referenced_workspaces(records):
+    paths, branches = set(), set()
+    for record in records:
+        workspace = record.get('workspace')
+        if isinstance(workspace, str) and workspace:
+            try:
+                paths.add(_ws.workspace_key(workspace))
+            except OSError:
+                paths.add(os.path.normcase(os.path.abspath(workspace)))
+        branch = record.get('workspace_branch')
+        if isinstance(branch, str) and branch:
+            branches.add(branch[len('refs/heads/'):] if branch.startswith('refs/heads/') else branch)
+    return paths, branches
+
+
+def _release_orphan_anchor(task_id, journal, on_event):
+    """CAS-delete an orphan anchor branch only while it still points at the recorded baseline."""
+    cwd = Path(journal['cwd'])
+    branch = journal['branch']
+    baseline = journal['baseline']
+    ref = f'refs/heads/{branch}'
+    if not cwd.is_dir() or not _HEX_SHA_RE.match(baseline):
+        return 'skipped'
+    deleted = _ws.run_safe_git(cwd, 'update-ref', '-d', ref, baseline, timeout=30)
+    if deleted.returncode == 0:
+        return 'deleted'
+    current = _ws.run_safe_git(cwd, 'rev-parse', '--verify', '--quiet', ref, timeout=30)
+    actual = current.stdout.strip() if current.returncode == 0 else ''
+    if not actual:
+        return 'missing'
+    _log.warning('孤儿锚分支 %s 已被移动（%s -> %s），保留不删', branch, baseline, actual)
+    if on_event is not None:
+        try:
+            on_event(task_id, 'workspace_anchor_kept', {
+                'branch': branch, 'baseline': baseline, 'actual': actual,
+                'reason': 'anchor_moved', 'cwd': str(cwd),
+            })
+        except Exception:
+            _log.warning('记录锚分支保留事件失败: %s', branch, exc_info=True)
+    return 'kept'
+
+
+def cleanup_orphan_clones(clones_root, records=None, on_event=None):
+    """Startup scan: drop *.partial, plus clones/<id> and hub/<id> anchors that no task record owns.
+
+    Without records only *.partial entries are touched. A clone directory or anchor branch
+    referenced by any task record (workspace / workspace_branch) is never removed; anchors are
+    deleted via update-ref CAS against the journaled baseline and kept if someone moved them.
+    """
+    root = Path(clones_root)
+    removed = cleanup_orphan_partials(root)
+    if records is None or not _is_real_dir(root):
+        return removed
+    paths, branches = _referenced_workspaces(records)
+    owned_ids = set()
+
+    journal_dir = root / _JOURNAL_DIRNAME
+    if _is_real_dir(journal_dir):
+        for entry in list(journal_dir.iterdir()):
+            if not entry.name.endswith('.json'):
+                try:
+                    _safe_remove_path(entry)
+                except OSError:
+                    _log.warning('清理克隆准备日志临时文件失败: %s', entry, exc_info=True)
+                continue
+            task_id = entry.name[:-len('.json')]
+            journal = _read_prepare_journal(entry)
+            valid = (
+                journal is not None
+                and _is_valid_task_id(task_id)
+                and journal['task_id'] == task_id
+                and journal['branch'] == 'hub/' + task_id
+            )
+            target = root / task_id
+            owned = valid and (
+                _ws.workspace_key(target) in paths or journal['branch'] in branches
+            )
+            if owned:
+                owned_ids.add(task_id)
+            elif valid:
+                try:
+                    if _safe_remove_path(target):
+                        removed.append(task_id)
+                except OSError:
+                    _log.warning('清理孤儿克隆目录失败: %s', target, exc_info=True)
+                    continue
+                try:
+                    _release_orphan_anchor(task_id, journal, on_event)
+                except Exception:
+                    _log.warning('清理孤儿锚分支失败: %s', journal['branch'], exc_info=True)
+                    continue
+            try:
+                _safe_remove_path(entry)
+            except OSError:
+                _log.warning('清理克隆准备日志失败: %s', entry, exc_info=True)
+
+    for entry in list(root.iterdir()):
+        name = entry.name
+        if name.startswith('.') or name.endswith('.partial') or name in removed or name in owned_ids:
+            continue
+        if _ws.workspace_key(entry) in paths:
+            continue
+        try:
+            if _safe_remove_path(entry):
+                removed.append(name)
+        except OSError:
+            _log.warning('清理孤儿克隆目录失败: %s', entry, exc_info=True)
+    return removed
+
+
 def expected_alternates_bytes(expected_commondir):
     """Return the exact expected bytes for .git/objects/info/alternates."""
     objects_dir = Path(expected_commondir).resolve() / 'objects'
@@ -74,21 +251,44 @@ def expected_alternates_bytes(expected_commondir):
     return (rendered + '\n').encode('utf-8')
 
 
-def _clone_git_config_template():
+def main_repo_core_flags(expected_commondir):
+    """Read filesystem-dependent core.* booleans from the main repository config file (no includes)."""
+    if not expected_commondir:
+        return {}
+    common = Path(expected_commondir)
+    pattern = r'^core\.(' + '|'.join(_MIRRORED_CORE_FLAGS) + r')$'
+    try:
+        result = _ws.run_safe_git(
+            common, 'config', '--file', str(common / 'config'), '--bool', '--get-regexp', pattern,
+            timeout=10,
+        )
+    except (OSError, ValueError):
+        return {}
+    if result.returncode != 0:
+        return {}
+    flags = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.strip().partition(' ')
+        name = key.lower()[len('core.'):]
+        if name in _MIRRORED_CORE_FLAGS and value in {'true', 'false'}:
+            flags[name] = value
+    return flags
+
+
+def _clone_git_config_template(core_flags=None):
     """Return the clean Hub-owned .git/config template (whole overwrite, not blacklist)."""
+    flags = core_flags or {}
     lines = [
         '[core]',
         '\trepositoryformatversion = 0',
         f'\tfilemode = {"false" if os.name == "nt" else "true"}',
         '\tbare = false',
         '\tlogallrefupdates = true',
+        '\tuntrackedCache = false',
     ]
-    if sys.platform == 'darwin':
-        lines.append('\tignorecase = true')
-        lines.append('\tprecomposeunicode = true')
-    elif os.name == 'nt':
-        lines.append('\tsymlinks = false')
-        lines.append('\tignorecase = true')
+    for name in _MIRRORED_CORE_FLAGS:
+        if flags.get(name) in {'true', 'false'}:
+            lines.append(f'\t{name} = {flags[name]}')
     lines.extend([
         '[user]',
         '\tname = Agent Hub',
@@ -106,6 +306,16 @@ def _require_real_dir(path, label):
         raise HubError('WORKSPACE_GIT_TAMPERED', f'克隆工作区缺少 {label}，已拒绝执行 git') from None
     if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
         raise HubError('WORKSPACE_GIT_TAMPERED', f'克隆工作区 {label} 不是真实目录，已拒绝执行 git')
+    return info
+
+
+def _require_real_file(path, label):
+    try:
+        info = Path(path).lstat()
+    except OSError:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'克隆工作区缺少 {label}，已拒绝执行 git') from None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'克隆工作区 {label} 不是普通文件，已拒绝执行 git')
     return info
 
 
@@ -147,6 +357,9 @@ def verify_clone_identity(
 
     dot_git = ws / '.git'
     _require_real_dir(dot_git, '.git')
+    # Without a real HEAD/refs git stops treating .git as a repository and searches upward.
+    _require_real_file(dot_git / 'HEAD', '.git/HEAD')
+    _require_real_dir(dot_git / 'refs', '.git/refs')
 
     # If .git/info exists, it must not be a symlink (prevents hiding info/grafts).
     info_dir = dot_git / 'info'
@@ -204,14 +417,14 @@ def verify_clone_identity(
     return ws.resolve() / '.git', Path(expected_commondir).resolve(), ws_info.st_dev, ws_info.st_ino
 
 
-def overwrite_clone_git_config(workspace):
+def overwrite_clone_git_config(workspace, expected_commondir=None):
     """Atomically overwrite clone .git/config with Hub template and delete hooks/ and info/."""
     ws = Path(workspace)
     _require_real_dir(ws, '工作区目录')
     dot_git = ws / '.git'
     _require_real_dir(dot_git, '.git')
 
-    payload = _clone_git_config_template()
+    payload = _clone_git_config_template(main_repo_core_flags(expected_commondir))
     tmp_path = None
     try:
         fd, tmp_name = tempfile.mkstemp(prefix='.hub-config-', dir=str(dot_git))
@@ -236,6 +449,18 @@ def overwrite_clone_git_config(workspace):
             _safe_remove_path(dot_git / name)
         except OSError as exc:
             raise HubError('WORKSPACE_PREPARE_FAILED', f'清理克隆 .git/{name} 失败：{exc}') from exc
+
+
+def clone_git_location(workspace):
+    """Pin git to the clone's own .git so a broken clone can never fall through to a parent repo."""
+    ws = Path(os.path.abspath(workspace))
+    return {'git_dir': str(ws / '.git'), 'work_tree': str(ws), 'ceiling': str(ws.parent)}
+
+
+def _clone_git_args(args):
+    if args[0] in _CLONE_SUBMODULE_GUARDED_COMMANDS and '--ignore-submodules=all' not in args:
+        return (args[0], '--ignore-submodules=all', *args[1:])
+    return args
 
 
 def run_clone_git(
@@ -263,13 +488,14 @@ def run_clone_git(
             expected_ino=expected_ino,
         )
     if overwrite_config:
-        overwrite_clone_git_config(workspace)
+        overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
     return _ws.run_safe_git(
         workspace,
-        *args,
+        *_clone_git_args(args),
         timeout=timeout,
         check=check,
         extra_config=CLONE_EXTRA_GIT_CONFIG,
+        **clone_git_location(workspace),
     )
 
 
@@ -296,11 +522,12 @@ def popen_clone_git(
             expected_ino=expected_ino,
         )
     if overwrite_config:
-        overwrite_clone_git_config(workspace)
+        overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
     return _ws.popen_safe_git(
         workspace,
-        *args,
+        *_clone_git_args(args),
         extra_config=CLONE_EXTRA_GIT_CONFIG,
+        **clone_git_location(workspace),
         **popen_kwargs,
     )
 
@@ -361,13 +588,22 @@ def check_disk_space(target_parent, checkout_bytes, multiplier=CLONE_DISK_MULTIP
     return usage.free
 
 
+def _is_valid_task_id(task_id):
+    """Task IDs become both clones/<id> and refs/heads/hub/<id>; enforce path and refname rules."""
+    if not isinstance(task_id, str) or not task_id or task_id == '@':
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7f or ch.isspace() or ch in _REFNAME_FORBIDDEN_CHARS
+           for ch in task_id):
+        return False
+    if '..' in task_id or '@{' in task_id:
+        return False
+    if task_id.startswith('.') or task_id.endswith('.'):
+        return False
+    return not (task_id.endswith('.lock') or task_id.endswith('.partial'))
+
+
 def _validate_task_id(clones_root, task_id):
-    if (not isinstance(task_id, str)
-            or not task_id
-            or '/' in task_id
-            or '\\' in task_id
-            or task_id in {'.', '..'}
-            or task_id.endswith('.partial')):
+    if not _is_valid_task_id(task_id):
         raise HubError('INVALID_WORKSPACE', f'非法任务 ID，无法构造克隆目录: {task_id!r}')
     root = Path(clones_root)
     target = root / task_id
@@ -375,6 +611,22 @@ def _validate_task_id(clones_root, task_id):
     if target.parent != root or partial.parent != root:
         raise HubError('INVALID_WORKSPACE', f'克隆路径越界: {task_id!r}')
     return target, partial
+
+
+def check_object_format(repo_cwd):
+    """Reject repositories whose object format is not sha1 (the clone config template is v0/sha1)."""
+    result = _ws.run_safe_git(repo_cwd, 'rev-parse', '--show-object-format', timeout=30)
+    fmt = result.stdout.strip().lower() if result.returncode == 0 else ''
+    if not fmt:
+        configured = _ws.run_safe_git(repo_cwd, 'config', '--get', 'extensions.objectformat', timeout=30)
+        fmt = (configured.stdout.strip().lower() if configured.returncode == 0 else '') or 'sha1'
+    if fmt != 'sha1':
+        raise HubError(
+            'WORKSPACE_PREPARE_FAILED',
+            f'主仓库对象格式为 {fmt}，clone 隔离仅支持 sha1 仓库；请改用 worktree 隔离',
+            {'object_format': fmt},
+        )
+    return fmt
 
 
 def _cleanup_failed_prepare(*, cwd, partial, target=None, branch=None, baseline=None):
@@ -392,7 +644,9 @@ def _cleanup_failed_prepare(*, cwd, partial, target=None, branch=None, baseline=
     if branch and baseline:
         try:
             # Atomic CAS delete: removes anchor branch only if it still points to baseline.
-            _ws.run_safe_git(cwd, 'update-ref', '-d', f'refs/heads/{branch}', baseline, timeout=30)
+            deleted = _ws.run_safe_git(cwd, 'update-ref', '-d', f'refs/heads/{branch}', baseline, timeout=30)
+            if deleted.returncode != 0:
+                _log.warning('锚分支 %s 未删除（可能已被移动）：%s', branch, deleted.stderr.strip()[:200])
         except Exception:
             _log.warning('清理锚分支 %s 失败', branch, exc_info=True)
 
@@ -407,6 +661,7 @@ def prepare_clone_workspace(clones_root, task):
         raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
 
     excluded = list(filter(None, _ws.git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
+    check_object_format(cwd)
     baseline = task.get('baseline') or _ws.git(cwd, 'rev-parse', 'HEAD').strip()
     check_baseline_exists(cwd, baseline)
 
@@ -429,6 +684,7 @@ def prepare_clone_workspace(clones_root, task):
         if branch_res.returncode != 0:
             raise HubError('WORKSPACE_PREPARE_FAILED', '创建锚分支失败：' + branch_res.stderr.strip()[:500])
         anchor_created = True
+        _write_prepare_journal(clones_root, task['id'], cwd=cwd, branch=branch, baseline=baseline)
 
         _safe_remove_path(partial)
         with tempfile.TemporaryDirectory(prefix='hub-git-template-') as empty_template:
@@ -457,7 +713,7 @@ def prepare_clone_workspace(clones_root, task):
         if remote_res.returncode != 0:
             raise HubError('WORKSPACE_PREPARE_FAILED', '移除克隆 origin 失败：' + remote_res.stderr.strip()[:500])
 
-        overwrite_clone_git_config(partial)
+        overwrite_clone_git_config(partial, expected_commondir=expected_commondir)
 
         os.rename(partial, target)
         renamed = True
@@ -490,6 +746,8 @@ def prepare_clone_workspace(clones_root, task):
             branch=branch if anchor_created else None,
             baseline=baseline,
         )
+        if anchor_created:
+            _remove_prepare_journal(clones_root, task['id'])
         if isinstance(exc, HubError) and exc.code in {
             'WORKSPACE_PREPARE_FAILED', 'WORKSPACE_OBJECTS_MISSING',
             'DIRTY_WORKSPACE', 'INVALID_WORKSPACE',
