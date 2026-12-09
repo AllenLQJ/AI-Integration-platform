@@ -1,4 +1,5 @@
 import json
+import re
 import tempfile
 import threading
 import time
@@ -10,7 +11,7 @@ from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.config import adapters, scheduler_options
 from agent_hub.models import HubError
 from agent_hub.processes import SpawnError
-from agent_hub.seatbelt import SANDBOX_EXEC
+from agent_hub.seatbelt import SANDBOX_EXEC, _unique_variants
 
 
 class AntigravityTests(unittest.TestCase):
@@ -36,10 +37,10 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(argv[4], '/usr/bin/true')
         self.assertIn('--dangerously-skip-permissions', argv[4:])
         self.assertNotIn('--mode', argv[4:])
-        # read_only profile must not allow writing workspace or ~/.gemini/antigravity-cli.
+        # read_only profile must not allow writing the workspace.
         self.assertNotIn('(subpath "/private/tmp/ws")', argv[2])
         self.assertNotIn('(subpath "/tmp/ws")', argv[2])
-        self.assertNotIn('antigravity-cli', argv[2])
+        self._assert_agy_runtime_allows(argv[2])
         self.assertTrue(policy['enforced'])
         self.assertFalse(policy['allows_write'])
         self.assertTrue(policy['os_sandbox'])
@@ -62,12 +63,79 @@ class AntigravityTests(unittest.TestCase):
         self.assertIn('--dangerously-skip-permissions', argv[4:])
         self.assertIn('(deny file-write* (subpath "/"))', argv[2])
         self.assertIn('hub/task-edit-1', argv[2])
-        self.assertNotIn('antigravity-cli', argv[2])
+        self._assert_agy_runtime_allows(argv[2])
         self.assertTrue(policy['enforced'])
         self.assertTrue(policy['allows_write'])
         self.assertTrue(policy['os_sandbox'])
         self.assertEqual(policy['workspace'], 'git_worktree')
         self.assertEqual(policy['enforced_by'], 'antigravity_seatbelt_and_worktree')
+
+    def _assert_agy_runtime_allows(self, profile):
+        root = Path.home() / '.gemini' / 'antigravity-cli'
+        for sub in ('brain', 'presence', 'log'):
+            for variant in _unique_variants([root / sub]):
+                self.assertIn(f'(subpath "{variant}")', profile)
+        for name in (
+            'jetbox_summaries_proto.pb',
+            'jetbox_summaries_proto.pb-journal',
+            'jetbox_summaries_proto.pb-wal',
+            'jetbox_summaries_proto.pb-shm',
+        ):
+            for variant in _unique_variants([root / name]):
+                self.assertIn(f'(literal "{variant}")', profile)
+        for variant in _unique_variants([root]):
+            pattern = (
+                '^' + re.escape(variant)
+                + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
+            )
+            self.assertIn(f'(regex #"{pattern}")', profile)
+            self.assertNotIn(f'(subpath "{variant}")', profile)
+        self.assertNotIn('settings.json', profile)
+        self.assertNotIn(f'{root}/bin', profile)
+        self.assertNotIn('conversation_summaries', profile)
+        self.assertNotIn('bin/agentapi', profile)
+
+    def test_agy_runtime_allows_cover_realpath_and_private_aliases(self):
+        fake_home = Path('/tmp/agy-home-seatbelt')
+        with mock.patch('agent_hub.adapters.antigravity.Path.home', return_value=fake_home):
+            with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+                profiles = [
+                    self.adapter.command({
+                        'id': 'task-agy-paths',
+                        'prompt': 'check',
+                        'mode': mode,
+                        'workspace': '/tmp/agy-ws',
+                        'workspace_gitdir': '/tmp/agy-repo/.git/worktrees/agy-ws',
+                        'workspace_commondir': '/tmp/agy-repo/.git',
+                        'workspace_branch': 'hub/task-agy-paths',
+                    })[2]
+                    for mode in ('read_only', 'edit_worktree')
+                ]
+        root = '/tmp/agy-home-seatbelt/.gemini/antigravity-cli'
+        private = '/private' + root
+        for profile in profiles:
+            for base in (root, private):
+                for sub in ('brain', 'presence', 'log'):
+                    self.assertIn(f'(subpath "{base}/{sub}")', profile)
+                self.assertNotIn(f'(subpath "{base}")', profile)
+                for name in (
+                    'jetbox_summaries_proto.pb',
+                    'jetbox_summaries_proto.pb-journal',
+                    'jetbox_summaries_proto.pb-wal',
+                    'jetbox_summaries_proto.pb-shm',
+                ):
+                    self.assertIn(f'(literal "{base}/{name}")', profile)
+                pattern = (
+                    '^' + re.escape(base)
+                    + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
+                )
+                self.assertIn(f'(regex #"{pattern}")', profile)
+            self.assertNotIn('settings.json', profile)
+            self.assertNotIn('bin/agentapi', profile)
+            self.assertNotIn('other-file.txt', profile)
+            deny_at = profile.index('(deny file-write* (subpath "/"))')
+            allow_at = profile.index(f'(subpath "{root}/brain")')
+            self.assertLess(deny_at, allow_at)
 
     def test_os_sandbox_off_disables_seatbelt_wrapping(self):
         off_adapter = Antigravity('/usr/bin/true', env={'DISPLAY': ':0'}, os_sandbox='off')

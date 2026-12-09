@@ -127,12 +127,23 @@ Because `agy --sandbox` does not block writes outside the workspace or to `.git/
     created; otherwise deletion is skipped.
   - **Devices** (`/dev/null`, `/dev/ptmx`, `/dev/tty*`, `/dev/fd`): required for standard shell
     redirection, PTY allocation by `agy`'s shell tool, and file-descriptor pipes.
-  - **`~/.gemini/antigravity-cli`**: **not allowed** (zero writable paths). Empirical testing
-    with `agy` 1.5.27 confirmed that both `read_only` and `edit_worktree` turns (including tool
-    calls and `git commit`) complete cleanly with exit code 0 when `~/.gemini/antigravity-cli`
-    is completely read-only (all writes to logs, crashes, conversations, brain, cache, and
-    summary stores are non-fatal). Denying it completely prevents cross-task persistence and
-    protects `settings.json` and `bin/agentapi`.
+  - **`~/.gemini/antigravity-cli` runtime writes** (both `read_only` and `edit_worktree`;
+    agy needs them to finish a turn). Paths are realpath-normalized with `/private` aliases.
+    The directory itself is **not** a subpath allow (default deny still covers everything else;
+    SBPL last-match wins, so these allows do not open sibling paths):
+    - `brain/`, `presence/`, `log/` as `(subpath)`: `brain/<session-uuid>/` is the per-session
+      `output_truncation` directory for long commands and background tasks (if it is not writable,
+      agy prints `root agent idle; waiting for 1 background task(s) to finish` and ends the turn
+      before those results exist); `presence/<session-uuid>.lock`; `log/cli-*.log`.
+      **Residual risk**: `brain/` is allowed as a directory, so one session can write another
+      session's output files under `brain/`.
+    - Summary files by exact literal and regex only: `jetbox_summaries_proto.pb`, its SQLite
+      sidecars `-journal` / `-wal` / `-shm`, and temp files `jetbox_summaries_proto.pb.*.tmp`.
+      The summary store is shared by every agy session (required for the process to run).
+    - **Still denied**: `settings.json`, `bin/` (including `bin/agentapi`), and every other path
+      in that directory (conversations, cache, crashes, and the rest).
+      `~/Library/Application Support/antigravity/.credential-user-scope-*` stays denied
+      (log warning only).
   - **Task git metadata & objects** (`edit_worktree` only):
     - `<common>/worktrees/<name>` (worktree gitdir): index, `HEAD`, `COMMIT_EDITMSG`, `logs/HEAD`.
     - `<common>/objects`: writing loose objects during `git add` / `git commit`.

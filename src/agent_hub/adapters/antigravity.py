@@ -1,5 +1,6 @@
 """Antigravity CLI (agy) adapter — mode routing mirrors Codex/Cursor."""
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -9,6 +10,8 @@ from . import base as adapter_base
 from .base import CLI
 from ..models import HubError
 from ..seatbelt import (
+    _sbpl_quote,
+    _unique_variants,
     build_seatbelt_profile,
     create_task_tmpdir,
     resolve_git_context,
@@ -36,6 +39,45 @@ def _load_agy_env(path):
         if key:
             env[key] = value.strip().strip('"').strip("'")
     return env
+
+
+# agy writes these while a turn is running (both read_only and edit_worktree).
+# The parent ~/.gemini/antigravity-cli directory stays denied: settings.json,
+# bin/, and every other path there are not in this list. SBPL is last-match-wins;
+# these rules are allows on top of the default deny, so unmatched paths stay denied.
+_AGY_RUNTIME_SUBDIRS = ('brain', 'presence', 'log')
+_AGY_SUMMARY_BASENAME = 'jetbox_summaries_proto.pb'
+_AGY_SUMMARY_SIDECARS = ('-journal', '-wal', '-shm')
+
+
+def _agy_cli_dir():
+    return Path.home() / '.gemini' / 'antigravity-cli'
+
+
+def _agy_runtime_write_subpaths():
+    root = _agy_cli_dir()
+    return tuple(root / name for name in _AGY_RUNTIME_SUBDIRS)
+
+
+def _agy_summary_write_rules():
+    """Exact literals for the summary DB plus a regex for its temp files only."""
+    root = _agy_cli_dir()
+    literals = [root / _AGY_SUMMARY_BASENAME]
+    literals.extend(root / (_AGY_SUMMARY_BASENAME + suffix) for suffix in _AGY_SUMMARY_SIDECARS)
+    rules = [
+        f'(literal {_sbpl_quote(variant)})'
+        for variant in _unique_variants(literals)
+    ]
+    for variant in _unique_variants([root]):
+        pattern = (
+            '^' + re.escape(variant)
+            + r'/jetbox_summaries_proto\.pb\.[^/]+\.tmp$'
+        )
+        if '"' in pattern or '\n' in pattern or '\r' in pattern or '\x00' in pattern:
+            raise HubError('INVALID_WORKSPACE', 'Seatbelt summary regex contains invalid characters')
+        # #"..." is a raw SBPL string: one backslash from re.escape must be kept as-is.
+        rules.append(f'(regex #"{pattern}")')
+    return tuple(rules)
 
 
 class Antigravity(CLI):
@@ -131,7 +173,8 @@ class Antigravity(CLI):
                 workspace=task['workspace'],
                 tmpdir=tmpdir,
                 workspace_writable=workspace_writable,
-                extra_write_subpaths=(),
+                extra_write_subpaths=_agy_runtime_write_subpaths(),
+                extra_write_rules=_agy_summary_write_rules(),
                 git_context=git_context,
             )
         except (HubError, OSError, ValueError) as error:
@@ -162,9 +205,12 @@ class Antigravity(CLI):
                     'workspace': 'original',
                     'scope_note': (
                         'read_only runs in a disposable git worktree (or copy) wrapped in '
-                        'macOS Seatbelt (sandbox-exec) with workspace and ~/.gemini/antigravity-cli '
-                        'writes denied; only per-task TMPDIR and required devices are writable, '
-                        'and ~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied'
+                        'macOS Seatbelt (sandbox-exec): workspace writes are denied; agy runtime '
+                        'writes are limited to ~/.gemini/antigravity-cli/{brain,presence,log} and '
+                        'jetbox_summaries_proto.pb (plus -journal/-wal/-shm and .*.tmp); '
+                        'settings.json, bin/, and every other path under that directory stay denied; '
+                        'only per-task TMPDIR and required devices are otherwise writable, and '
+                        '~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied'
                     ),
                 }
             return {
@@ -195,10 +241,13 @@ class Antigravity(CLI):
                 'scope_note': (
                     'edit_worktree runs in a Hub git worktree wrapped in macOS Seatbelt '
                     '(sandbox-exec): writes are restricted to the worktree, per-task TMPDIR, '
-                    'required devices, and task branch git metadata/objects; writes to '
-                    '~/.gemini/antigravity-cli and .git config/hooks/info/other branches are denied; '
+                    'required devices, task branch git metadata/objects, and agy runtime paths '
+                    '~/.gemini/antigravity-cli/{brain,presence,log} plus jetbox_summaries_proto.pb '
+                    '(and -journal/-wal/-shm and .*.tmp); settings.json, bin/, and every other path '
+                    'under that directory stay denied; .git config/hooks/info/other branches are denied; '
                     'reads of ~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) are denied; '
-                    'known limitation: the shared git object store stays writable'
+                    'known limitation: the shared git object store stays writable, and brain/ is a '
+                    'per-session output directory that other sessions can also write'
                 ),
             }
         return {
