@@ -107,6 +107,9 @@ def adapters(root):
         if not item.get('enabled', True):
             continue
         if item.get('kind') == 'plugin':
+            # Type, enum, and unimplemented isolation must fail before plugin create().
+            if _configured_isolation(name, item) == 'clone':
+                raise HubError('INVALID_CONFIG', 'clone 尚未实现，由后续任务提供')
             result[name] = load_plugin(name, item, root)
         elif item.get('kind') == 'command':
             from .adapters.command import Command
@@ -179,21 +182,33 @@ def _adapter_isolation_spec(adapter):
     return default, supported
 
 
+def _configured_isolation(name, item):
+    """Return an explicit isolation string, or None when the key is absent.
+
+    Explicit null and any non-string fail closed. Container is rejected here so
+    plugin create() is not reached; clone is rejected by the caller before create
+    and again after the adapter supported_isolation check.
+    """
+    if 'isolation' not in item:
+        return None
+    raw = item['isolation']
+    if not isinstance(raw, str) or raw not in WORKSPACE_ISOLATIONS:
+        raise HubError('INVALID_CONFIG', f'agents.{name}.isolation 必须为 worktree、clone 或 container')
+    if raw == 'container':
+        raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
+    return raw
+
+
 def resolve_agent_isolation(name, item, adapter):
     """Validate agents.<name>.isolation against valid enum values and adapter capabilities."""
-    raw = item.get('isolation')
-    if raw is not None:
-        if not isinstance(raw, str) or raw not in WORKSPACE_ISOLATIONS:
-            raise HubError('INVALID_CONFIG', f'agents.{name}.isolation 必须为 worktree、clone 或 container')
-        if raw == 'container':
-            raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
+    raw = _configured_isolation(name, item)
     default_isolation, supported_isolation = _adapter_isolation_spec(adapter)
     if not isinstance(default_isolation, str) or default_isolation not in WORKSPACE_ISOLATIONS:
         raise HubError('INVALID_CONFIG', f'执行器 {name} 声明的 default_isolation 无效')
     if (not isinstance(supported_isolation, (list, tuple, set, frozenset))
             or any(not isinstance(v, str) or v not in WORKSPACE_ISOLATIONS for v in supported_isolation)):
         raise HubError('INVALID_CONFIG', f'执行器 {name} 声明的 supported_isolation 无效')
-    isolation = raw if raw is not None else default_isolation
+    isolation = default_isolation if raw is None else raw
     if isolation == 'container':
         raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
     if isolation not in supported_isolation:

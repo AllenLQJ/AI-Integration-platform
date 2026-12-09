@@ -297,10 +297,17 @@ def _utf8_len(text):
 
 
 def task_isolation(task_or_name, default=DEFAULT_WORKSPACE_ISOLATION):
-    """Resolve the solidified workspace isolation backend name for a task or explicit name."""
-    raw = task_or_name.get('workspace_isolation') if isinstance(task_or_name, dict) else task_or_name
-    if raw is None:
-        return default
+    """Resolve the solidified workspace isolation backend name for a task or explicit name.
+
+    Only a task record missing workspace_isolation falls back to default.
+    Explicit null, an empty string, or a non-string fails closed.
+    """
+    if isinstance(task_or_name, dict):
+        if 'workspace_isolation' not in task_or_name:
+            return default
+        raw = task_or_name['workspace_isolation']
+    else:
+        raw = task_or_name
     if not isinstance(raw, str) or raw not in WORKSPACE_ISOLATIONS:
         raise HubError('INVALID_WORKSPACE', f'不支持的工作区隔离方式: {raw!r}')
     return raw
@@ -352,7 +359,7 @@ class WorktreeBackend(IsolationBackend):
                           'workspace_isolation')
                 if k in task
             }
-            preserved.setdefault('workspace_isolation', self.name)
+            preserved['workspace_isolation'] = task_isolation(preserved, default=self.name)
             if task['mode'] == 'edit_worktree':
                 managed = (
                     'workspace_gitdir' in preserved

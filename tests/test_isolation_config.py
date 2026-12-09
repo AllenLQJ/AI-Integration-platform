@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.adapters.claude import Claude
@@ -148,6 +149,58 @@ class IsolationConfigTests(unittest.TestCase):
         self.assertEqual(ctx2.exception.code, 'INVALID_CONFIG')
         self.assertIn('不支持', str(ctx2.exception))
 
+    def test_missing_isolation_key_uses_default_explicit_null_rejected(self):
+        class Adapter:
+            default_isolation = 'worktree'
+            supported_isolation = ('worktree',)
+
+        self.assertEqual(resolve_agent_isolation('codex', {}, Adapter()), 'worktree')
+        self.assertEqual(resolve_agent_isolation('codex', {'executable': 'x'}, Adapter()), 'worktree')
+        for bad in (None, 1, True, ['worktree']):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HubError) as ctx:
+                    resolve_agent_isolation('codex', {'isolation': bad}, Adapter())
+                self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+
+        _write_config(self.root, {'agents': {'codex': {'executable': sys.executable}}})
+        self.assertEqual(adapters(self.root)['codex'].isolation, 'worktree')
+        _write_config(self.root, {
+            'agents': {'codex': {'executable': sys.executable, 'isolation': None}},
+        })
+        with self.assertRaises(HubError) as ctx:
+            adapters(self.root)
+        self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+
+    def test_plugin_null_isolation_rejected_before_create(self):
+        calls = []
+
+        class FakePlugin:
+            default_isolation = 'worktree'
+            supported_isolation = ('worktree',)
+
+        def fake_load(name, item, root):
+            calls.append(name)
+            return FakePlugin()
+
+        with patch('agent_hub.plugins.load_plugin', fake_load):
+            _write_config(self.root, {
+                'agents': {'custom': {'kind': 'plugin', 'plugin': 'echo'}},
+            })
+            loaded = adapters(self.root)
+            self.assertEqual(calls, ['custom'])
+            self.assertEqual(loaded['custom'].isolation, 'worktree')
+
+            calls.clear()
+            for bad in (None, 'clone', 'container', '', 1):
+                with self.subTest(bad=bad):
+                    _write_config(self.root, {
+                        'agents': {'custom': {'kind': 'plugin', 'plugin': 'echo', 'isolation': bad}},
+                    })
+                    with self.assertRaises(HubError) as ctx:
+                        adapters(self.root)
+                    self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+                    self.assertEqual(calls, [])
+
     def test_disabled_agent_is_skipped(self):
         _write_config(self.root, {
             'agents': {
@@ -185,6 +238,31 @@ class WorkspaceIsolationDispatchTests(unittest.TestCase):
 
         continued = ws.prepare(dict(prepared, id='t-wt-2', cwd=str(self.repo), mode='edit_worktree'))
         self.assertEqual(continued['workspace_isolation'], 'worktree')
+
+    def test_task_record_missing_key_defaults_explicit_invalid_fails(self):
+        self.assertEqual(task_isolation({'id': 'old'}), 'worktree')
+        ws = Workspaces(self.root / 'data')
+        self.assertIsInstance(ws.backend_for({'id': 'old', 'cwd': str(self.repo)}), WorktreeBackend)
+
+        prepared = ws.prepare({'id': 'keep-null', 'cwd': str(self.repo), 'mode': 'edit_worktree'})
+        backend = WorktreeBackend(self.root / 'data')
+        missing = dict(prepared, id='keep-null', cwd=str(self.repo), mode='edit_worktree')
+        missing.pop('workspace_isolation')
+        self.assertEqual(backend.prepare(missing)['workspace_isolation'], 'worktree')
+
+        for bad in (None, '', 1, True, ['worktree']):
+            with self.subTest(bad=bad):
+                with self.assertRaises(HubError) as ctx:
+                    task_isolation({'workspace_isolation': bad})
+                self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+                with self.assertRaises(HubError) as ctx2:
+                    ws.backend_for({'id': 'bad', 'workspace_isolation': bad})
+                self.assertEqual(ctx2.exception.code, 'INVALID_WORKSPACE')
+                poisoned = dict(prepared, id='keep-null', cwd=str(self.repo), mode='edit_worktree',
+                                workspace_isolation=bad)
+                with self.assertRaises(HubError) as ctx3:
+                    backend.prepare(poisoned)
+                self.assertEqual(ctx3.exception.code, 'INVALID_WORKSPACE')
 
     def test_legacy_task_without_workspace_isolation_defaults_to_worktree(self):
         ws = Workspaces(self.root / 'data')
