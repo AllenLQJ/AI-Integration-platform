@@ -1,7 +1,9 @@
+import errno
 import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -696,7 +698,7 @@ class CloneBackendTests(unittest.TestCase):
         self.assertEqual((on_disk['dir_dev'], on_disk['dir_ino']),
                          (prepared['workspace_dev'], prepared['workspace_ino']))
 
-    def test_anchor_create_failure_leaves_no_journal_and_never_touches_existing_ref(self):
+    def test_anchor_create_failure_keeps_journal_and_never_touches_racing_ref(self):
         from agent_hub import isolation_clone
         original = isolation_clone._pinned_main_git
 
@@ -710,8 +712,59 @@ class CloneBackendTests(unittest.TestCase):
                 self._prepare_clone('race')
         self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
         self.assertEqual(self._branch_sha('hub/race'), git(self.repo, 'rev-parse', 'HEAD').decode().strip())
-        self.assertFalse(self._journal('race').exists())
+        self.assertEqual(json.loads(self._journal('race').read_bytes())['phase'], 'intent')
         self.assertFalse((self.data_dir / 'clones' / 'race.partial').exists())
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[]), [])
+        self.assertEqual(self._branch_sha('hub/race'), git(self.repo, 'rev-parse', 'HEAD').decode().strip())
+        self.assertTrue(self._journal('race').is_file())
+
+    def test_failed_anchor_write_clears_intent_only_after_absence_is_confirmed(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone._pinned_main_git
+
+        def reject_write(commondir, *args, **kwargs):
+            if args[:1] == ('update-ref',):
+                return subprocess.CompletedProcess(args, 128, '', 'fatal: injected write failure')
+            return original(commondir, *args, **kwargs)
+
+        with patch('agent_hub.isolation_clone._pinned_main_git', side_effect=reject_write):
+            with self.assertRaises(HubError) as ctx:
+                self._prepare_clone('anchor-rejected')
+        self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+        self.assertIsNone(self._branch_sha('hub/anchor-rejected'))
+        self.assertFalse(self._journal('anchor-rejected').exists())
+        self._prepare_clone('anchor-rejected')
+
+    def test_committed_anchor_with_unknown_result_survives_until_startup_scan(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone._pinned_main_git
+        records = []
+        for failure in ('timeout', 'signal'):
+            with self.subTest(failure=failure):
+                task_id = 'anchor-' + failure
+
+                def commit_then_fail(commondir, *args, **kwargs):
+                    result = original(commondir, *args, **kwargs)
+                    if args[:1] == ('update-ref',):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        if failure == 'timeout':
+                            raise subprocess.TimeoutExpired('git update-ref', 30)
+                        return subprocess.CompletedProcess(args, -signal.SIGTERM, '', '')
+                    return result
+
+                with patch('agent_hub.isolation_clone._pinned_main_git', side_effect=commit_then_fail):
+                    with self.assertRaises(HubError) as ctx:
+                        self._prepare_clone(task_id)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+                journal = json.loads(self._journal(task_id).read_bytes())
+                self.assertEqual(journal['phase'], 'intent')
+                self.assertEqual(self._branch_sha('hub/' + task_id), journal['baseline'])
+                with self.assertRaises(HubError):
+                    self._prepare_clone(task_id)
+                self.assertEqual(self.ws.cleanup_orphan_partials(records=records), [task_id])
+                self.assertFalse(self._journal(task_id).exists())
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+                records.append(self._prepare_clone(task_id))
 
     def test_startup_scan_never_dereferences_symref_anchor(self):
         self._kill_after_rename('sym')
@@ -780,6 +833,50 @@ class CloneBackendTests(unittest.TestCase):
         self.assertTrue(self._journal('swapped').is_file())
         reasons = {(e[1], e[2].get('reason')) for e in events if e[0] == 'swapped'}
         self.assertIn(('workspace_orphan_kept', 'identity_unverified'), reasons)
+
+    def test_second_startup_scan_preserves_replacement_directory_with_reused_inode(self):
+        task_id = 'reused-inode'
+        self._kill_after_rename(task_id)
+        target = self.data_dir / 'clones' / task_id
+        old_identity = target.lstat()
+        anchor = self._other_commit()
+        git(self.repo, 'update-ref', 'refs/heads/hub/' + task_id, anchor)
+
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[]), [])
+        self.assertFalse(target.exists())
+        self.assertEqual(self._branch_sha('hub/' + task_id), anchor)
+        journal = json.loads(self._journal(task_id).read_bytes())
+
+        target.mkdir()
+        marker = target / 'not-ours.txt'
+        marker.write_text('keep', encoding='utf-8')
+        original_lstat = Path.lstat
+
+        def simulate_inode_reuse(path, *args, **kwargs):
+            if path == target:
+                return old_identity
+            return original_lstat(path, *args, **kwargs)
+
+        with patch.object(Path, 'lstat', simulate_inode_reuse):
+            self.assertEqual(self.ws.cleanup_orphan_partials(records=[]), [])
+        self.assertEqual(marker.read_text(encoding='utf-8'), 'keep')
+        self.assertEqual(self._branch_sha('hub/' + task_id), anchor)
+        self.assertTrue(self._journal(task_id).is_file())
+        self.assertEqual(journal['phase'], 'reclaiming')
+        self.assertIsNone(journal['dir_dev'])
+        self.assertIsNone(journal['dir_ino'])
+
+    def test_startup_scan_preserves_directory_if_reclaim_phase_cannot_be_written(self):
+        task_id = 'reclaim-sync-fail'
+        self._kill_after_rename(task_id)
+        target = self.data_dir / 'clones' / task_id
+        original = self._journal(task_id).read_bytes()
+        with patch('agent_hub.isolation_clone.os.replace', side_effect=OSError('injected')):
+            self.assertEqual(self.ws.cleanup_orphan_partials(records=[]), [])
+        self.assertTrue(target.is_dir())
+        self.assertIsNotNone(self._branch_sha('hub/' + task_id))
+        self.assertEqual(self._journal(task_id).read_bytes(), original)
+        self.assertEqual(self.ws.cleanup_orphan_partials(records=[]), [task_id])
 
     def test_startup_scan_keeps_clone_and_anchor_referenced_only_by_branch_record(self):
         self._kill_after_rename('branch-only')
@@ -987,14 +1084,20 @@ class CloneBackendTests(unittest.TestCase):
     def test_journal_dir_or_fsync_failure_stops_before_anchor(self):
         from agent_hub import isolation_clone
         real_mkdir = os.mkdir
+        real_fsync = os.fsync
 
         def mkdir_fails(path, *a, **k):
             if Path(path).name == '.journal':
                 raise PermissionError('injected')
             return real_mkdir(path, *a, **k)
 
+        def file_fsync_fails(fd):
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError('injected file fsync')
+            return real_fsync(fd)
+
         injections = {
-            'file_fsync': patch('agent_hub.isolation_clone.os.fsync', side_effect=OSError('injected fsync')),
+            'file_fsync': patch('agent_hub.isolation_clone.os.fsync', side_effect=file_fsync_fails),
             'dir_fsync': patch('agent_hub.isolation_clone._fsync_dir', side_effect=OSError('injected dir fsync')),
             'mkdir': patch('agent_hub.isolation_clone.os.mkdir', side_effect=mkdir_fails),
         }
@@ -1024,6 +1127,46 @@ class CloneBackendTests(unittest.TestCase):
         self.assertEqual(synced.count(clones_root), 1)
         self.assertEqual(synced[0], clones_root)
         self.assertIn(clones_root / '.journal', synced)
+
+    def test_same_id_retry_resyncs_existing_directory_chain_before_creating_anchor(self):
+        from agent_hub import isolation_clone
+        clones_root = self.data_dir / 'clones'
+        journal_dir = clones_root / '.journal'
+        sync_dir = isolation_clone._fsync_dir
+        pinned_git = isolation_clone._pinned_main_git
+        required = {clones_root, journal_dir, clones_root.parent}
+
+        for failed_path in (clones_root, clones_root.parent, journal_dir):
+            with self.subTest(failed_path=failed_path):
+                task_id = 'sync-' + failed_path.name.lstrip('.')
+                synced = set()
+
+                def sync_with_failure(path):
+                    if path == failed_path:
+                        raise OSError('injected directory fsync')
+                    sync_dir(path)
+
+                def track_sync(path):
+                    sync_dir(path)
+                    synced.add(path)
+
+                def check_sync_before_write(commondir, *args, **kwargs):
+                    if args[:1] == ('update-ref',):
+                        self.assertTrue(required <= synced, required - synced)
+                    return pinned_git(commondir, *args, **kwargs)
+
+                with patch('agent_hub.isolation_clone._fsync_dir', side_effect=sync_with_failure):
+                    with self.assertRaises(HubError) as ctx:
+                        self._prepare_clone(task_id)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+                self.assertTrue(journal_dir.is_dir())
+                self.assertFalse(self._journal(task_id).exists())
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+
+                with patch('agent_hub.isolation_clone._fsync_dir', side_effect=track_sync), \
+                     patch('agent_hub.isolation_clone._pinned_main_git', side_effect=check_sync_before_write):
+                    prepared = self._prepare_clone(task_id)
+                self.assertEqual(self._branch_sha('hub/' + task_id), prepared['baseline'])
 
     def test_startup_scan_keeps_partial_referenced_by_record(self):
         with patch('agent_hub.isolation_clone.run_clone_git', side_effect=KeyboardInterrupt):
@@ -1068,6 +1211,114 @@ class CloneBackendTests(unittest.TestCase):
                 self.assertFalse(self._journal(task_id).exists())
                 prepared = self._prepare_clone(task_id)
                 self.assertEqual((Path(prepared['workspace']) / 'a.txt').read_text(encoding='utf-8'), 'hello\n')
+
+    def test_checkout_validates_files_even_when_status_is_clean(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone.run_clone_git
+        for variant in ('half-write', 'missing', 'directory'):
+            with self.subTest(variant=variant):
+                task_id = 'checkout-' + variant
+
+                def damage_checkout(workspace, *args, **kwargs):
+                    if args[:1] == ('status',):
+                        return subprocess.CompletedProcess(args, 0, '', '')
+                    result = original(workspace, *args, **kwargs)
+                    if args[:1] == ('checkout',):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        path = Path(workspace) / 'a.txt'
+                        if variant == 'half-write':
+                            original_bytes = path.read_bytes()
+                            path.write_bytes(original_bytes[:len(original_bytes) // 2])
+                        else:
+                            path.unlink()
+                            if variant == 'directory':
+                                path.mkdir()
+                    return result
+
+                with patch('agent_hub.isolation_clone.run_clone_git', side_effect=damage_checkout):
+                    with self.assertRaisesRegex(HubError, 'a\\.txt') as ctx:
+                        self._prepare_clone(task_id)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+                self.assertEqual(list((self.data_dir / 'clones').iterdir()), [self._journal(task_id).parent])
+                self.assertFalse(self._journal(task_id).exists())
+                self.assertIsNone(self._branch_sha('hub/' + task_id))
+
+    def test_checkout_does_not_skip_baseline_path_with_non_utf8_name(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone.run_clone_git
+        raw_name = b'invalid-\xff.txt'
+        oid = git(self.repo, 'rev-parse', 'HEAD:a.txt').strip()
+        tree = subprocess.run(
+            ['git', '-C', str(self.repo), 'mktree', '-z'],
+            input=b'100644 blob ' + oid + b'\t' + raw_name + b'\0', capture_output=True, check=True,
+        ).stdout.strip().decode('ascii')
+        baseline = git(self.repo, 'commit-tree', tree, '-m', 'raw filename').decode('ascii').strip()
+        task_id = 'raw-checkout'
+
+        def lose_raw_file(workspace, *args, **kwargs):
+            if args[:1] == ('checkout',):
+                original(workspace, *args, **kwargs)
+                # Some filesystems reject this name. Simulate a successful checkout that
+                # omitted it there, and remove it explicitly on filesystems that accept it.
+                try:
+                    os.unlink(os.fsencode(workspace) + b'/' + raw_name)
+                except OSError as exc:
+                    if exc.errno not in (errno.ENOENT, errno.EILSEQ):
+                        raise
+                return subprocess.CompletedProcess(args, 0, '', '')
+            if args[:1] == ('status',):
+                return subprocess.CompletedProcess(args, 0, '', '')
+            return original(workspace, *args, **kwargs)
+
+        with patch('agent_hub.isolation_clone.run_clone_git', side_effect=lose_raw_file):
+            with self.assertRaises(HubError) as ctx:
+                self.ws.prepare({'id': task_id, 'cwd': str(self.repo), 'baseline': baseline,
+                                 'mode': 'edit_worktree', 'workspace_isolation': 'clone'})
+        self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+        self.assertIn('invalid-', str(ctx.exception))
+        self.assertEqual(list((self.data_dir / 'clones').iterdir()), [self._journal(task_id).parent])
+        self.assertFalse(self._journal(task_id).exists())
+        self.assertIsNone(self._branch_sha('hub/' + task_id))
+
+    @unittest.skipIf(os.name == 'nt', 'requires POSIX symlink and executable-bit support')
+    def test_checkout_verifies_empty_file_symlink_and_executable(self):
+        from agent_hub import isolation_clone
+        original = isolation_clone.run_clone_git
+        (self.repo / 'empty').touch()
+        (self.repo / 'link').symlink_to('a.txt')
+        (self.repo / 'script').write_text('#!/bin/sh\n', encoding='utf-8')
+        (self.repo / 'script').chmod(0o755)
+        git(self.repo, 'add', 'empty', 'link', 'script')
+        git(self.repo, 'commit', '-m', 'checkout file modes')
+        for variant, name in (('wrong-target', 'link'), ('wrong-mode', 'script')):
+            with self.subTest(variant=variant):
+                def damage_checkout(workspace, *args, **kwargs):
+                    if args[:1] == ('status',):
+                        return subprocess.CompletedProcess(args, 0, '', '')
+                    result = original(workspace, *args, **kwargs)
+                    if args[:1] == ('checkout',):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        path = Path(workspace) / name
+                        if variant == 'wrong-target':
+                            path.unlink()
+                            path.symlink_to('b.txt')
+                        else:
+                            path.chmod(0o644)
+                    return result
+
+                with patch('agent_hub.isolation_clone.run_clone_git', side_effect=damage_checkout):
+                    with self.assertRaisesRegex(HubError, name) as ctx:
+                        self._prepare_clone(variant)
+                self.assertEqual(ctx.exception.code, 'WORKSPACE_PREPARE_FAILED')
+                self.assertEqual(list((self.data_dir / 'clones').iterdir()), [self._journal(variant).parent])
+                self.assertFalse(self._journal(variant).exists())
+                self.assertIsNone(self._branch_sha('hub/' + variant))
+
+        prepared = self._prepare_clone('valid-modes')
+        target = Path(prepared['workspace'])
+        self.assertEqual((target / 'empty').read_bytes(), b'')
+        self.assertEqual(os.readlink(target / 'link'), 'a.txt')
+        self.assertTrue((target / 'script').stat().st_mode & stat.S_IXUSR)
 
     # --- P1: submodule hardening only on clone calls --------------------------------------
 

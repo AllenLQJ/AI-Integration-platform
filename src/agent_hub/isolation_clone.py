@@ -5,6 +5,7 @@ import re
 import secrets
 import shutil
 import stat
+import subprocess
 import tempfile
 from pathlib import Path
 
@@ -41,8 +42,9 @@ _JOURNAL_MAX_BYTES = 16 * 1024
 _JOURNAL_VERSION = 3
 _JOURNAL_TMP_PREFIX = '.hub-journal-'
 # intent: written before update-ref (anchor may or may not exist); anchor: update-ref succeeded;
-# partial: .partial was created and its dev/ino journaled.
-_JOURNAL_PHASES = ('intent', 'anchor', 'partial')
+# partial: .partial was created and its dev/ino journaled;
+# reclaiming: directory identity consumed before removal, so a later scan cannot reuse it.
+_JOURNAL_PHASES = ('intent', 'anchor', 'partial', 'reclaiming')
 _ANCHOR_MESSAGE_PREFIX = 'agent-hub: clone anchor '
 _NONCE_RE = re.compile(r'^[0-9a-f]{32}$')
 _SHOW_REF_MISSING = 2
@@ -105,13 +107,14 @@ def _write_prepare_journal(clones_root, journal):
     try:
         try:
             os.mkdir(journal_dir)
-            created = True
         except FileExistsError:
-            created = False
+            pass
         if not _is_real_dir(journal_dir):
             raise HubError('WORKSPACE_PREPARE_FAILED', f'克隆准备日志目录不是真实目录: {journal_dir}')
-        if created:
+        if journal['phase'] == 'intent':
+            # A prior prepare may have created these directories and failed to sync them.
             _fsync_dir(clones_root)
+            _fsync_dir(Path(clones_root).parent)
         payload = json.dumps(journal, ensure_ascii=False, sort_keys=True).encode('utf-8')
         fd, tmp_name = tempfile.mkstemp(prefix=_JOURNAL_TMP_PREFIX, dir=str(journal_dir))
         try:
@@ -126,7 +129,13 @@ def _write_prepare_journal(clones_root, journal):
             except OSError:
                 pass
             raise
-        _fsync_dir(journal_dir)
+        try:
+            _fsync_dir(journal_dir)
+        except OSError:
+            if journal['phase'] == 'intent':
+                # No anchor write has run. Permit a retry of the entire durability check.
+                _remove_prepare_journal(clones_root, journal['task_id'])
+            raise
     except OSError as exc:
         raise HubError('WORKSPACE_PREPARE_FAILED', f'写入克隆准备日志失败：{exc}') from exc
 
@@ -295,21 +304,33 @@ def _reclaim_owned_dir(path, dev, ino):
     return 'removed'
 
 
-def _rollback_journal(clones_root, journal, *, anchor_created, on_event):
+def _rollback_journal(clones_root, journal, *, on_event):
     """Undo a failed prepare described by its journal; drop the journal only if fully settled."""
     task_id = journal['task_id']
+    dev, ino = journal['dir_dev'], journal['dir_ino']
+    if dev is not None:
+        journal = dict(journal, phase='reclaiming', dir_dev=None, dir_ino=None)
+        try:
+            _write_prepare_journal(clones_root, journal)
+        except HubError:
+            _emit(on_event, task_id, 'workspace_prepare_journal_kept', {
+                'journal': str(_journal_path(clones_root, task_id)), 'reason': 'reclaim_journal_failed'})
+            return False
     settled = True
     for path in (Path(journal['target']), Path(journal['partial'])):
         try:
-            state = _reclaim_owned_dir(path, journal['dir_dev'], journal['dir_ino'])
+            state = _reclaim_owned_dir(path, dev, ino)
+            if state == 'removed':
+                dev = ino = None
             reason = 'identity_unrecorded' if state == 'unrecorded' else 'identity_unverified'
         except OSError:
+            dev = ino = None
             _log.warning('回收克隆目录失败: %s', path, exc_info=True)
             state, reason = 'mismatch', 'remove_failed'
         if state in {'mismatch', 'unrecorded'}:
             settled = False
             _emit(on_event, task_id, 'workspace_orphan_kept', {'path': str(path), 'reason': reason})
-    if settled and anchor_created:
+    if settled:
         try:
             outcome, details = _release_anchor(journal)
         except Exception as exc:
@@ -379,7 +400,7 @@ def cleanup_orphan_clones(clones_root, records=None, on_event=None):
                 continue
             # Every phase may own an anchor (intent: update-ref may have run before the crash);
             # _release_anchor only deletes one whose reflog carries this journal's nonce.
-            if _rollback_journal(root, journal, anchor_created=True, on_event=on_event):
+            if _rollback_journal(root, journal, on_event=on_event):
                 removed.append(task_id)
 
     for entry in sorted(root.iterdir()):
@@ -814,11 +835,22 @@ def check_object_format(repo_cwd):
     return fmt
 
 
+def _read_checkout_object(repo_cwd, *args):
+    """Read tree records or symlink blob contents without decoding Git's output."""
+    result = subprocess.run(
+        _ws.safe_git_command(repo_cwd, *args, extra_config=CLONE_EXTRA_GIT_CONFIG),
+        capture_output=True, timeout=120, env=_ws.safe_git_env(),
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode('utf-8', errors='replace').strip()[:500]
+        raise HubError('WORKSPACE_PREPARE_FAILED', '检出后读取基线对象失败：' + detail)
+    return result.stdout
+
+
 def verify_checkout_complete(repo_cwd, workspace, baseline):
     """Prove checkout really wrote the baseline tree (git can exit 0 after ENOSPC short writes).
 
-    status --porcelain --untracked-files=no must be empty, and every non-empty regular blob in
-    ls-tree must exist as a non-empty regular file. Any doubt fails WORKSPACE_PREPARE_FAILED.
+    Check the baseline's paths and blob sizes independently of the checkout index.
     """
     workspace = Path(workspace)
     status = run_clone_git(
@@ -833,28 +865,49 @@ def verify_checkout_complete(repo_cwd, workspace, baseline):
             '检出后工作区与基线不一致（可能磁盘已满导致写入不完整）',
             {'status': status.stdout.strip()[:500]},
         )
-    tree = _ws.run_safe_git(repo_cwd, 'ls-tree', '-r', '-l', '-z', baseline, timeout=120)
-    if tree.returncode != 0:
-        raise HubError('WORKSPACE_PREPARE_FAILED', '检出后读取基线文件列表失败：' + tree.stderr.strip()[:500])
-    for entry in tree.stdout.split('\0'):
-        if not entry or '\t' not in entry:
-            continue
-        meta, name = entry.split('\t', 1)
+    tree = _read_checkout_object(repo_cwd, 'ls-tree', '-r', '-l', '-z', baseline)
+    entries = tree.split(b'\0')
+    if entries.pop():
+        raise HubError('WORKSPACE_PREPARE_FAILED', '检出后基线文件列表不完整')
+    checked_dirs = set()
+    for entry in entries:
+        meta, sep, raw_name = entry.partition(b'\t')
         parts = meta.split()
-        if len(parts) < 4 or parts[1] != 'blob' or not parts[0].startswith('100') or not parts[3].isdigit():
-            continue
-        if '\ufffd' in name:
-            continue  # Non-UTF-8 name cannot be mapped back reliably; status above still covers it.
+        components = raw_name.split(b'/')
         try:
-            info = (workspace / name).lstat()
-        except OSError:
-            raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后缺少基线文件: {name}') from None
-        if not stat.S_ISREG(info.st_mode) or (int(parts[3]) > 0 and info.st_size == 0):
-            raise HubError(
-                'WORKSPACE_PREPARE_FAILED',
-                f'检出后文件不完整（可能磁盘已满）: {name}',
-                {'path': name, 'expected_bytes': int(parts[3]), 'actual_bytes': info.st_size},
-            )
+            name = os.fsdecode(raw_name)
+        except UnicodeError as exc:
+            raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线路径: {raw_name!r}') from exc
+        if (not sep or len(parts) != 4 or os.path.splitdrive(name)[0]
+                or (os.name == 'nt' and b'\\' in raw_name)
+                or any(part in {b'', b'.', b'..'} for part in components)):
+            raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线路径: {name!r}')
+        mode, kind, oid, size = parts
+        path = workspace / name
+        try:
+            for parent in reversed(path.parents[:len(components) - 1]):
+                if parent not in checked_dirs:
+                    if not stat.S_ISDIR(parent.lstat().st_mode):
+                        raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后基线目录类型不符: {name!r}')
+                    checked_dirs.add(parent)
+            info = path.lstat()
+            if (kind, mode, size) == (b'commit', b'160000', b'-'):
+                # A non-recursive checkout leaves a directory for each gitlink.
+                valid = stat.S_ISDIR(info.st_mode)
+            elif kind == b'blob' and size.isdigit() and mode in {b'100644', b'100755'}:
+                # ls-tree -l reports the object size (as cat-file -s would).
+                valid = (stat.S_ISREG(info.st_mode) and info.st_size == int(size)
+                         and bool(info.st_mode & stat.S_IXUSR) == (mode == b'100755'))
+            elif (kind, mode) == (b'blob', b'120000') and size.isdigit():
+                valid = (stat.S_ISLNK(info.st_mode)
+                         and os.fsencode(os.readlink(path))
+                         == _read_checkout_object(repo_cwd, 'cat-file', 'blob', oid.decode('ascii')))
+            else:
+                valid = False
+        except (OSError, UnicodeError, ValueError) as exc:
+            raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后无法核对基线文件: {name!r}') from exc
+        if not valid:
+            raise HubError('WORKSPACE_PREPARE_FAILED', f'检出后文件与基线不符: {name!r}')
 
 
 def prepare_clone_workspace(clones_root, task, on_event=None):
@@ -912,16 +965,26 @@ def prepare_clone_workspace(clones_root, task, on_event=None):
         'dir_ino': None,
     }
     _write_prepare_journal(clones_root, journal)
-    anchor_created = False
     try:
         branch_res = _pinned_main_git(
             expected_commondir, 'update-ref', '--no-deref', '--create-reflog', '-m', _anchor_message(nonce),
             ref, baseline, '0' * 40,
         )
         if branch_res.returncode != 0:
+            if (branch_res.returncode > 0
+                    and branch_res.stderr.startswith(('error:', 'fatal:'))
+                    and _ref_state(expected_commondir, ref) == 'absent'):
+                _remove_prepare_journal(clones_root, task['id'])
             raise HubError('WORKSPACE_PREPARE_FAILED', '创建锚分支失败：' + branch_res.stderr.strip()[:500])
-        anchor_created = True
-        journal = dict(journal, phase='anchor')
+    except Exception as exc:
+        # An interrupted write can already have committed. Leave intent for the startup
+        # scan, which proves ownership by reflog nonce before touching the anchor.
+        if isinstance(exc, HubError) and exc.code == 'WORKSPACE_PREPARE_FAILED':
+            raise
+        raise HubError('WORKSPACE_PREPARE_FAILED', f'创建锚分支结果未知：{exc}') from exc
+
+    journal = dict(journal, phase='anchor')
+    try:
         _write_prepare_journal(clones_root, journal)
 
         os.mkdir(partial)
@@ -983,7 +1046,7 @@ def prepare_clone_workspace(clones_root, task, on_event=None):
         }
     except Exception as exc:
         try:
-            _rollback_journal(clones_root, journal, anchor_created=anchor_created, on_event=on_event)
+            _rollback_journal(clones_root, journal, on_event=on_event)
         except Exception:
             _log.warning('回滚克隆准备失败，保留准备日志: %s', task['id'], exc_info=True)
         if isinstance(exc, HubError) and exc.code in {
