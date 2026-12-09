@@ -128,6 +128,14 @@ def adapters(root):
                 raise HubError('INVALID_CONFIG', 'Antigravity executable 必须为非空字符串')
             result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'),
                                        os_sandbox=item.get('os_sandbox'))
+        elif item.get('kind') == 'grok_build' or (name == 'grok_build' and item.get('kind') is None):
+            if name != 'grok_build':
+                validate_instance_name(name)
+                executable = item.get('executable')
+                if not isinstance(executable, str) or not executable.strip():
+                    raise HubError('INVALID_CONFIG', 'Grok Build executable 必须为非空字符串')
+                result[name] = GrokBuild(executable, item.get('env'), item.get('args'), item.get('credentials_file'),
+                                         item.get('sandbox', 'enabled'))
         elif item.get('kind') not in {None, 'remote'} or name not in BUILTIN_NAMES and item.get('kind') != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if item.get('kind') == 'remote' and item.get('enabled', True):

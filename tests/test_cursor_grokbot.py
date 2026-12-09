@@ -32,6 +32,68 @@ class GrokBuildTests(unittest.TestCase):
             path.write_text(json.dumps({'agents': legacy}))
             self.assertEqual(adapters(td)['grok_build'].executable, 'new-cli')
 
+    def test_named_grok_build_instance(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td, 'config.json')
+            path.write_text(json.dumps({'agents': {
+                'grok_build': {'executable': 'cursor-agent', 'args': ['--model', 'grok-4.7-medium'],
+                               'sandbox': 'disabled'},
+                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
+                                  'args': ['--model', 'claude-opus-5-5-medium'], 'sandbox': 'enabled',
+                                  'env': {'CURSOR_API_KEY': 'named'}},
+            }}))
+            loaded = adapters(td)
+            self.assertEqual(set(loaded), {'grok_build', 'cursor_claude'})
+            self.assertIsInstance(loaded['cursor_claude'], GrokBuild)
+            self.assertIsInstance(loaded['grok_build'], GrokBuild)
+            self.assertIsNot(loaded['cursor_claude'], loaded['grok_build'])
+            self.assertEqual(loaded['cursor_claude'].args, ['--model', 'claude-opus-5-5-medium'])
+            self.assertEqual(loaded['cursor_claude'].sandbox, 'enabled')
+            self.assertEqual(loaded['cursor_claude'].env, {'CURSOR_API_KEY': 'named'})
+            command = loaded['cursor_claude'].command(dict(workspace=td, mode='read_only', prompt='hi'))
+            self.assertEqual(command[1:3], ['--model', 'claude-opus-5-5-medium'])
+            self.assertIn('enabled', command)
+            self.assertEqual(loaded['grok_build'].args, ['--model', 'grok-4.7-medium'])
+            self.assertEqual(loaded['grok_build'].sandbox, 'disabled')
+
+            path.write_text(json.dumps({'agents': {
+                'cursor_cli': {'executable': 'legacy-cli'},
+                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
+                                  'args': ['--model', 'claude-opus-5-5-medium'], 'sandbox': 'enabled'},
+            }}))
+            migrated = adapters(td)
+            self.assertEqual(set(migrated), {'grok_build', 'cursor_claude'})
+            self.assertEqual(migrated['grok_build'].executable, 'legacy-cli')
+            self.assertEqual(migrated['cursor_claude'].sandbox, 'enabled')
+
+            for bad in (
+                {'Cursor_Claude': {'kind': 'grok_build', 'executable': 'cursor-agent'}},
+                {'cursor': {'kind': 'grok_build', 'executable': 'cursor-agent'}},
+                {'cursor_claude': {'kind': 'grok_build'}},
+                {'cursor_claude': {'kind': 'grok_build', 'executable': '  '}},
+                {'cursor_claude': {'kind': 'other', 'executable': 'cursor-agent'}},
+                {'cursor_claude': {'executable': 'cursor-agent'}},
+            ):
+                path.write_text(json.dumps({'agents': bad}))
+                with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                    adapters(td)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+            example = Path(__file__).resolve().parents[1] / 'config.example.json'
+            example_agents = json.loads(example.read_text(encoding='utf-8'))['agents']
+            self.assertEqual(example_agents['cursor_claude']['kind'], 'grok_build')
+            self.assertFalse(example_agents['cursor_claude']['enabled'])
+            self.assertEqual(example_agents['cursor_claude']['args'], ['--model', 'claude-opus-5-5-medium'])
+            path.write_text(example.read_text(encoding='utf-8'), encoding='utf-8')
+            self.assertNotIn('cursor_claude', adapters(td))
+            enabled = json.loads(example.read_text(encoding='utf-8'))
+            enabled['agents']['cursor_claude']['enabled'] = True
+            path.write_text(json.dumps(enabled), encoding='utf-8')
+            sample = adapters(td)['cursor_claude']
+            self.assertIsInstance(sample, GrokBuild)
+            self.assertEqual(sample.args, ['--model', 'claude-opus-5-5-medium'])
+            self.assertEqual(sample.sandbox, 'enabled')
+
     # Bare names are resolved via PATH; keep this test independent of the host's node.exe.
     @patch('agent_hub.adapters.base.shutil.which', return_value=None)
     def test_native_node_launcher_and_existing_credentials(self, _which):

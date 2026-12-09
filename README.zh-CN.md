@@ -200,7 +200,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 ## 执行器限制
 
-- Grok Build：read_only 使用 ask（禁止写入与 Shell）；edit_worktree 在 sandbox="enabled" 时放行工作区文件工具与 Seatbelt 沙箱内工作区 Shell，支持原生 resume。Hub 不额外放行目录；Cursor 内置沙箱允许任务 git commit，但拦截工作区外写入及 .git 的 config、hooks、info（git 对象、含其他分支在内的分支引用及 .git/worktrees/<name> 元数据仍可写，合并前须核对提交 SHA；仓库启用 extensions.worktreeConfig 时仍禁止 Shell）；sandbox="disabled" 仍禁止 Shell。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；禁止 MCP/WebFetch，不使用 --force/--yolo。已完成本机文件、沙箱内 Shell、续接、取消及超时探针，未独立审计完整跨平台 OS 沙箱。
+- Grok Build：read_only 使用 ask（禁止写入与 Shell）；edit_worktree 在 sandbox="enabled" 时放行工作区文件工具与 Seatbelt 沙箱内工作区 Shell，支持原生 resume。Hub 不额外放行目录；Cursor 内置沙箱允许任务 git commit，但拦截工作区外写入及 .git 的 config、hooks、info（git 对象、含其他分支在内的分支引用及 .git/worktrees/<name> 元数据仍可写，合并前须核对提交 SHA；仓库启用 extensions.worktreeConfig 时仍禁止 Shell）；sandbox="disabled" 仍禁止 Shell。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；禁止 MCP/WebFetch，不使用 --force/--yolo。已完成本机文件、沙箱内 Shell、续接、取消及超时探针，未独立审计完整跨平台 OS 沙箱。也可使用 `"kind": "grok_build"` 配置命名实例（如 `cursor_claude`），字段与 `grok_build` 相同（`executable`、`env`、`args`、`credentials_file`、`sandbox`），模型写在 `args`（例如 `["--model", "claude-opus-5-5-medium"]`）。
 - Grok Bot：delegate，通过 Cursor BDK 公布的 session API 接收并回收任务；使用专用 Bot，cwd 不自动同步。续接、远端取消、期限中断和正常后台退出已实测；只有 interrupt 后独立确认回合停止，或本任务已自然完成并确认 idle，才报告 `remote_cancelled=true`，已发生操作不回滚。不确定派发或停止保留跨数据目录的私有锁，先人工核对再续发。
 
 - Codex：read_only 使用自身 read-only 沙箱；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。可通过可选字段 `model`（例如 `"gpt-6.2-astra"`）传入 `-m <model>`，也可使用 `"kind": "codex"` 配置多模型命名实例（如 `codex_sol`）。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
