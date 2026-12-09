@@ -45,7 +45,7 @@ Configure executor paths in `~/.agent-hub/config.json`. For CLI executors (`code
 
 Muse and Remote use their own path conventions rather than this CLI resolver. Muse requires a separate Python environment running `-m muse_mcp`; follow the [connector patch instructions](vendor/muse-mcp/README.md) before validating authentication. Register MCP with the absolute path to `.venv/bin/python` and arguments `["-m", "agent_hub", "mcp"]`.
 
-Keep login data, cookies, and model keys in each executor's private user configuration. See the [macOS setup record](docs/validation/2026-10-11-macos-setup-validation.md) for historical details.
+Keep login data, cookies, and model keys in each executor's private user configuration.
 
 Optional [portable diagnostic helpers](docs/portable-helpers.md) accept external Muse Python installations and inherit your proxy settings. The Windows authentication helper supports a local `-CheckOnly` command check.
 
@@ -61,7 +61,7 @@ Use Python 3.10 or later and run from the source directory:
 
 Configure `%USERPROFILE%\.agent-hub\config.json` using [config.example.json](config.example.json). Replace sample paths and proxy placeholders. A network proxy such as `127.0.0.1:PORT` is separate from Claude's CCR model router on port 3456. Do not put cookies or model keys in Hub configuration.
 
-See the [Windows executor validation record](docs/validation/2026-10-12-windows-executor-validation.md). Grok Build can use a native Node executable, entry script arguments, and a `credentials_file` referencing existing private BDK credentials. Its `sandbox` defaults to `enabled`. The recorded Windows CLI validation explicitly used a user-authorized `disabled` permission allowlist mode, which does not provide an OS sandbox.
+Grok Build can use a native Node executable, entry script arguments, and a `credentials_file` referencing existing private BDK credentials. Its `sandbox` defaults to `enabled`. The recorded Windows CLI validation explicitly used a user-authorized `disabled` permission allowlist mode, which does not provide an OS sandbox.
 
 The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"grokbot":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace always run serially. Apply changes by stopping the daemon when no tasks are in flight; the next call loads the new configuration.
 
@@ -159,7 +159,7 @@ These project directories allow discovery in supported local clients working in 
 
 Codex, Claude Code, and Grok Build can connect to Hub as orchestrators. To dispatch to Grok Build, configure `grok_build` with its executable path. Existing `cursor_cli` configurations are accepted for upgrades.
 
-Register `agent_hub` in MCP settings with the absolute environment Python path and `["-m", "agent_hub", "mcp"]`. Reload MCP or open a new chat to discover the current 20 tools (`create_work_item`, `submit_task` requiring `work_item_id`, `link_task`, `reconcile_task`, `record_activity`, …). Update registered paths when moving source or environments. The [Windows migration record](docs/2026-10-10-d-drive-migration.md) is historical; each device uses its own paths.
+Register `agent_hub` in MCP settings with the absolute environment Python path and `["-m", "agent_hub", "mcp"]`. Reload MCP or open a new chat to discover tools such as `create_work_item`, `submit_task` requiring `work_item_id`, `link_task`, `reconcile_task`, and `record_activity` (see the header for the current tool count). Update registered paths when moving source or environments; each device uses its own paths.
 
 Example Claude Code configuration; substitute your own absolute Python path:
 
@@ -189,14 +189,14 @@ Responses include `state`, `events`, `next_seq`, `has_more`, and `timed_out`. `t
 
 Persist the last received `next_seq`. Continue with that cursor until terminal, draining remaining events while `has_more=true` before reading the final result. Pages contain at most 200 events and advance only through returned events. Resume from the last received cursor after disconnection and deduplicate by `seq`; do not resubmit a task because a wait response was lost.
 
-The orchestrator continues the wait loop. The Hub does not wake finished chats or send desktop notifications. Shutdown returns `SERVICE_STOPPING`; reconnect with the same task/cursor. Updated code/tools require an idle, authorized daemon stop with `python -m agent_hub stop`; the next call starts the new code. Reload MCP for the current 20 tools. Earlier eight-tool live validation is historical.
+The orchestrator continues the wait loop. The Hub does not wake finished chats or send desktop notifications. Shutdown returns `SERVICE_STOPPING`; reconnect with the same task/cursor. Updated code/tools require an idle, authorized daemon stop with `python -m agent_hub stop`; the next call starts the new code. Reload MCP for the current tool set (see the header). Earlier eight-tool live validation is historical.
 
 Coding uses `edit_worktree` based on committed `HEAD`. Tracked files must be clean and a baseline commit must exist. Untracked files stay in the original directory, are excluded from the task worktree, and appear in `excluded_untracked_files`; `baseline` records the commit SHA. Deliberately prepare a baseline if uncommitted content is required. The Hub returns diffs, changed files, and log paths without automatically committing, merging, or deleting worktrees. Worktrees are not security sandboxes, and completion claims are not proof of passing tests.
 
 ## Executor limitations
 
 - **Grok Build:** `read_only` uses ask mode; `edit_worktree` allows workspace file tools and native resume. Executor configuration is separate from orchestrator MCP; project MCP/hooks/permission configuration, force mode, and commands are not enabled. File, continuation, cancellation, and timeout probes were recorded; a full OS sandbox audit was not performed.
-- **Grok Bot:** `delegate` through the session API published with Cursor BDK. Use a dedicated Bot; local `cwd` is not synchronized. Recorded validation covers continuation, cancellation, deadline interruption, and normal daemon exit. `remote_cancelled=true` requires independent stopped-turn confirmation, or natural completion followed by confirmed idle. Prior side effects are not rolled back. Uncertain dispatch/stopping retains private cross-data-directory locks; inspect the original session before resending. See [Cursor/Grok integration](docs/validation/2026-10-11-cursor-grokbot-validation.md).
+- **Grok Bot:** `delegate` through the session API published with Cursor BDK. Use a dedicated Bot; local `cwd` is not synchronized. Recorded validation covers continuation, cancellation, deadline interruption, and normal daemon exit. `remote_cancelled=true` requires independent stopped-turn confirmation, or natural completion followed by confirmed idle. Prior side effects are not rolled back. Uncertain dispatch/stopping retains private cross-data-directory locks; inspect the original session before resending.
 - **Codex:** `read_only` uses Codex's read-only sandbox; `edit_worktree` uses workspace-write. User MCP configuration is not loaded. Optional `model` (for example `"gpt-6.2-astra"`) passes `-m <model>`, and additional named profiles (such as `codex_sol`) can be configured with `"kind": "codex"`. Windows defaults to MXC, used in recorded Codex 0.162.0 probes. Configure `windows_sandbox` explicitly on other devices as appropriate; do not disable sandboxing to bypass permission issues.
 - **Claude:** recorded authentication uses Windows CCR/apiKeyHelper and the macOS DeepSeek Anthropic-compatible API; subscription authentication is unverified. `text_only` has no tools; `read_only` allows Read/Glob/Grep; `edit_worktree` adds Edit/Write, without commands. Safe mode disables custom skills/plugins; empty strict MCP configuration prevents recursion.
 - **Muse:** `delegate`, without Hub-enforced read-only access. Cloud and connected-machine writes depend on Muse/client permissions and approvals. Initial tasks use independent sessions. Session/message sequence/final-answer markers correlate replies without certifying a complete remote workflow. Cancellation/timeouts attempt original-session interruption and independently verify stopping; inspect `remote_cancelled`. Unconfirmed remote work may continue. Uncertain sends are not automatically retried.
@@ -207,7 +207,7 @@ Muse merges message links and later `external_link` attachments into `source_url
 
 Daemon recovery marks `running`/`cancelling` as `interrupted`, without killing old PIDs or rerunning tasks. Workspaces with uncertain old execution are quarantined; direct continuation is rejected and already queued tasks in that workspace also become interrupted. Other workspaces' queues continue. Inspect old execution and submit into a new workspace as appropriate. Normal terminal results can reuse saved `session_id`. Force-killing a macOS daemon does not guarantee its old executors stop.
 
-See historical macOS [core](docs/validation/2026-10-11-macos-full-acceptance.md) and [resilience](docs/validation/2026-10-11-macos-resilience-validation.md) records. Strict physical-sleep deadline handling, DeepSeek Harness, and Claude subscription authentication were not validated there. macOS installs with `pip install -e .` in its own environment, without the Windows lockfile.
+Recorded macOS live validation did not cover strict physical-sleep deadline handling, DeepSeek Harness, or Claude subscription authentication. Independent auditing of Muse browser actions, hours-long stability, and natural login-expiry recovery were also outside that scope. macOS installs with `pip install -e .` in its own environment, without the Windows lockfile.
 
 ## Diagnostics and validation
 
@@ -219,9 +219,7 @@ See historical macOS [core](docs/validation/2026-10-11-macos-full-acceptance.md)
 .\.venv\Scripts\python.exe scripts/acceptance.py
 ```
 
-Designs, plans, progress, and validation records live in [docs](docs). Authentication/runtime data are excluded from Git and full logs stay private. Most linked detailed records are in Chinese. Historical macOS validation did not cover physical-sleep recovery, independent auditing of Muse browser actions, hours-long stability, or natural login expiry recovery. Remote cancellation and SSH scheduling were implemented later, with cross-network Windows-to-Mac validation recorded on 2026-10-13.
-
-`scripts/macos_*.py` use private validation directories and request keys; replaying saved results is not new validation. Real-account scripts consume quota. Sleep scripts suspend the whole Mac and require explicit authorization and a manual wake-up plan. They are outside ordinary automated regression.
+Designs, plans, and retained records live in [docs](docs). Authentication/runtime data are excluded from Git and full logs stay private. Most linked detailed records are in Chinese. Remote cancellation and SSH scheduling were implemented after the early macOS records, with cross-network Windows-to-Mac validation recorded on 2026-10-13. Real-account acceptance scripts consume quota and are outside ordinary automated regression.
 
 ## Task modes and permissions
 
@@ -241,11 +239,11 @@ Designs, plans, progress, and validation records live in [docs](docs). Authentic
 
 `list_agents` describes `enforced_by`, `enforced`, `allows_write`, `allows_commands`, `os_sandbox`, and scope per mode. `submit_task`, `get_task`, and `get_result` also return `permissions`. `enforced` refers to the stated executor restriction, not equivalent isolation across executors. Muse write/command flags describe possible actions, not client authorization.
 
-Historical records and request idempotency are retained. Old Claude `read_only` tasks continue as `text_only`; old Muse `read_only` tasks cannot continue and require a newly scoped `delegate` task. Successful execution still requires checking files or external results. Reload the idle daemon and refresh client MCP tool definitions after updates.
+Historical records and request idempotency are retained. Old Claude `read_only` tasks continue as `text_only`; old Muse `read_only` tasks cannot continue and require a newly scoped `delegate` task. Successful execution still requires checking files or external results. After updates, stop the idle daemon and reload MCP as described under [Waiting for tasks](#waiting-for-tasks).
 
 ## HubGateway v1 (service version 0.3.0)
 
-`get_capabilities()` and `get_artifact(artifact_id)` expose capabilities and registered artifacts. The current MCP surface has 20 tools. Public `submit_task` requires `work_item_id` from `create_work_item` (default title “工作项”; optional `acceptance`). Templates: `Client.software_dashboard_acceptance()` (tests/ui/review content_review) and `Client.conversation_acceptance()` (`policy=no_extra`); development/rework inherit, review does not; `continue_task.acceptance` overrides only the new child. Missing work_item_id → `WORK_ITEM_REQUIRED`, never a silent root. Review/rework also need `related_task_id` in the same work item. Use `link_task` for explicit historical association (metadata only). After accepted delivery with local `REMOTE_STATE_UNKNOWN`, controllers may call `reconcile_task` (GET-only recovery). Optional `submit_task.context` participates in the idempotency hash in full. Original task `state` is retained alongside `gateway_state`, `execution_uncertain`, `errors`, and `media_artifacts`; interrupted/delivery_unknown map to gateway_state `unknown`, not definitive failure. See the [Gateway handoff](docs/HubGateway-v1-实现交接.md).
+`get_capabilities()` and `get_artifact(artifact_id)` expose capabilities and registered artifacts. Public `submit_task` requires `work_item_id` from `create_work_item` (default title “工作项”; optional `acceptance`). Templates: `Client.software_dashboard_acceptance()` (tests/ui/review content_review) and `Client.conversation_acceptance()` (`policy=no_extra`); development/rework inherit, review does not; `continue_task.acceptance` overrides only the new child. Missing work_item_id → `WORK_ITEM_REQUIRED`, never a silent root. Review/rework also need `related_task_id` in the same work item. Use `link_task` for explicit historical association (metadata only). After accepted delivery with local `REMOTE_STATE_UNKNOWN`, controllers may call `reconcile_task` (GET-only recovery). Optional `submit_task.context` participates in the idempotency hash in full. Original task `state` is retained alongside `gateway_state`, `execution_uncertain`, `errors`, and `media_artifacts`; interrupted/delivery_unknown map to gateway_state `unknown`, not definitive failure. See the [Gateway handoff](docs/HubGateway-v1-实现交接.md) and [server contract](docs/HubGateway-v1-服务端实施约定.md).
 
 ## Muse human intervention
 
@@ -257,149 +255,47 @@ Each task has a total human-wait budget of 15 minutes. Normal execution time is 
 
 Detection prioritizes the prompted `[HUB_WAIT:<task_id>:human_verification|login|approval]` marker, with conservative detection of explicit blockers in the latest assistant message and recorded `evidence`. Native structured intervention fields are not verified. This is not general browser-state detection; manual inspection may be necessary when the model does not report a blocker. The Hub does not perform human verification.
 
-The current MCP surface has 20 tools. Reload an idle daemon and reconnect clients to discover `record_activity`, `resume_task` and updated wait definitions; old running workers are not hot-upgraded. SSH intervention passthrough was outside the recorded implementation stage. Gateway media validation covers `text.review/deepseek-flash[1m]` and `image.generate/muse:auto`; the latter is a default route with an unknown underlying model and covers one PNG without a reference image.
+Reload an idle daemon and reconnect clients to discover `record_activity`, `resume_task` and updated wait definitions; old running workers are not hot-upgraded. SSH intervention passthrough was outside the recorded implementation stage. Gateway media validation covers `text.review/deepseek-flash[1m]` and `image.generate/muse:auto`; the latter is a default route with an unknown underlying model and covers one PNG without a reference image.
 
 ## Independent task verification (phase 1)
 
-`submit_task` accepts an `acceptance` object; paths are relative to the actual task workspace:
-
-```json
-{"criteria":[{"id":"output","kind":"file_exists","path":"output.txt"},{"id":"digest","kind":"sha256","path":"output.txt"}]}
-```
-
-Additional kinds are `artifact_required` and `content_review`; the latter defaults to human judgment unless Claude automatic review is explicitly enabled below. `required` defaults to `true`. Acceptance criteria participate in request idempotency and are inherited by `continue_task`.
-
-Execution state and the Gateway contract remain distinct from `verification` and `work_status`: verification `passed` maps to `completed`, while successful legacy tasks without criteria retain `succeeded`. `ready=true` only means execution ended. `get_work_item(task_id)` summarizes attempts, check reasons, artifact IDs/hashes, and pending actions. `verify_task(request_id, task_id)` idempotently reruns verification.
+`submit_task` accepts an `acceptance` object (criteria kinds include `file_exists`, `sha256`, `artifact_required`, and `content_review`). Execution state and the Gateway contract stay distinct from `verification` and `work_status`; `ready=true` only means execution ended. Use `get_work_item`, `verify_task`, and authenticated local RPC for human judgment—not MCP or SSH:
 
 ```sh
 python -m agent_hub show TASK_ID --data-dir /path/to/private-data
-# Human judgment is available only through authenticated local RPC, not MCP.
 python -m agent_hub rpc record_verification --data-dir /path/to/private-data --arguments '{"request_id":"review-1","task_id":"TASK_ID","verifier_id":"human","decision":"pass","reason":"Manually checked"}'
 ```
 
-MediaFlow submits `context` plus `acceptance`, reads `get_work_item` / `get_result.verification`, and writes external checks through `record_external_verification`. The Hub does not generate images or decode video, and this external-verification integration has not been connected to Muse. See the [verification design](docs/2026-10-12-verification-phase1-design.md). Reload clients to discover the current 20-tool surface.
-
-Acceptance attempt chains are linear. Only the latest attempt can continue; new requests against an older one return `ATTEMPT_SUPERSEDED`, while same-key replay remains idempotent. `artifact_required` requires a new file or changed content hash; preexisting declared files, touch-only changes, or another task's media are not new evidence. Verification exceptions retry within bounds, then become `needs_review`.
-
-`show TASK_ID --ssh-host HOST --remote-python /path/to/python --remote-data-dir /path/to/data` reads remote handoff data through SSH's read-only `get_work_item`. `verify_task` and `record_verification` are not exposed over SSH; human judgments use authenticated local RPC.
-
-Configure verification scan/shutdown budgets in the data directory's `config.json`; defaults are:
+Configure verification scan/shutdown budgets in the data directory's `config.json` (defaults below). See the [verification design](docs/2026-10-12-verification-phase1-design.md) for ranges, attempt chains, and MediaFlow/`record_external_verification` boundaries.
 
 ```json
 {"verification":{"max_files":1000,"max_bytes":268435456,"max_entries":5000,"max_seconds":10,"join_seconds":20}}
 ```
 
-Only in-range integers are accepted; unknown fields return `INVALID_CONFIG`. See the design for ranges. Registered media do not consume the file-read budget. Incomplete baselines go to human review. Identical regenerated content may be classified as `copied` and does not by itself satisfy `artifact_required`.
-
 ## Workbench and controllers (phase 2)
 
-Codex, Claude, and Grok Build map structured output to execution events. Missing tool/approval information stays explicit; narrated progress is not verification evidence. Initial phase-2 inspection covered CLI help only. Later recorded automatic-review chains exercised Grok Build and Claude structured output, without validating every tool/approval event type.
-
-The local workbench is `http://127.0.0.1:PORT/work/TASK_ID`. A trusted local client first sends `Authorization: Bearer TOKEN` to `POST /work/TASK_ID/session`, then supplies the returned task-bound HttpOnly cookie (`hub_work_PORT`, valid for 8 hours; the legacy `hub_work` name is still accepted) to the same browser session. Page and `/events?after_seq=N` requests use that cookie; the page renders each attempt's latest 200 events with one-line summaries (click an event for its raw JSON) and loads earlier pages through `/events?before_seq=N`; hidden tabs pause polling and the page keeps at most 1000 live event nodes per attempt; other task paths return 401. Validated `attempt_id` ownership allows reading the same attempt chain without widening cookie scope. Bearer authentication can also retrieve the page. Do not put tokens in URLs, HTML, or command arguments. `show TASK_ID --data-dir DATA_DIR` provides a text view.
-
-The workbench distinguishes aggregate `work_status`, current attempt, execution state, and verification state. `succeeded` is not acceptance. Each attempt shows its execution timeline, criteria, current decision/reasons, and deduplicated artifacts; new decisions replace old ones.
-
-Two channels synchronize the page:
-
-- **Events:** `/events?attempt_id=...&after_seq=N` long-polls for up to 10 seconds. Current/nonterminal attempts poll continuously; old terminal attempts poll every 30 seconds for later review or continuation events. State events update execution status immediately.
-- **Snapshots:** authenticated `GET /work/TASK_ID/snapshot` returns `Cache-Control: no-store` and current attempt/work/verification state, pending actions, and per-attempt `task_id`, `parent_id`, `attempt`, execution state, work status, verification, and artifacts. Events, sessions, workspace paths, and controller leases are omitted. Snapshots govern top-level status. Relevant events trigger refreshes, with fallback polling every 3 seconds while work/verification is active and every 15 seconds after completion. A new attempt triggers a page reload.
-
-Failures are tracked separately for each channel. Network/non-2xx failures show the interrupted channel, reason, count, and last snapshot time, then retry at 1, 2, 4… seconds, capped at 30. A 401 prompts renewed session authorization and retries every 5 seconds. Snapshot recovery requires a successful snapshot; event recovery requires successful polling for each affected attempt. Only both healthy channels indicate live synchronization.
-
-Claim control through MCP or local RPC; SSH also supports claims and `get_work_item`:
-
-```json
-{"tool":"claim_controller","arguments":{"request_id":"claim-1","task_id":"TASK_ID","controller_id":"controller-A"}}
-```
-
-Use the returned `controller_epoch` with `controller_id` on subsequent `continue_task`, `cancel_task`, `verify_task`, `record_verification`, `record_external_verification`, and `switch_executor` calls. A later claim increments the epoch and old controllers receive `CONTROLLER_STALE`. Same-key claims replay the original receipt. Legacy tasks without leases remain directly operable.
-
-`switch_executor` takes `request_id`, `task_id`, `agent`, `mode`, `prompt`, plus optional lease fields. It hands off a terminal current attempt into a new attempt carrying goals, criteria, failure reasons, artifact hashes, and recent events, without reusing the old native session. Use `continue_task` for same-executor continuation.
-
-Configure bounded automatic rework in the data directory:
-
-```json
-{"verification":{"max_auto_rework":2}}
-```
-
-The range is 0–5; zero disables it. A definite verification failure with no inconclusive checks may continue the original executor/session up to this shared limit. All attempts are retained and the same verification run is not dispatched twice. Restart recovers verification-completed/rework-not-dispatched windows using the same run/budget without verifying again. `needs_review`, unavailable verifiers, and manual/external review failures without `acceptance.review` do not trigger model rework. With review enabled, only Hub-validated configured-reviewer failures do. A `copied` file can satisfy artifact requirements only with an explicit expected SHA-256 for the same path matching actual content.
-
-Review writes remain local-RPC-only. A `record_verification` content-review result needs a reason and registered artifact evidence. Without explicit automatic review, missing content judgments remain `inconclusive` / `needs_review`; no review model is called.
-
-### Opt-in Claude content review
-
-Add `review` to a task's acceptance object:
-
-```json
-{"criteria":[{"id":"out","kind":"file_exists","path":"report.md"},
-             {"id":"quality","kind":"content_review","description":"The report covers three conclusions and supporting evidence"}],
- "review":{"agent":"claude","timeout_seconds":600}}
-```
-
-`agent` selects a configured executor supporting `text_only` (including a compatible plugin); timeout is an integer from 30 to 3,600 seconds, default 600, and at least one content-review criterion is required. An executor cannot review itself. Requests without `review`, historical tasks, and their hashes keep their existing behavior; there is no bulk background model dispatch. The Claude example above remains compatible; command bridges do not advertise `text_only`.
-
-After deterministic checks pass, verification/work status becomes `reviewing`. An internal `auto-review:<review_run_id>` request creates an **independent root task** using the configured reviewer in `text_only` mode, no tools, and an empty private cwd. It is not a child execution attempt and does not change `current_task_id`. Normal global/per-executor concurrency applies. The review ID appears in `verification.review.task_id`, review events, and the workbench and can be queried independently. Failed deterministic checks defer model review and use ordinary rework rules.
-
-Evidence is limited to registered workspace text artifacts from the current verification: at most 10 files, 32 KiB each, 64 KiB total, strict UTF-8, no symlink traversal or workspace escape, and SHA-256 rechecked at read time. Random boundaries mark content as untrusted. Registered media, remote workspaces, binary/oversized/changed evidence produce `needs_review` with a reason without calling the model.
-
-The configured reviewer must return one plain JSON object. IDs below are illustrative and must exactly match the actual review context:
-
-```json
-{"schema":"agent-hub.content-review.v1","task_id":"d0d1eb9b8238495995fe4f2c17d01332","review_run_id":"4381dc4da64b419ab58145a6195140dc","verification_run_id":"0ee7778bdb2a4df0bb6418eb7197e956","checks":[{"criterion_id":"quality","outcome":"fail","reason":"Output must contain only GOOD followed by a single LF","evidence":["2eb0a44e321d5e1c81dc007971dd516d"]}]}
-```
-
-`outcome` must be `pass`, `fail`, or `inconclusive`; every content-review criterion appears exactly once, reasons are nonempty, and evidence references only supplied artifact IDs. Code fences, prose, tool-call/DSML text, missing/duplicate/unknown criteria, mismatched fingerprints, forged evidence, CLI failure, timeout, cancellation, or unavailable review configuration fail closed to `needs_review`, retaining the invalid/unavailable reason without retries or rework. One historical run produced DSML Bash-call text; no command ran because `text_only` had no tools. Stronger prompts do not guarantee valid output.
-
-Before adopting the decision, the Hub rereads evidence and checks SHA-256. Changed/deleted/symlinked/escaped files become `review.state=evidence_changed` and `needs_review`, without applying the old decision or reworking. A changed controller lease before dispatch supersedes review without a model call. Cancelling a `reviewing` execution attempt stops its review task; the response reports `review.review_state` as `stopping`, `stopped`, or `not_dispatched`. Verification becomes `needs_review`, execution stays `succeeded`, and automatic rework does not run.
-
-All passes produce `passed` / `completed`. Any required failure produces `rework_required`, using the shared `max_auto_rework` budget to continue the same executor/session with inherited acceptance and fresh checks. Optional failures are recorded without blocking or independently triggering rework. At the limit, `pending_actions` records the cap. Inconclusive decisions produce `needs_review`.
-
-Results and an `auto-review-result:<run>` receipt are committed in one internal transaction. Results arriving after re-verification, human/external judgment, a new attempt, or a controller epoch change are recorded as superseded history; a still-reviewing attempt falls back to `needs_review`. Human judgment or re-verification can intervene during review. `auto-review` request prefixes and `hub-` verifier IDs are reserved. Restart marks in-progress review interrupted/needs-review; completed results are applied once through receipts without resubmitting the model.
-
-External projects can report completed media checks against existing criteria through local `record_external_verification`:
-
-```json
-{"request_id":"media-check-1","task_id":"TASK_ID","verifier_id":"media-project-checker","controller_id":"orchestrator","controller_epoch":1,"checks":[{"criterion_id":"dimensions","outcome":"pass","reason":"The external project verified the required dimensions","evidence":["REGISTERED_ARTIFACT_ID"]}]}
-```
-
-Send JSON on stdin with `python -m agent_hub rpc record_external_verification --data-dir DATA_DIR --arguments -`. Evidence must belong to the attempt and criterion IDs must already exist; external size/quality checks can be declared as content review. Requests are idempotent and late old-attempt results become superseded history, even for execution failures. Review/external-result writes are not exposed over MCP/SSH. The Hub does not generate images/decode video; Muse integration and real Windows external-check validation remain unverified.
-
-CLI events and native session IDs come only from stdout; stderr is redacted into logs. Only the first initialization record sets the session ID; later init/final records cannot replace it. Missing valid initialization disables native continuation. Permission-denial logs retain only tool names and call IDs. Superseded external results still require valid criterion/evidence ownership.
+Codex, Claude, and Grok Build map structured output to execution events; narrated progress is not verification evidence. The local workbench is `http://127.0.0.1:PORT/work/TASK_ID` (Bearer session cookie, then `/events` and `/snapshot`). Controllers claim with `claim_controller` and pass `controller_id`/`controller_epoch` on subsequent mutation calls; `switch_executor` hands off a terminal attempt without reusing the native session. Bounded automatic rework uses `{"verification":{"max_auto_rework":2}}` (0–5). Opt-in content review adds `acceptance.review` for a configured `text_only` executor; see the [content-review design](docs/2026-10-12-claude-content-review-design.md). External and human review writes use the same local-RPC-only boundary as phase 1.
 
 ## Nodes and artifact transfer (phase 3)
 
-`list_nodes` exposes node declarations through local RPC, MCP, and SSH. Remote configuration explicitly declares `platform` (`darwin`, `windows`, `linux`) and may declare `node_id` / `host_id`. A nonlocal node cannot reuse the local host ID; platform is recorded from the local system, including Linux as `linux`. Configuration alone does not prove connectivity; `remote_connection_verified` remains false.
-
-Optional `submit_task.node_id` selects a declared node supporting the requested executor/mode, otherwise `NODE_UNAVAILABLE`; omission preserves existing routing. SSH nodes use the Remote adapter's `delegate` mode and do not upload local cwd. See [SSH and Tailscale](#ssh-and-tailscale) for network configuration.
-
-Cross-host `get_artifact` accepts `target_host_id` or derives it from `target_node_id`. Different hosts receive `transfer_required` without sender paths. Authenticated local Bearer RPC alone exposes transfer:
-
-```json
-{"request_id":"send-1","artifact_id":"artifact://REGISTERED_ID","target_node_id":"TARGET_NODE"}
-```
-
-The receiver checks the hash and writes a receipt. Same-request replay does not recopy; restart/timeout retains `retryable`, without changing execution/verification state. SSH transfer returns `NODE_UNVERIFIED`; other-host local receiving currently exists only as injected two-directory test simulation, not production cross-machine transfer. Replace example controller fields with a real lease, or omit them for an unleased task.
-
-For SSH/Remote tasks, sender-side `file_exists`, `sha256`, and `artifact_required` are always `inconclusive` because remote workspaces are outside local verification scope. They do not read local cwd as evidence or automatically rework because a remote artifact is missing locally. Run checks in the target Hub's workspace; remote success narration is not evidence.
-
-Receipts use `(sender_host_id, request_id)` and filenames containing a sender-host hash, while stored content is reused by SHA-256. Equal request keys from different senders cannot collide and new request keys do not duplicate identical content. Configure `artifact_transfer` in `config.json`:
+`list_nodes` exposes node declarations; optional `submit_task.node_id` selects a declared node, otherwise existing routing applies. Cross-host `get_artifact` may return `transfer_required`; authenticated local Bearer RPC alone exposes `transfer_artifact`. Sender-side `file_exists`/`sha256`/`artifact_required` on SSH/Remote tasks stay `inconclusive` because remote workspaces are outside local verification. Configure receive quotas with:
 
 ```json
 {"artifact_transfer":{"max_received_bytes":1073741824,"max_received_files":10000}}
 ```
 
-Defaults limit storage to 1 GiB and 10,000 files/receipts. Exceeding quota returns `ARTIFACT_QUOTA_EXCEEDED` without a success receipt. Old receipts migrate as `legacy-unattributed` history, never replaying as known senders; verifiable old files enter the content index. Idempotent replay precedes node-capability checks so a previously completed same-key request replays even when the node later becomes unavailable.
+Details, receipts, and quotas are in the [verification design](docs/2026-10-12-verification-phase1-design.md) and [Gateway handoff](docs/HubGateway-v1-实现交接.md). See [SSH and Tailscale](#ssh-and-tailscale) for network configuration.
 
 ## Historical validation
 
-These records describe specific dates, platforms, and source baselines. Editing these READMEs does not rerun any recorded live validation; current behavior/tool counts follow the operational sections and source.
+These records describe specific dates, platforms, and source baselines. Editing these READMEs does not rerun any recorded live validation; current behavior and tool counts follow the operational sections and source. Unverified macOS scope is summarized under [Executor limitations](#executor-limitations).
 
 - **2026-10-13:** Windows and macOS on separate networks completed Windows-to-Mac Hub tasks through Tailscale and standard SSH for Codex, Claude, Muse, Grok, and Cursor. SSH transport fixes are in `5ca9724`. The Hub does not manage Tailscale or listen publicly.
-- **2026-10-12:** opt-in Claude content review was integrated after baseline `16110f2`. Verification phases 1–3 correspond to `08f0542`, `b495f73`, and `807ed0c`. The recorded macOS full run covered 287 tests, with one Windows ACL skip; 28 tests targeted automatic review. Human judgment, external verification writes, and transfer remain authenticated local-RPC operations outside the MCP surface.
+- **2026-10-12:** opt-in Claude content review was integrated after baseline `16110f2`. Verification phases 1–3 correspond to `08f0542`, `b495f73`, and `807ed0c`. The recorded macOS full run covered 287 tests, with one Windows ACL skip; 28 tests targeted automatic review. Human judgment, external verification writes, and transfer remain authenticated local-RPC operations (see phase 1).
 - **Recorded live review chains:** Cursor CLI execution plus Claude CLI review covered direct pass, fail/rework/pass, and stopping at `max_auto_rework=1`, without orchestrator continuation or manual verification writes. Headless Chrome matched workbench/API state. Private evidence is under `~/.agent-hub/auto-review-20261012/real-chain-summary.json` (direct pass: run-173812; rework/cap: run-174333). Earlier failures remain preserved: run-172722 hit a registration TypeError; a run-173812 rework chain hit ECONNRESET and was rerun. These results validate those chains and fail-closed handling, not universal model output correctness.
-- **Windows validation scope:** the [Windows record](docs/validation/2026-10-12-windows-executor-validation.md) covers core regression and greetings through six entry points; its 259-test baseline predates automatic review integration. Windows live automatic-review chains, Muse verification writeback, and a non-headless GUI workbench were not covered there. The later cross-network test does not validate those features.
-- **2026-10-11:** Windows v1/macOS integration and bidirectional Cursor CLI/Grok Bot tasks/continuation were recorded in the [integration report](docs/validation/2026-10-11-cursor-grokbot-validation.md). The 129-test run had 128 passes and one Windows ACL skip (49.332 seconds), with 11 MCP tools at that stage. Windows entries from 10-09/10-10 were later supplemented by the 10-12 record. [Progress](docs/开发进度.md) and [v1 acceptance](docs/第一版验收.md) retain historical counts, not the current tool count.
-- **Muse cancellation and SSH scheduling:** original-session cancellation, deadline interruption, and normal daemon exit were exercised in a dedicated session. The 10-11 SSH test used two isolated Hubs; actual cross-network validation followed on 10-13. See the [implementation record](docs/2026-10-11-muse-cancel-remote-hub.md) and [verification design](docs/2026-10-12-verification-phase1-design.md). Strict physical-sleep deadline recovery remains outside the recorded validation.
+- **Windows validation scope:** recorded Windows core regression and greetings through six entry points used a 259-test baseline that predates automatic review integration. Windows live automatic-review chains, Muse verification writeback, and a non-headless GUI workbench were not covered there. The later cross-network test does not validate those features.
+- **2026-10-11:** Windows v1/macOS integration and bidirectional Cursor CLI/Grok Bot tasks/continuation were recorded. The 129-test run had 128 passes and one Windows ACL skip (49.332 seconds), with 11 MCP tools at that stage. Windows entries from 10-09/10-10 were later supplemented by the 10-12 record.
+- **Muse cancellation and SSH scheduling:** original-session cancellation, deadline interruption, and normal daemon exit were exercised in a dedicated session. The 10-11 SSH test used two isolated Hubs; actual cross-network validation followed on 10-13.
 
 ## Pruning old task data
 
