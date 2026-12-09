@@ -501,8 +501,11 @@ class Service:
             raise HubError('LEGACY_MODE', '旧 Muse read_only 不保证只读；请使用 delegate 新建任务并确认操作范围')
         if parent['agent'] == 'claude' and parent['mode'] == 'read_only' and 'permissions' not in parent and not self.store.by_request(request_id):
             parent = dict(parent, mode='text_only')
-        workspace_metadata = ({'excluded_untracked_files': parent['excluded_untracked_files']}
-                              if 'excluded_untracked_files' in parent else {})
+        workspace_metadata = {
+            k: parent[k]
+            for k in ('excluded_untracked_files', 'workspace_gitdir', 'workspace_commondir', 'workspace_branch')
+            if k in parent
+        }
         # Explicit acceptance override applies only to the new child; default inherits parent.
         if acceptance is not None:
             validate(acceptance)
@@ -595,7 +598,12 @@ class Service:
             handoff = '执行器交接摘要（这是新的原生会话）：\n' + json.dumps(safe(self.store.safe(summary)), ensure_ascii=False)[:16000]
             workspace_metadata = {}
             if mode != 'edit_worktree' or parent['mode'] == 'edit_worktree':
-                workspace_metadata = {k: parent[k] for k in ('workspace', 'baseline', 'excluded_untracked_files') if k in parent}
+                workspace_metadata = {
+                    k: parent[k]
+                    for k in ('workspace', 'baseline', 'excluded_untracked_files',
+                              'workspace_gitdir', 'workspace_commondir', 'workspace_branch')
+                    if k in parent
+                }
             wid, work_relation, related = self.work_items.inherit_from_parent(parent)
             if wid:
                 workspace_metadata['work_item_id'] = wid
@@ -944,6 +952,11 @@ class Service:
                 self.scheduler_wakeup.set()
 
     def _quarantine_uncertain_workspace(self, task, state, result):
+        if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
+                or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'):
+            self.store.update(task['id'], workspace=task.get('workspace') or task['cwd'],
+                              workspace_quarantined=True)
+            return
         adapter = self.adapters[executor_id(task['agent'])]
         remote = (not adapter.remote_cancel or
                   getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'})
@@ -1071,10 +1084,33 @@ class Service:
     def _finish_execution(self, task, state, result, timed_out):
         ident = task['id']
         if state != 'succeeded' and task.get('workspace') and task['mode'] == 'edit_worktree':
+            if result.get('error_code') != 'WORKSPACE_GIT_TAMPERED':
+                try:
+                    result['artifacts'] = dict(result.get('artifacts', {}), **self.workspaces.artifacts(task))
+                except HubError as error:
+                    result['artifact_error'] = str(error)
+                    if error.code == 'WORKSPACE_GIT_TAMPERED':
+                        result['artifact_error_code'] = error.code
+        if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
+                or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'):
+            self.store.event(ident, 'system', {
+                'event': 'workspace_git_tampered',
+                'error_code': 'WORKSPACE_GIT_TAMPERED',
+                'message': result.get('artifact_error') or result.get('error') or '工作区 Git 指针被篡改，已隔离工作区',
+            })
+        if task.get('mode') == 'edit_worktree' and task.get('ref_snapshot') is not None:
             try:
-                result['artifacts'] = dict(result.get('artifacts', {}), **self.workspaces.artifacts(task))
+                ref_integrity = self.workspaces.check_ref_integrity(task)
             except HubError as error:
-                result['artifact_error'] = str(error)
+                ref_integrity = {'error': str(error), 'changed': []}
+            if ref_integrity:
+                result['ref_integrity'] = ref_integrity
+                self.store.event(ident, 'system', {
+                    'event': 'ref_integrity_warning',
+                    'code': 'REF_INTEGRITY_CHANGED',
+                    'changed': ref_integrity.get('changed', []),
+                    **({'error': ref_integrity['error']} if 'error' in ref_integrity else {}),
+                })
         if result.get('cancel_scope') == 'not_started':
             pass
         elif not self.adapters[executor_id(task['agent'])].remote_cancel and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:

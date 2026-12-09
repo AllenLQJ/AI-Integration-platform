@@ -5,12 +5,12 @@ so history and replayed requests keep working. Nothing runs unless the user asks
 """
 import shutil
 import sqlite3
-import subprocess
 import time
 from pathlib import Path
 from .models import HubError, TERMINAL
 from .store import Store
 from .verification import Verification
+from .workspaces import git_common_dir, run_safe_git
 
 # Verification states that need no further action; anything else keeps the group.
 SETTLED_VERIFICATION = frozenset({'passed', 'failed', 'superseded', 'not_requested'})
@@ -77,9 +77,10 @@ def _result_files(root, ident):
     return [directory / (ident + '.json'), *directory.glob(ident + '.reconciled.*.json')]
 
 
-def _git(cwd, *args):
-    return subprocess.run(['git', '-C', str(cwd), *args], capture_output=True,
-                          encoding='utf-8', errors='replace', timeout=60)
+def _git(cwd, *args, expected_gitdir=None, expected_commondir=None):
+    return run_safe_git(cwd, *args, timeout=60,
+                        expected_gitdir=expected_gitdir,
+                        expected_commondir=expected_commondir)
 
 
 def _worktree(root, task):
@@ -97,11 +98,25 @@ def _worktree(root, task):
     return path
 
 
-def _worktree_problem(path):
+def _worktree_problem(path, task=None):
     """Why this worktree must be kept, or None when it is clean (or already gone)."""
     if not path.is_dir():
         return None
-    status = _git(path, 'status', '--porcelain', '--untracked-files=all')
+    expected_gitdir = task.get('workspace_gitdir') if isinstance(task, dict) else None
+    expected_commondir = task.get('workspace_commondir') if isinstance(task, dict) else None
+    if expected_commondir is None and isinstance(task, dict) and task.get('cwd'):
+        try:
+            expected_commondir = str(git_common_dir(task['cwd']))
+        except HubError:
+            return 'worktree 所属主仓库无法读取'
+    try:
+        status = _git(path, 'status', '--porcelain', '--untracked-files=all',
+                      expected_gitdir=expected_gitdir,
+                      expected_commondir=expected_commondir)
+    except HubError as error:
+        if error.code == 'WORKSPACE_GIT_TAMPERED':
+            return 'worktree Git 指针异常（WORKSPACE_GIT_TAMPERED）'
+        return 'worktree 状态无法读取'
     if status.returncode:
         return 'worktree 状态无法读取'
     if status.stdout.strip():
@@ -135,7 +150,7 @@ def plan(store, root, older_than_days, now=None):
                 path = _worktree(root, task)
                 if path is None:
                     continue
-                problem = _worktree_problem(path)
+                problem = _worktree_problem(path, task)
                 if problem:
                     reason = problem + '：' + task['id']
                     break

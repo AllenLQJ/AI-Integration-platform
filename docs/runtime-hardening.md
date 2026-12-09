@@ -53,3 +53,29 @@ and verifies every canonical skill file in the wheel.
 - Wheel build succeeds and includes the skill with matching content and dependency metadata.
 - Independent read-only code review found no actionable new issues.
 - Implementation and hardening changes landed in [PR #21](https://github.com/AllenLQJ/AI-Integration-platform/pull/21) (`codex/hub-runtime-hardening`).
+
+## Workspace Git Hardening
+
+All Hub git invocations outside the executor sandbox (`workspaces.py` and `prune.py`)
+route through a shared hardened helper (`run_safe_git` / `popen_safe_git`):
+
+- **Safe config and isolated environment**: Every call injects `-c core.fsmonitor=false`,
+  `-c core.hooksPath=<os.devnull>`, `-c core.pager=cat`, `-c diff.external=`,
+  `-c core.sshCommand=false`, `-c core.askPass=`, `-c credential.helper=`, and adds
+  `--no-ext-diff --no-textconv` on `diff` commands. Inherited `GIT_*` environment
+  variables are stripped, and `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=<os.devnull>`,
+  and `GIT_TERMINAL_PROMPT=0` are forced.
+- **Worktree pointer verification**: `prepare()` records the expected `workspace_gitdir`
+  (`<main common dir>/worktrees/<name>`) and `workspace_commondir`. Before running git
+  against a task worktree (`artifacts()`, resumed `prepare()`, `prune`), Hub validates
+  that `<workspace>/.git`, `<gitdir>/commondir`, and `<gitdir>/gitdir` are regular files
+  matching the recorded gitdir and main common dir. Because git ignores
+  `-c extensions.worktreeConfig=false` once enabled in the shared repo config, Hub
+  refuses any `config.worktree` (or `config`) file inside the worktree gitdir. Any
+  mismatch aborts before invoking git with `WORKSPACE_GIT_TAMPERED`, emits a `system`
+  event, and quarantines the workspace (`workspace_quarantined=True`).
+- **Branch ref integrity**: `prepare()` snapshots `refs/heads/*` (including packed refs)
+  via hardened `git for-each-ref`, and task finalization compares against an end snapshot.
+  Changes outside the task's own `hub/<task_id>` (or inherited worktree branch) are
+  reported in `result['ref_integrity'] = {'changed': [...]}` and a `system` event without
+  auto-rollback.

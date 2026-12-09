@@ -1,10 +1,22 @@
 import logging
-import subprocess
 import os
+import stat
+import subprocess
 from pathlib import Path
 from .models import HubError
 
 _log = logging.getLogger(__name__)
+
+_POINTER_MAX_BYTES = 4096
+_SAFE_GIT_CONFIG = (
+    '-c', 'core.fsmonitor=false',
+    '-c', f'core.hooksPath={os.devnull}',
+    '-c', 'core.pager=cat',
+    '-c', 'diff.external=',
+    '-c', 'core.sshCommand=false',
+    '-c', 'core.askPass=',
+    '-c', 'credential.helper=',
+)
 
 
 def workspace_key(path):
@@ -21,12 +33,212 @@ _STDERR_LIMIT = 64 * 1024
 _DIFF_READ_TIMEOUT = 30
 
 
-def git(cwd, *args):
-    result = subprocess.run(['git', '-C', str(cwd), *args], capture_output=True,
-                            encoding='utf-8', errors='replace', timeout=30)
-    if result.returncode:
+def safe_git_env(base_env=None):
+    """Build an isolated environment for Hub git invocations outside the sandbox."""
+    source = os.environ if base_env is None else base_env
+    env = {k: v for k, v in source.items() if not k.upper().startswith('GIT_')}
+    env['GIT_CONFIG_NOSYSTEM'] = '1'
+    env['GIT_CONFIG_GLOBAL'] = os.devnull
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    return env
+
+
+def safe_git_command(cwd, *args):
+    """Construct a hardened git argv with safe -c overrides and diff protections."""
+    normalized = list(args)
+    if normalized and normalized[0] == 'diff':
+        extra = []
+        if '--no-ext-diff' not in normalized:
+            extra.append('--no-ext-diff')
+        if '--no-textconv' not in normalized:
+            extra.append('--no-textconv')
+        if extra:
+            normalized = [normalized[0], *extra, *normalized[1:]]
+    return ['git', *_SAFE_GIT_CONFIG, '-C', str(cwd), *normalized]
+
+
+def _same_path(left, right):
+    return os.path.normcase(str(Path(left).resolve())) == os.path.normcase(str(Path(right).resolve()))
+
+
+def _read_pointer_file(path, label):
+    path = Path(path)
+    if path.is_symlink():
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 为符号链接，已拒绝执行 git')
+    try:
+        info = path.lstat()
+    except OSError:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区缺少 {label}，已拒绝执行 git') from None
+    if not stat.S_ISREG(info.st_mode):
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 不是普通文件，已拒绝执行 git')
+    if info.st_size > _POINTER_MAX_BYTES:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 大小异常，已拒绝执行 git')
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 无法读取，已拒绝执行 git') from None
+    if b'\x00' in raw:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 含非法空字节，已拒绝执行 git')
+    try:
+        text = raw.decode('utf-8')
+    except UnicodeDecodeError:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 编码无效，已拒绝执行 git') from None
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) != 1:
+        raise HubError('WORKSPACE_GIT_TAMPERED', f'工作区 {label} 格式异常，已拒绝执行 git')
+    return lines[0].strip()
+
+
+def verify_worktree_git_pointers(workspace, expected_gitdir=None, expected_commondir=None):
+    """Verify worktree .git -> gitdir -> commondir/gitdir pointers before running git.
+
+    Rejects tampered pointers, symlinks, mismatched commondir, and any config.worktree
+    file (which git would read when extensions.worktreeConfig=true regardless of -c).
+    Returns (resolved_gitdir, resolved_commondir).
+    """
+    ws = Path(workspace)
+    if not ws.is_dir():
+        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区目录不存在，已拒绝执行 git')
+    ws_resolved = ws.resolve()
+    dot_git = ws_resolved / '.git'
+    line = _read_pointer_file(dot_git, '.git')
+    if not line.startswith('gitdir:'):
+        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 .git 缺少 gitdir 指针，已拒绝执行 git')
+    raw_gitdir = line[len('gitdir:'):].strip()
+    if not raw_gitdir:
+        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 .git 的 gitdir 为空，已拒绝执行 git')
+    gitdir_path = Path(raw_gitdir) if Path(raw_gitdir).is_absolute() else (ws_resolved / raw_gitdir)
+    if gitdir_path.is_symlink() or not gitdir_path.is_dir():
+        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 gitdir 不存在或为符号链接，已拒绝执行 git')
+    actual_gitdir = gitdir_path.resolve()
+
+    if expected_gitdir is not None and not _same_path(actual_gitdir, expected_gitdir):
+        raise HubError(
+            'WORKSPACE_GIT_TAMPERED',
+            '工作区 .git 指向非预期 gitdir，已拒绝执行 git',
+            {'expected_gitdir': str(Path(expected_gitdir).resolve()),
+             'actual_gitdir': str(actual_gitdir)},
+        )
+
+    if expected_commondir is not None:
+        expected_common = Path(expected_commondir).resolve()
+        worktrees_root = expected_common / 'worktrees'
+        if not worktrees_root.is_dir() or not _same_path(actual_gitdir.parent, worktrees_root):
+            raise HubError(
+                'WORKSPACE_GIT_TAMPERED',
+                '工作区 gitdir 不在主仓库 worktrees 目录下，已拒绝执行 git',
+                {'expected_commondir': str(expected_common), 'actual_gitdir': str(actual_gitdir)},
+            )
+    else:
+        if actual_gitdir.parent.name != 'worktrees':
+            raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 gitdir 不在 worktrees 目录下，已拒绝执行 git')
+        expected_common = actual_gitdir.parent.parent.resolve()
+
+    raw_common = _read_pointer_file(actual_gitdir / 'commondir', 'gitdir/commondir')
+    common_path = Path(raw_common) if Path(raw_common).is_absolute() else (actual_gitdir / raw_common)
+    if common_path.is_symlink() or not common_path.is_dir():
+        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 commondir 无效，已拒绝执行 git')
+    actual_common = common_path.resolve()
+    if not _same_path(actual_common, expected_common):
+        raise HubError(
+            'WORKSPACE_GIT_TAMPERED',
+            '工作区 commondir 与主仓库 common dir 不一致，已拒绝执行 git',
+            {'expected_commondir': str(expected_common), 'actual_commondir': str(actual_common)},
+        )
+
+    raw_backref = _read_pointer_file(actual_gitdir / 'gitdir', 'gitdir/gitdir')
+    backref_path = Path(raw_backref) if Path(raw_backref).is_absolute() else (actual_gitdir / raw_backref)
+    if backref_path.is_symlink() or not _same_path(backref_path, dot_git):
+        raise HubError('WORKSPACE_GIT_TAMPERED', '工作区 gitdir 反向指针与工作区 .git 不一致，已拒绝执行 git')
+
+    # Git ignores `-c extensions.worktreeConfig=false` once repo config enables it.
+    # Refuse any config.worktree (or unexpected config) inside the worktree gitdir so an
+    # executor with write access to .git/worktrees/<name>/ cannot inject git config.
+    for forbidden in ('config.worktree', 'config'):
+        probe = actual_gitdir / forbidden
+        if probe.exists() or probe.is_symlink():
+            raise HubError(
+                'WORKSPACE_GIT_TAMPERED',
+                f'检测到未授权的 {forbidden}，已拒绝执行 git',
+                {'forbidden_path': str(probe)},
+            )
+
+    return actual_gitdir, actual_common
+
+
+def run_safe_git(cwd, *args, timeout=30, check=False, expected_gitdir=None, expected_commondir=None):
+    """Run git outside the sandbox with hardened config, isolated env, and optional pointer check."""
+    if expected_gitdir is not None or expected_commondir is not None:
+        verify_worktree_git_pointers(cwd, expected_gitdir=expected_gitdir,
+                                     expected_commondir=expected_commondir)
+    result = subprocess.run(
+        safe_git_command(cwd, *args),
+        capture_output=True,
+        encoding='utf-8',
+        errors='replace',
+        timeout=timeout,
+        env=safe_git_env(),
+    )
+    if check and result.returncode:
         raise HubError('INVALID_WORKSPACE', 'Git 操作失败：' + result.stderr[:500])
-    return result.stdout
+    return result
+
+
+def popen_safe_git(cwd, *args, expected_gitdir=None, expected_commondir=None, **popen_kwargs):
+    """Launch a hardened git subprocess with isolated env and optional pointer check."""
+    if expected_gitdir is not None or expected_commondir is not None:
+        verify_worktree_git_pointers(cwd, expected_gitdir=expected_gitdir,
+                                     expected_commondir=expected_commondir)
+    popen_kwargs = dict(popen_kwargs)
+    popen_kwargs['env'] = safe_git_env(popen_kwargs.get('env'))
+    return subprocess.Popen(safe_git_command(cwd, *args), **popen_kwargs)
+
+
+def git(cwd, *args, expected_gitdir=None, expected_commondir=None):
+    return run_safe_git(
+        cwd, *args, timeout=30, check=True,
+        expected_gitdir=expected_gitdir,
+        expected_commondir=expected_commondir,
+    ).stdout
+
+
+def git_common_dir(cwd):
+    """Resolve the repository's git common directory using a hardened git call."""
+    base = Path(cwd).resolve()
+    raw = git(base, 'rev-parse', '--git-common-dir').strip()
+    path = Path(raw) if Path(raw).is_absolute() else (base / raw)
+    return path.resolve()
+
+
+def snapshot_refs(cwd):
+    """Snapshot refs/heads/* (including packed-refs) using a hardened git call."""
+    output = git(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads')
+    refs = {}
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        ref, sha = line.rsplit(' ', 1)
+        refs[ref] = sha
+    return refs
+
+
+def compare_ref_snapshots(before, after, allowed_refs=()):
+    """Return unexpected added/deleted/moved refs between two snapshots."""
+    allowed = set(allowed_refs)
+    changed = []
+    for ref in sorted((set(before) | set(after)) - allowed):
+        old = before.get(ref)
+        new = after.get(ref)
+        if old == new:
+            continue
+        if old is None:
+            change = 'added'
+        elif new is None:
+            change = 'deleted'
+        else:
+            change = 'moved'
+        changed.append({'ref': ref, 'change': change, 'before': old, 'after': new})
+    return changed
 
 
 def _utf8_len(text):
@@ -46,20 +258,54 @@ class Workspaces:
             workspace = Path(task['workspace'])
             if not workspace.is_dir():
                 raise HubError('INVALID_WORKSPACE', '原工作区已不存在')
-            return {k: task[k] for k in ('workspace', 'baseline', 'excluded_untracked_files') if k in task}
+            preserved = {
+                k: task[k]
+                for k in ('workspace', 'baseline', 'excluded_untracked_files',
+                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch')
+                if k in task
+            }
+            if task['mode'] == 'edit_worktree':
+                managed = (
+                    'workspace_gitdir' in preserved
+                    or 'workspace_commondir' in preserved
+                    or _same_path(workspace.resolve().parent, self.root)
+                )
+                if managed:
+                    expected_commondir = preserved.get('workspace_commondir') or str(git_common_dir(cwd))
+                    actual_gitdir, actual_common = verify_worktree_git_pointers(
+                        workspace,
+                        expected_gitdir=preserved.get('workspace_gitdir'),
+                        expected_commondir=expected_commondir,
+                    )
+                    preserved['workspace_gitdir'] = str(actual_gitdir)
+                    preserved['workspace_commondir'] = str(actual_common)
+                    preserved['ref_snapshot'] = snapshot_refs(cwd)
+            return preserved
         if task['mode'] in {'read_only', 'text_only', 'delegate'}:
             return {'workspace': str(cwd)}
         if git(cwd, 'status', '--porcelain', '--untracked-files=no').strip():
             raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
         excluded = list(filter(None, git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
         baseline = git(cwd, 'rev-parse', 'HEAD').strip()
+        expected_commondir = git_common_dir(cwd)
         self.root.mkdir(parents=True, exist_ok=True)
         target = self.root / task['id']
-        git(cwd, 'worktree', 'add', '-b', 'hub/' + task['id'], str(target), baseline)
-        return {'workspace': str(target), 'baseline': baseline,
-                'excluded_untracked_files': excluded}
+        branch = 'hub/' + task['id']
+        git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
+        actual_gitdir, actual_common = verify_worktree_git_pointers(
+            target, expected_commondir=expected_commondir)
+        ref_snapshot = snapshot_refs(cwd)
+        return {
+            'workspace': str(target),
+            'baseline': baseline,
+            'excluded_untracked_files': excluded,
+            'workspace_gitdir': str(actual_gitdir),
+            'workspace_commondir': str(actual_common),
+            'workspace_branch': branch,
+            'ref_snapshot': ref_snapshot,
+        }
 
-    def _bounded_diff(self, cwd, baseline, budget):
+    def _bounded_diff(self, cwd, baseline, budget, expected_gitdir=None, expected_commondir=None):
         """Stream git diff under a byte budget; kill before any blocking stderr EOF on overflow.
 
         Accumulates raw stdout bytes and decodes UTF-8 once (errors=replace) so codepoints
@@ -71,8 +317,10 @@ class Workspaces:
         import threading
         import time as _time
 
-        process = subprocess.Popen(
-            ['git', '-C', str(cwd), 'diff', baseline, '--'],
+        process = popen_safe_git(
+            cwd, 'diff', baseline, '--',
+            expected_gitdir=expected_gitdir,
+            expected_commondir=expected_commondir,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         chunks, size = [], 0
         truncated = False
@@ -182,7 +430,11 @@ class Workspaces:
         if code and not truncated:
             raise HubError('INVALID_WORKSPACE', 'Git 操作失败：' + stderr[:500])
         if truncated:
-            names = [line for line in git(cwd, 'diff', '--name-only', baseline, '--').splitlines() if line]
+            names = [line for line in git(
+                cwd, 'diff', '--name-only', baseline, '--',
+                expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir,
+            ).splitlines() if line]
             omitted = [{'path': name, 'reason': 'diff_budget_exceeded'} for name in names]
             return '', 0, True, omitted
         # Decode once after the full bounded byte buffer is collected.
@@ -192,18 +444,54 @@ class Workspaces:
         # Replacement chars are 3 UTF-8 bytes; if expansion exceeds the documented UTF-8
         # budget, treat as truncated rather than returning an over-budget "complete" diff.
         if used > budget:
-            names = [line for line in git(cwd, 'diff', '--name-only', baseline, '--').splitlines() if line]
+            names = [line for line in git(
+                cwd, 'diff', '--name-only', baseline, '--',
+                expected_gitdir=expected_gitdir,
+                expected_commondir=expected_commondir,
+            ).splitlines() if line]
             omitted = [{'path': name, 'reason': 'diff_budget_exceeded'} for name in names]
             return '', 0, True, omitted
         return text, used, False, []
+
+    def check_ref_integrity(self, task):
+        if task.get('mode') != 'edit_worktree':
+            return None
+        before = task.get('ref_snapshot')
+        cwd = task.get('cwd')
+        if not isinstance(before, dict) or not cwd:
+            return None
+        after = snapshot_refs(cwd)
+        allowed = set()
+        if task.get('id'):
+            allowed.add('refs/heads/hub/' + task['id'])
+        branch = task.get('workspace_branch')
+        if isinstance(branch, str) and branch:
+            allowed.add(branch if branch.startswith('refs/heads/') else 'refs/heads/' + branch)
+        changed = compare_ref_snapshots(before, after, allowed_refs=allowed)
+        if not changed:
+            return None
+        return {'changed': changed}
 
     def artifacts(self, task):
         if task['mode'] != 'edit_worktree':
             return {}
         cwd = task['workspace']
+        expected_gitdir = task.get('workspace_gitdir')
+        expected_commondir = task.get('workspace_commondir')
+        if expected_commondir is None and task.get('cwd'):
+            expected_commondir = str(git_common_dir(task['cwd']))
+        actual_gitdir, actual_common = verify_worktree_git_pointers(
+            cwd, expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
+        expected_gitdir = str(actual_gitdir)
+        expected_commondir = str(actual_common)
         budget = self.max_artifact_bytes
-        diff, used, truncated, omitted = self._bounded_diff(cwd, task['baseline'], budget)
-        untracked = git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')
+        diff, used, truncated, omitted = self._bounded_diff(
+            cwd, task['baseline'], budget,
+            expected_gitdir=expected_gitdir, expected_commondir=expected_commondir)
+        untracked = git(
+            cwd, 'ls-files', '--others', '--exclude-standard', '-z',
+            expected_gitdir=expected_gitdir, expected_commondir=expected_commondir,
+        ).split('\0')
         # Include untracked files in the review record without staging them.
         for name in filter(None, untracked):
             file = Path(cwd) / name
@@ -273,7 +561,11 @@ class Workspaces:
             used += piece_bytes
         result = {'workspace': cwd, 'baseline': task['baseline'],
                   'excluded_untracked_files': task.get('excluded_untracked_files', []),
-                  'changed_files': git(cwd, 'status', '--porcelain'), 'diff': diff,
+                  'changed_files': git(
+                      cwd, 'status', '--porcelain',
+                      expected_gitdir=expected_gitdir,
+                      expected_commondir=expected_commondir,
+                  ), 'diff': diff,
                   'artifact_budget_bytes': budget}
         if truncated:
             result['artifact_truncated'] = True
