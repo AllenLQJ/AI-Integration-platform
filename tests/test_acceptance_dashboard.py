@@ -99,6 +99,24 @@ class AcceptanceDashboardTests(unittest.TestCase):
         fields = service.verification.fields(service.store.get(task['id']))
         self.assertEqual(fields['verification']['state'], 'not_requested')
 
+    def test_legacy_stuck_no_extra_verification_recovers_on_restart(self):
+        # Older builds left no_extra tasks stuck in 'verifying'; restart must not re-queue them.
+        data = self.root / 'legacy-data'
+        service = Service(data, {'fake': Fake()})
+        wid = ensure_work_item(service, 'wi-legacy', acceptance=conversation_acceptance())
+        task = service.call('submit_task', dict(
+            request_id='legacy-1', agent='fake', prompt='hi', cwd=str(self.root),
+            mode='read_only', work_item_id=wid))
+        self.assertEqual(service.call('wait_for_task', dict(task_id=task['id'], timeout_seconds=10))['state'], 'succeeded')
+        with service.store.connection(write=True) as db:
+            db.execute("UPDATE verifications SET state='verifying' WHERE task_id=?", (task['id'],))
+        service.close()
+        restarted = Service(data, {'fake': Fake()})
+        self.addCleanup(restarted.close)
+        fields = restarted.verification.fields(restarted.store.get(task['id']))
+        self.assertEqual(fields['verification']['state'], 'not_requested')
+        self.assertNotIn(task['id'], restarted.verification.pending_ids)
+
     def test_conversation_no_extra_and_hub_verifier_rejected(self):
         wid = ensure_work_item(self.service, 'wi-chat2', acceptance=conversation_acceptance())
         task = self.service.call('submit_task', dict(

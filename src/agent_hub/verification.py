@@ -144,9 +144,12 @@ class Verification:
             db.executemany('INSERT OR IGNORE INTO verifications VALUES (?,?,?)', initial)
             db.executemany("UPDATE verifications SET state='awaiting_verification' WHERE task_id=? AND state='not_requested'",
                            [(ident,) for ident, state, _ in initial if state == 'awaiting_verification'])
+            # 旧版对无 criteria 的验收（如 no_extra）会卡在 verifying，上面已被改成 awaiting_verification，这里纠正回来。
+            db.executemany("UPDATE verifications SET state='not_requested' WHERE task_id=? AND state='awaiting_verification'",
+                           [(ident,) for ident, state, _ in initial if state == 'not_requested'])
 
     def track(self, task):
-        if task.get('acceptance'):
+        if has_verifiable_acceptance(task):
             with self.lock:
                 self.pending_ids.add(task['id'])
             self.notify()
