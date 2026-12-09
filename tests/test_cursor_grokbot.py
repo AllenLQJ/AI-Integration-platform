@@ -35,17 +35,24 @@ class GrokBuildTests(unittest.TestCase):
     def test_named_grok_build_instance(self):
         with tempfile.TemporaryDirectory() as td:
             path = Path(td, 'config.json')
+            credentials = Path(td, 'credentials.json')
+            credentials.write_text(json.dumps({'backendUrl': 'https://api2.cursor.sh', 'apiKey': 'named-key'}))
+            credentials.chmod(0o600)
             path.write_text(json.dumps({'agents': {
                 'grok_build': {'executable': 'cursor-agent', 'args': ['--model', 'grok-4.7-medium'],
                                'sandbox': 'disabled'},
                 'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
                                   'args': ['--model', 'claude-opus-5-5-medium'], 'sandbox': 'enabled',
+                                  'credentials_file': str(credentials),
                                   'env': {'CURSOR_API_KEY': 'named'}},
             }}))
             loaded = adapters(td)
             self.assertEqual(set(loaded), {'grok_build', 'cursor_claude'})
             self.assertIsInstance(loaded['cursor_claude'], GrokBuild)
             self.assertIsInstance(loaded['grok_build'], GrokBuild)
+            self.assertEqual(loaded['grok_build'].name, 'grok_build')
+            self.assertEqual(loaded['cursor_claude'].name, 'cursor_claude')
+            self.assertEqual(loaded['cursor_claude'].credentials_file, str(credentials))
             self.assertIsNot(loaded['cursor_claude'], loaded['grok_build'])
             self.assertEqual(loaded['cursor_claude'].args, ['--model', 'claude-opus-5-5-medium'])
             self.assertEqual(loaded['cursor_claude'].sandbox, 'enabled')
@@ -93,6 +100,53 @@ class GrokBuildTests(unittest.TestCase):
             self.assertIsInstance(sample, GrokBuild)
             self.assertEqual(sample.args, ['--model', 'claude-opus-5-5-medium'])
             self.assertEqual(sample.sandbox, 'enabled')
+
+    def test_named_instance_credentials_file_reaches_cursor_api_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            credentials = Path(td, 'credentials.json')
+            credentials.write_text(json.dumps({'backendUrl': 'https://api2.cursor.sh', 'apiKey': 'named-key'}))
+            credentials.chmod(0o600)
+            Path(td, 'config.json').write_text(json.dumps({'agents': {
+                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
+                                  'credentials_file': str(credentials)},
+            }}))
+            cursor = adapters(td)['cursor_claude']
+            self.assertEqual(cursor.credentials_file, str(credentials))
+            self.assertEqual(cursor.name, 'cursor_claude')
+            task = dict(workspace=td, log_dir=str(Path(td)/'data/logs/named-auth'), mode='read_only', prompt='hi')
+            with patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                cursor.run(task, threading.Event(), lambda *args: None)
+            self.assertEqual(run.call_args.args[0].env['CURSOR_API_KEY'], 'named-key')
+
+    def test_instance_name_isolates_config_dir_and_tmpdir_without_changing_grok_build_key(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            workspace = (root / 'workspace').resolve()
+            workspace.mkdir()
+            mode = 'edit_worktree'
+            task = dict(workspace=str(workspace), log_dir=str(root / 'data/logs/task-iso'),
+                        mode=mode, prompt='run')
+            # 改动前：sha256(mode + NUL + resolved workspace)，不含执行器名。
+            legacy = hashlib.sha256((mode + '\0' + str(workspace)).encode()).hexdigest()
+            named_key = hashlib.sha256(
+                ('cursor_claude' + '\0' + mode + '\0' + str(workspace)).encode()).hexdigest()
+            canonical = GrokBuild('unused', sandbox='enabled')
+            named = GrokBuild('unused', sandbox='enabled', name='cursor_claude')
+            user_temp = root / 'user-temp'
+            with patch.object(GrokBuild, '_worktree_config_enabled', return_value=False), \
+                 patch.object(GrokBuild, '_user_temp_dir', return_value=str(user_temp)), \
+                 patch('agent_hub.adapters.grok_build.CLI.run', return_value={}) as run:
+                canonical.run(task, threading.Event(), lambda *args: None)
+                canon_env = run.call_args.args[0].env
+                named.run(dict(task, log_dir=str(root / 'data/logs/task-iso-named')),
+                          threading.Event(), lambda *args: None)
+                named_env = run.call_args.args[0].env
+            self.assertEqual(Path(canon_env['CURSOR_CONFIG_DIR']).name, legacy)
+            self.assertEqual(Path(canon_env['TMPDIR']).name, legacy)
+            self.assertEqual(Path(named_env['CURSOR_CONFIG_DIR']).name, named_key)
+            self.assertEqual(Path(named_env['TMPDIR']).name, named_key)
+            self.assertNotEqual(canon_env['CURSOR_CONFIG_DIR'], named_env['CURSOR_CONFIG_DIR'])
+            self.assertNotEqual(canon_env['TMPDIR'], named_env['TMPDIR'])
 
     # Bare names are resolved via PATH; keep this test independent of the host's node.exe.
     @patch('agent_hub.adapters.base.shutil.which', return_value=None)

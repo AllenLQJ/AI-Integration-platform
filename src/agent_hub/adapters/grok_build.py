@@ -11,12 +11,14 @@ from ..workspaces import run_safe_git
 
 
 class GrokBuild(CLI):
-    def __init__(self, executable, env=None, args=None, credentials_file=None, sandbox='enabled'):
+    def __init__(self, executable, env=None, args=None, credentials_file=None, sandbox='enabled',
+                 name='grok_build'):
         super().__init__(executable, env)
         if args is not None and (not isinstance(args, list) or any(not isinstance(v, str) for v in args)):
             raise HubError('INVALID_CONFIG', 'Grok Build args 必须为字符串列表')
         self.args = list(args or [])
         self.credentials_file = credentials_file
+        self.name = name
         if not isinstance(sandbox, str) or sandbox not in {'enabled', 'disabled'}:
             raise HubError('INVALID_CONFIG', 'Grok Build sandbox 必须为 enabled 或 disabled')
         self.sandbox = sandbox
@@ -100,7 +102,11 @@ class GrokBuild(CLI):
             if (workspace / '.cursor' / name).exists():
                 raise HubError('UNSAFE_PROJECT_CONFIG', 'Grok Build 执行工作区存在 .cursor/' + name + '，需先人工核对隔离配置')
         # 按实际工作区与模式持久化原生聊天存储，使 resume 能找到前一回合。
-        key = hashlib.sha256((task['mode'] + '\0' + str(workspace)).encode()).hexdigest()
+        # 本名 grok_build 沿用 mode+workspace，已有会话目录不变；其他实例把名字纳入哈希，避免同工作区串号。
+        material = task['mode'] + '\0' + str(workspace)
+        if self.name != 'grok_build':
+            material = self.name + '\0' + material
+        key = hashlib.sha256(material.encode()).hexdigest()
         root = Path(task['log_dir']).parent.parent / 'cursor-executor-config' / key
         root.mkdir(parents=True, exist_ok=True, mode=0o700)
         root.chmod(0o700)

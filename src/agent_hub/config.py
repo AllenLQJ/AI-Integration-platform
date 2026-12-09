@@ -135,7 +135,7 @@ def adapters(root):
                 if not isinstance(executable, str) or not executable.strip():
                     raise HubError('INVALID_CONFIG', 'Grok Build executable 必须为非空字符串')
                 result[name] = GrokBuild(executable, item.get('env'), item.get('args'), item.get('credentials_file'),
-                                         item.get('sandbox', 'enabled'))
+                                         item.get('sandbox', 'enabled'), name)
         elif item.get('kind') not in {None, 'remote'} or name not in BUILTIN_NAMES and item.get('kind') != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if item.get('kind') == 'remote' and item.get('enabled', True):
@@ -156,7 +156,7 @@ def adapters(root):
                                    item.get('model'), item.get('reasoning_effort'))
             elif name == 'grok_build':
                 result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),
-                                   item.get('sandbox', 'enabled'))
+                                   item.get('sandbox', 'enabled'), name)
             else: result[name] = cls(item['executable'], item.get('env'))
     return result
 
