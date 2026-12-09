@@ -48,7 +48,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 1. **跨家族互审，禁止自审**：Cursor（Grok）与 Antigravity（Gemini）互审普通代码。核心模块无论谁写都由核心审核审，不降级。GPT 升级档写的代码交给 Antigravity 审。Grok Bot 不得审 Cursor 的代码（同属 Grok 家族）。
 2. **升级链**：普通任务从普通编码（Cursor）起步；同一任务审核连续 2 轮不过，升到中高编码（Neon）；再连续 2 轮不过，升到 GPT（普通模块 Sol，核心模块 Astra）；仍不过，由 Claude 总控亲自改。中高任务与所有返工从 Neon 起步。每档最多 2 轮审核后升档。
 3. **审核轮数**：代码审核每一档最多 2 轮，不过就升档，不在同一档打第三轮。设计审核最多 2 轮，之后由总控裁决。
-4. **回复要短，总控只读结论**：审核只写结论 + P0/P1，不超过 15 行（P2 写进备注，不挡合并）。执行结果不超过 25 行。总控不把完整事件流拉进上下文；等待时用 `wait_for_task` 的 `after_seq`，或只看任务状态。
+4. **回复要短，总控只读结论**：审核只写结论 + P0/P1，不超过 15 行（P2 写进备注，不挡合并）。执行结果不超过 25 行。总控不把完整事件流拉进上下文。等待任务的具体操作见 `agent-hub-orchestrator` 第 4 步。
 5. **总控不做机械活，也不做普通返工**：总控只做规划、关键裁决、合并与清理，以及升级链最后一档的亲自改代码。不搬运 diff、不 `git apply`、不代为提交。能提交的执行器自行提交；不能提交的交给代跑检查。返工按升级链走。
 6. **额度保护**：按上面的额度优先级派发。Claude 不写普通代码，也不无边界漫游大仓库。GPT 不承接普通编码、中高编码和普通审核。
 
@@ -68,10 +68,10 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 ## 4. 阶段 3：审核
 
-- **审什么**：每次审核必须给出精确 SHA 或完整 diff（含新增未跟踪文件）。`related_task_id` 只是关系记录，不会把实现的工作区挂给审核方；对空 diff 一律不得给 `PASS`。
-- **谁来审**：按角色表。**核心模块**在 plan 里列明，默认包括：全局状态与持久化、事务回滚、鉴权与权限/沙箱、密钥、检索打分、外部模型流式调用。无论谁写都由核心审核审，不降级。
-- **代跑检查**：合并前由代跑检查角色在固定 SHA 上跑一次全量检查，输出归档。
-- 审核按 `templates/review-checklist.md` Part A；大 PR 加 Part B。P0/P1 用 `relation=rework` 按升级链派发（普通任务的返工从中高编码起；同一档连续 2 轮审核不过再升到下一档）。
+- **审什么**：每次审核必须给出精确 SHA 或完整 diff（含新增未跟踪文件）；对空 diff 一律不得给 `PASS`。材料如何交给审核方见 `agent-hub-orchestrator` 第 5 步。
+- **谁来审**：按角色表。**核心模块**在 plan 里列明，默认包括：全局状态与持久化、事务回滚、鉴权与权限/沙箱、密钥、检索打分、外部模型流式调用。无论谁写都由核心审核审，不降级。派发核心模块（含沙箱/权限/git/持久化）任务时，提示词必须附上 `templates/review-checklist.md` 的 Part S，核心审核按 Part S 逐条核对。
+- **代跑检查**：合并前由代跑检查角色在固定 SHA 上跑一次全量检查，输出归档。命令见 `agent-hub-orchestrator` 第 5 步。
+- 审核按 `templates/review-checklist.md` Part A；大 PR 加 Part B。P0/P1 按升级链派发（见分工铁律 2）。`relation` 写法见 `agent-hub-orchestrator` 第 5 步。
 
 ## 5. 阶段 4：实测验收（必经，不能用单测和代码审核代替）
 
@@ -94,11 +94,11 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | :--- | :--- |
 | `grok_build` 可在 Cursor Seatbelt 沙箱内于工作区跑命令与 `git commit` | Hub 不额外放行目录。沙箱拦截 `.git` 的 `config` / `hooks` / `info`，但 git 对象与分支引用可写；合并前核对 SHA。Hub 收尾若发现非本任务分支变化（`ref_integrity.status=changed`）会隔离工作区并设 `merge_blocked=true`，总控核对后才能合并。仓库启用 `extensions.worktreeConfig` 时 Shell 被禁止。沙箱内 `/tmp` 不可写，Hub 已为任务设置 `TMPDIR`；沙箱也禁止新建名为 `.git`、`.cursor`、`.claude` 的目录，依赖这类目录的测试由代跑检查在沙箱外运行，不因此阻塞提交 |
 | `codex` 沙箱可能不能联网，也可能写不了 git 索引而无法提交 | 依赖在主仓库装一次；验证任务把 `node_modules` 等依赖目录链接进工作区，并在 plan 中登记。无法提交时由代跑检查（`antigravity_hydrogen`）代为提交，总控不代劳 |
-| `antigravity` 和 `antigravity_hydrogen` 的 `read_only` 只检出 HEAD | 审核材料必须附 SHA 或完整 diff |
+| `antigravity` 和 `antigravity_hydrogen` 的 `read_only` 只检出 HEAD | 审核材料按第 4 节附上，不能靠工作区里的文件 |
 | `muse` 和 `grokbot` 仅支持 `delegate`，Hub 无法强制只读 | 在委托中明确允许的操作范围 |
 | `grokbot` 在云端运行，读不到本地仓库 | 只做外部资料调研（SDK 文档、版本与破坏性变更、报错检索、选型对比）。不改本地代码，也不审 Cursor 的代码 |
 | Hub 的 `claude` 适配器不能跑终端 | 升级链最后一档由总控在自己的会话里改，不派给 `claude` 适配器 |
-| 代跑结果要能对上被审的代码 | 代跑任务先 `git checkout --detach <SHA>`，再用 `git rev-parse HEAD` 核对，不一致就失败退出；输出连同 SHA 归档 |
+| 代跑结果要能对上被审的代码 | 必须对上该 SHA，对不上就失败，输出连同 SHA 归档。具体命令见 `agent-hub-orchestrator` 第 5 步 |
 
 **审核快照和临时工作区放在仓库外**（例如 `~/.agent-hub/review/<项目>/`）。如果必须放在仓库内，同一提交里把该目录加进 `.gitignore`、测试和 lint 的排除配置，否则全量测试和 lint 会扫到它们而失败。
 
@@ -114,26 +114,14 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 ## 8. 阶段 5：合并与清理（总控）
 
-每个任务合并后立即执行，不要攒到最后：
-1. 合并前用 get_result 确认 `ref_integrity.status` 不是 `changed`（`merge_blocked` 不为 true）；若为 changed，由总控核对变化的分支是否为同期正常操作，确认后才合并，否则不合并并检查该任务。
+每个任务合并后立即清理，不要攒到最后：
+1. 合并前检查 `merge_blocked`：不为 true 才合并。若为 true（`ref_integrity.status` 为 `changed`），由总控核对变化的分支是否为同期正常操作，确认后才合并，否则不合并并检查该任务。
 2. 合并到 main，确认代跑检查通过。
 3. 在 `docs/plan.md` 把任务状态改为 `[x]`，填上合并后的 SHA。
-4. 删除该任务的工作区和分支：`git worktree remove <路径>`、`git branch -d hub/<task_id>`（以及 `review/<task_id>`），最后 `git worktree prune`。**未合并的分支不要强删**，先问用户。
-5. 删除仓库外对应的审核快照。
+4. 删除该任务的工作区与分支。未合并的分支不强删，先问用户。
+5. 交付前无本需求残留的 `hub/`、`review/` 工作区与分支。
 
-**整个需求结束后用 Hub 自带的 `prune` 兜底清理**（之后可定期跑）。要用安装 Hub 的那个 Python 环境，系统自带的 `python3` 通常找不到 `agent_hub`：
-
-```bash
-<Hub 目录>/.venv/bin/python -m agent_hub prune --older-than 1          # 只预览，不删除
-<Hub 目录>/.venv/bin/python -m agent_hub prune --older-than 1 --apply  # 确认后才删除
-```
-
-- 它清理 Hub 数据目录里**所有项目**的任务，不能只选某个项目。先把预览给用户看，同意后才加 `--apply`。
-- 它按整组（同一工作项、父子或审核关系）处理：工作项还在活动时，单个任务仍按上面第 4 步手动清理。
-- 会删除任务的结果文件、日志和大部分事件，需要保留的结果先另存。不处理 `review/` 分支和审核快照。
-- 详细条件见 `agent-hub-orchestrator` 第 9 步。
-
-全部交付后再检查一次：`git worktree list` 和 `git branch` 中不应残留本需求的 `hub/`、`review/` 条目。
+具体操作见 `agent-hub-orchestrator` 第 9 步。
 
 ## 9. 记录方式
 

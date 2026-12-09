@@ -34,37 +34,37 @@ Before submitting the first task in a session, call `list_agents` to check which
 Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least-privileged `mode` the target advertises (the MCP tool has no `auto_start_worktree` argument):
 - `text_only`: only on executors that advertise it (for example `claude`). `codex` and `antigravity` do not; use `read_only` for their reviews.
 - `read_only`: local-repo research, plan review, code review, diagnosis.
-- `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD, so **dispatch by dependency graph**: submit a task only after all its prerequisites are reviewed and merged into main.
-- `delegate`: browser backup (`muse`) or external research on `grokbot` (cloud; it cannot read the local repo and does not review Cursor code).
+- `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD. Dispatch order: `plan-code-review-workflow` §3.
+- `delegate`: browser backup (`muse`) or external research on `grokbot`. Limits: `plan-code-review-workflow` §6.
 - Prompts reference `SPEC.md` and the single task in `docs/plan.md`, and state the allowed file scope.
-- Call `record_activity` at each stage change, escalation and review verdict. This timeline replaces the manual handoff log in `docs/plan.md`.
+- Call `record_activity` at each stage change, escalation and review verdict. What this replaces in `docs/plan.md`: `plan-code-review-workflow` §9.
 
 ### 4. Wait for Completion
 - Call `wait_for_task` (0–10 s server-side long poll) until the task reaches a terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, `delivery_unknown`) or pauses at `waiting_for_user`.
 - While waiting, pass `after_seq` back into `wait_for_task`, or read only the task state. Do not pull the full event stream into the controller context.
-- On `succeeded`, call `get_result` for the `answer`, `git diff`, `artifacts`, and `source_urls`. Read the short result (execution results stay within 25 lines); do not expand it from the event log.
+- On `succeeded`, call `get_result` for the `answer`, `git diff`, `artifacts`, and `source_urls`. Read that short result; do not expand it from the event log. Reply-length rules: `plan-code-review-workflow` 分工铁律 4.
 
 ### 5. Pin the SHA, Run Checks, Review
-Every review and check run targets one exact commit.
-- **Executors that commit themselves** (`grok_build`, `antigravity`, and `codex` / `codex_sol` when the sandbox can write the git index): they commit on `hub/<task_id>` and report the SHA. Verify that SHA against `get_result` and the branch tip. `grok_build` commits inside the Cursor Seatbelt sandbox; do not apply its diff by hand.
-- **Executors that truly cannot commit** (for example `codex` when the sandbox cannot write the git index): the check-run role (`antigravity_hydrogen`), not the controller, creates `review/<task_id>` from main, applies the diff and untracked files from `get_result`, and commits. Record the executor in commit trailers (`Executed-by:`, `Reviewed-by:`, `Task:`), keeping the subject line about the change itself.
-- **Check run**: submit an `edit_worktree` task to the check-run role that only runs commands: `git checkout --detach <SHA>`, `git rev-parse HEAD` must equal the SHA or fail, then run the project's typecheck / lint / test / build through local entry points (`npm run …`, `npm exec -- …`, `python -m …`). If the sandbox cannot reach the network, install dependencies once in the main repo and link them into the worktree. Archive the SHA and full output.
-- **Review**: `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, the reviewer from the role table, `read_only` (or `text_only` where supported), and the exact SHA or full diff plus untracked files in the prompt. `related_task_id` does not mount the implementation worktree, and `antigravity` `read_only` only checks out HEAD.
-- Ask reviewers for verdict + P0/P1 only, at most 15 lines, listing the files actually checked. Never accept `PASS` on an empty diff, and never infer a pass from an ordinary chat reply.
-- P0/P1 → `submit_task(..., relation="rework", related_task_id=<review_or_target_task_id>)` to the role the escalation chain names (ordinary tasks rework starts at mid-high coding; two failed rounds at a tier move up one tier). The controller decides only at the last tier.
+Every review and check run targets one exact commit. Review materials and the empty-diff rule: `plan-code-review-workflow` §4.
+- **Executors that commit themselves** (`grok_build`, `antigravity`, and `codex` / `codex_sol` when the sandbox can write the git index): they commit on `hub/<task_id>` and report the SHA. Verify that SHA against `get_result` and the branch tip. `grok_build` commits inside the Cursor Seatbelt sandbox (limits: `plan-code-review-workflow` §6). The controller does not apply that diff by hand (分工铁律 5).
+- **Executors that truly cannot commit** (for example `codex` when the sandbox cannot write the git index): the check-run role (`antigravity_hydrogen`), not the controller, creates `review/<task_id>` from main, applies the diff and untracked files from `get_result`, and commits. Commit trailers: `plan-code-review-workflow` §9.
+- **Check run**: submit an `edit_worktree` task to the check-run role that only runs commands: `git checkout --detach <SHA>`, `git rev-parse HEAD` must equal the SHA or fail, then run the project's typecheck / lint / test / build through local entry points (`npm run …`, `npm exec -- …`, `python -m …`). Dependency install and linking when the sandbox cannot reach the network: `plan-code-review-workflow` §6. Archive the SHA and full output.
+- **Review**: `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, the reviewer from the role table, and `read_only` (or `text_only` where supported). `related_task_id` does not mount the implementation worktree, so the prompt must carry the §4 materials. `read_only` checkout limits: `plan-code-review-workflow` §6.
+- Reviewer reply rules: `plan-code-review-workflow` 分工铁律 4 and §11.
+- P0/P1 → `submit_task(..., relation="rework", related_task_id=<review_or_target_task_id>)`. Which role receives it: `plan-code-review-workflow` 分工铁律 2.
 
 ### 6. Continue, Escalate, or Verify
 - **Same-agent follow-up**: if the executor supports `continue` and returned a `session_id`, call `continue_task`.
 - **Escalation** (`switch_executor`): for a **terminal** attempt (cancel a running one with `cancel_task` and wait for `cancelled` first), call `switch_executor` with `request_id`, `task_id`, `agent`, `mode`, `prompt` (referencing `SPEC.md` and `docs/plan.md`), and controller lease fields. It spawns a `relation="switch"` child with a handoff summary; it takes no `relation` argument. Never pass an old agent's `session_id` to another adapter.
-- **Last resort on the escalation chain** (the GPT tier still fails review): the controller edits in its own session. The Hub `claude` adapter has no terminal, so do not dispatch that tier to it. The controller does not take ordinary coding, mid-high coding, or rework.
+- **Last resort on the escalation chain** (the GPT tier still fails review): the controller edits in its own session. Do not dispatch that tier to the Hub `claude` adapter (`plan-code-review-workflow` §6). What the controller does not take: 分工铁律 5.
 - **Verification**: for `edit_worktree` tasks, call `verify_task` to run configured acceptance checks; inspect the state and evidence before presenting the result.
 - **Remote state recovery**: on `REMOTE_STATE_UNKNOWN`, call `reconcile_task` before any retry.
 
 ### 7. Real-World Acceptance
-After all tasks are merged, run the acceptance checklist in `plan-code-review-workflow` §5 (production build, real clock, real model/API including failures and refusals, real files and encodings, actions mid-operation, multiple tabs, state after destructive actions, target devices).
-- Dispatch to the first-pass tester from the role table. If it cannot drive a browser, use `muse` with `delegate` (login, 2FA, or CAPTCHA pauses at `waiting_for_user`). The controller only spot-checks.
-- Require "steps → actual result" per item with screenshots (`get_artifact`).
-- Route fixes through the small-change fast path when they qualify; re-test only the affected items. The controller spot-checks before declaring delivery.
+After all tasks are merged, run the acceptance checklist in `plan-code-review-workflow` §5.
+- Dispatch to the first-pass tester from the role table. If it cannot drive a browser, use `muse` with `delegate` (login, 2FA, or CAPTCHA pauses at `waiting_for_user`; resume in step 8). The controller only spot-checks.
+- Output format: `plan-code-review-workflow` §5. Fetch screenshots with `get_artifact`.
+- Fixes that qualify use the small-change fast path (`plan-code-review-workflow` §7); re-test only the affected items. The controller spot-checks before declaring delivery.
 
 ### 8. Handle Human-in-the-Loop Browser Interventions (`waiting_for_user`)
 When a browser executor such as `muse` hits a login wall, 2FA prompt, or CAPTCHA, `wait_for_task` returns `state: "waiting_for_user"` with `needs_user: true` and an `intervention` containing `intervention_id`.
@@ -73,11 +73,12 @@ When a browser executor such as `muse` hits a login wall, 2FA prompt, or CAPTCHA
 - Call `resume_task` with a unique `request_id`, the `task_id`, and `intervention.intervention_id`, then continue with `wait_for_task`.
 
 ### 9. Merge and Clean Up
-Right after each task merges (not at the end of the project):
-1. Merge into main and confirm the check run passed on that SHA. Before merging, call `get_result` and confirm `ref_integrity.status` is not `changed` (`merge_blocked` is not true). If it is `changed`, the controller checks whether the other branches moved as a concurrent normal operation (for example the controller merging main, or another task creating a branch) and merges only after that confirmation; otherwise do not merge and inspect the task.
-2. Mark the task `[x]` with the merged SHA in `docs/plan.md`.
-3. Remove the task's worktree and branches: `git worktree remove <path>`, `git branch -d hub/<task_id>` and `review/<task_id>`, then `git worktree prune`. Never force-delete an unmerged branch without asking the user.
-4. Delete review snapshots for that task. Keep snapshots outside the repository (for example `~/.agent-hub/review/<project>/`); if they must live inside it, add the folder to `.gitignore` and to the test and lint excludes in the same commit.
+Rules (clean up immediately after each merge, `merge_blocked`, check run passed, plan `[x]` and SHA, delete the worktree and branches, do not force-delete unmerged branches, nothing left before delivery): `plan-code-review-workflow` §8. Operations:
+1. Before merging, call `get_result` and read `ref_integrity.status` and `merge_blocked`. Concurrent normal branch moves include the controller merging main, or another task creating a branch; the merge decision is `plan-code-review-workflow` §8.
+2. Merge into main only after the check run has passed on that SHA (how to run it: step 5).
+3. In `docs/plan.md`, set the task to `[x]` and record the merged SHA (what that file holds: `plan-code-review-workflow` §9).
+4. Remove the task worktree and branches: `git worktree remove <path>`, `git branch -d hub/<task_id>` and `review/<task_id>`, then `git worktree prune`. Use `-d`, not a force delete (rule: `plan-code-review-workflow` §8).
+5. Delete that task's review snapshots. Where they live: `plan-code-review-workflow` §6.
 
 **Sweep with `prune`** once the whole work item is finished (and periodically afterwards). Run it with the Python environment the Hub is installed in (the one your MCP registration points to), for example `<hub-dir>/.venv/bin/python`; the system `python3` usually cannot import `agent_hub`.
 
@@ -98,10 +99,10 @@ Before delivery, `git worktree list` and `git branch` should show no leftover `h
 - **Never tight-loop `get_task`**: use `wait_for_task` for blocking waits; `get_task` only for non-blocking snapshots across tasks.
 - **Never retry `REMOTE_STATE_UNKNOWN` blindly**: call `reconcile_task` first.
 - **Never pass an unsupported mode**: check `list_agents` first (`codex` and `antigravity` use `read_only`, not `text_only`).
-- **Never review or check an unpinned commit**: every review and check run names one SHA.
-- **Never let a model family approve its own code**; follow the role table. Do not send Cursor (`grok_build`) code to Grok Bot for review.
+- **Never review or check an unpinned commit**: materials and the one-SHA rule are `plan-code-review-workflow` §4.
+- **Never let a model family approve its own code**: who reviews whom is the role table in `plan-code-review-workflow` §1.
 - **Clean cancellation**: after `cancel_task`, confirm `cancelled` before starting a replacement attempt in the same directory.
-- **Clean up as you go**: worktrees under `~/.agent-hub/worktrees` are full checkouts; one finished project left 84 of them (about 15 GB).
+- **Clean up as you go**: `plan-code-review-workflow` §11. Worktrees under `~/.agent-hub/worktrees` are full checkouts.
 
 ## Current API details
 - Use a stable unique `request_id` for idempotent mutations; reuse it only when retrying the same request.
