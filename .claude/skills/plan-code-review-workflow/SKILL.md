@@ -4,7 +4,20 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 ---
 # Plan-Code-Review Multi-Model Workflow（额度优先分工版）
 
-把一个需求按 **计划 → 编码 → 审核 → 实测验收 → 合并清理** 走完，分工由下面的「角色表」决定。小改动走第 7 节的快速通道。与 `agent-hub-orchestrator`（HubGateway v1 MCP）配合使用。
+把一个需求按 **计划 → 编码 → 审核 → 实测验收 → 合并清理** 走完，分工由下面的「角色表」决定。按第 7 节的三档风险（小改动 / 普通功能 / 核心模块）选择流程。与 `agent-hub-orchestrator`（HubGateway v1 MCP）配合使用。
+
+## 0. 默认路由（日常只看这张）
+
+| 场景 | 默认执行器 |
+| :--- | :--- |
+| 小改动、普通功能编码与返工 | `grok_build`（额度最多） |
+| 中高难度、跨模块、本地调研 | `antigravity` |
+| 互审（普通代码） | 与作者不同家族：Cursor ↔ Antigravity |
+| 核心模块最终把关 | `codex`（Astra），`read_only`，最多 1 轮 |
+| 两次失败后升级 | `codex_sol` → `antigravity_claude` → 总控裁决 |
+| 外部资料调研 | `grokbot` |
+
+下面第 1 节的完整角色表是备用与细则：只在默认路由不适用（额度用完、家族冲突、安全类任务）时查它。
 
 ## 1. 角色表（唯一写具体模型名的地方）
 
@@ -16,7 +29,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | **本地代码库调研** | 读本地仓库与旧代码，写入 `docs/research-context.md` 的代码库部分 | Gemini 4 Neon | `antigravity`，`read_only` |
 | **外部资料调研** | SDK 文档、版本与破坏性变更、报错检索、选型对比 | Grok Bot | `grokbot`，`delegate`（云端，读不到本地仓库） |
 | **设计审核** | 审 `SPEC.md` 与 `docs/plan.md` | GPT-6.2 Astra | `codex`，`read_only`，`relation=review` |
-| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动。可在 Seatbelt 沙箱内于工作区跑命令、跑测试并自行 `git commit` | Grok 4.7 Medium（关闭 Fast。Hub `config.json` 里 `grok_build` 固定 `args: ["--model","grok-4.7-medium"]`，否则 Cursor 默认 Auto 可能选到其他家族） | `grok_build`，`edit_worktree` |
+| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动。可在工作区跑命令、跑测试并自行 `git commit`（默认不开沙箱，见第 6 节） | Grok 4.7 Medium（关闭 Fast。Hub `config.json` 里 `grok_build` 固定 `args: ["--model","grok-4.7-medium"]`，否则 Cursor 默认 Auto 可能选到其他家族） | `grok_build`，`edit_worktree` |
 | **中高编码** | 复杂逻辑、状态机、跨模块联调，以及安全类以外的返工。中高任务从这里起步 | Gemini 4 Neon | `antigravity`，`edit_worktree` |
 | **普通审核** | 审 Cursor（`grok_build`）写的普通代码。Grok 与 Gemini 互审 | Gemini 4 Neon | `antigravity`，`read_only`，`relation=review` |
 | **普通审核** | 审 Antigravity 写的普通代码 | Grok 4.7 Medium（与普通编码同一固定方式） | `grok_build`，`read_only`，`relation=review` |
@@ -26,7 +39,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | **升级档（普通模块）** | 普通模块经中高编码仍连续 2 轮审核不过后的编码 | GPT-6.2 Sol | `codex_sol`，`edit_worktree` |
 | **升级档（核心模块）** | 核心模块经中高编码仍连续 2 轮审核不过后的编码 | GPT-6.2 Astra | `codex`，`edit_worktree` |
 | **链末裁决** | Claude（借用额度，`antigravity_claude`）仍审核不过时，总控只裁决（拆小任务、换方案或请用户决定），不亲自改代码 | （同总控，不另派模型） | 总控自己的会话（不派 Hub 的 `claude` 适配器） |
-| **代跑检查** | 默认由总控在本机自己的终端跑：固定 SHA 的 `git checkout --detach` 或建只读检出，`git rev-parse HEAD` 核对后跑 typecheck / lint / test / build；只读结尾几行，不派给模型。理由：省额度、不会提前结束、结果不可被执行器伪造。不能自行提交的执行器（如 `codex` 沙箱写不了 git 索引）仍由备用执行器代为提交，总控不代劳 | 默认不派模型（总控本机）。备用：Gemini 4 Hydrogen，仅总控不在场时；其结果不能替代总控本机结果（沙箱内测试可能因不能新建 `.git` 等而失败） | 默认总控本机终端。备用 `antigravity_hydrogen`（见 `agent-hub-orchestrator` 第 5 步） |
+| **代跑检查** | 默认由总控在本机自己的终端跑：固定 SHA 的 `git checkout --detach` 或建只读检出，`git rev-parse HEAD` 核对后跑 typecheck / lint / test / build；只读结尾几行，不派给模型。理由：省额度、不会提前结束、结果不可被执行器伪造。沙箱重新打开后不能自行提交的执行器仍由备用执行器代为提交，总控不代劳 | 默认不派模型（总控本机）。备用：Gemini 4 Hydrogen，仅总控不在场时；其结果不能替代总控本机结果 | 默认总控本机终端。备用 `antigravity_hydrogen`（见 `agent-hub-orchestrator` 第 5 步） |
 | **实测** | 按第 5 节清单实际操作 | Gemini 4 Neon 首轮，总控抽查复核 | `antigravity`。需要浏览器替补时用 `muse`（`delegate`）。`muse` 遇登录、2FA 或验证码时暂停，进入 `waiting_for_user`，等待人工接管 |
 
 ### 模型选用细则
@@ -50,12 +63,14 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 ### 分工铁律
 1. **跨家族互审，禁止自审**：Cursor（Grok）与 Antigravity（Gemini）互审普通代码。与之并列，可按额度由 `cursor_claude` 审 Neon 写的普通代码、由 `antigravity_claude` 审 Cursor 写的普通代码。Claude（借用额度）与总控同属 Claude 家族，不得审 Claude 写的代码（含总控）；这类改动不安排 Claude 第二意见。核心模块在作者不是 Claude 时，先由 Claude（借用额度）审一轮，通过后再由核心审核（Astra）最终把关，不降级。GPT 升级档写的代码交给 Antigravity 审。Grok Bot 不得审 Cursor 的代码（同属 Grok 家族）。
 2. **升级链**：普通任务从普通编码（Cursor）起步；同一任务审核连续 2 轮不过，升到中高编码（Neon）；再连续 2 轮不过，升到 GPT（普通模块 Sol，核心模块 Astra）；仍不过，升到 Claude（借用额度，`antigravity_claude`）；仍不过则总控只裁决（拆小任务、换方案或请用户决定），不亲自改代码。中高任务从 Neon 起步。安全类返工（沙箱、权限、git 内部机制、持久化）直接交给 `antigravity_claude`，不必先过 Neon；其他返工从 Neon 起步。派任务时总控可判断「沙箱/权限/git/持久化」类任务直接从 `antigravity_claude` 起步（可，不是硬规则）。每档最多 2 轮审核后升档。
-3. **审核轮数**：代码审核每一档最多 2 轮，不过就升档，不在同一档打第三轮。设计审核最多 2 轮，之后由总控裁决。
+3. **审核轮数**：核心模块最多 1 轮审核，普通功能默认不设审核轮（见第 7 节）；需要审核且不过时，每一档最多 2 轮就升档，不在同一档打第三轮。设计审核最多 2 轮，之后由总控裁决。
 4. **回复要短，总控只读结论**：审核只写结论 + P0/P1，不超过 15 行（P2 写进备注，不挡合并）。执行结果不超过 25 行。总控不把完整事件流拉进上下文。等待任务的具体操作见 `agent-hub-orchestrator` 第 4 步。
 5. **总控不做机械活，也不做普通返工**：总控只做规划、关键裁决、合并与清理，以及本机代跑检查（这是例外：不派给模型）。不亲自改代码，不搬运 diff、不 `git apply`、不代为提交。能提交的执行器自行提交；不能提交的由备用代跑执行器代为提交。返工按升级链走（安全类见铁律 2）。
 6. **额度保护**：按上面的额度优先级派发。总控的 Claude 不写代码，也不无边界漫游大仓库；其订阅额度不用于 `antigravity_claude` / `cursor_claude`。GPT 不承接普通编码、中高编码和普通审核。
 
 ## 2. 阶段 1：计划
+
+文书按档位：**小改动和普通功能不写 `SPEC.md` 和 `docs/plan.md`**，只用 Hub 的 work item 记录；只有核心模块或跨多任务的大功能才写 SPEC 和 plan，并走设计审核。
 
 1. **调研**（需要时）：本地代码库调研读旧代码；外部资料调研查 SDK 文档、版本与破坏性变更、报错与选型（云端，读不到本地仓库）。两边写入 `docs/research-context.md`（现状、关键文件与符号、外部限制）。
 2. **设计**：总控写 `SPEC.md`（`templates/SPEC.md`）和 `docs/plan.md`（`templates/plan.md`）。可先运行 `python scripts/init_pcr_handoff.py --feature <名称>` 生成骨架。plan 里每个任务必须写清：难度、角色、**只能改的文件范围**、验收命令、前置任务。
@@ -76,7 +91,9 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 - **代跑检查**：默认总控在本机终端对固定 SHA 执行，不派给模型；只读结尾几行。命令与备用代跑执行器的限制见 `agent-hub-orchestrator` 第 5 步。合并前跑哪些检查见第 8 节分层检查，不是每次都跑完整全量。
 - 审核按 `templates/review-checklist.md` Part A；大 PR 加 Part B。P0/P1 按升级链派发（见分工铁律 2）。`relation` 写法见 `agent-hub-orchestrator` 第 5 步。
 
-## 5. 阶段 4：实测验收（必经，不能用单测和代码审核代替）
+## 5. 阶段 4：实测验收（面向最终用户的改动必经，不能用单测和代码审核代替）
+
+适用范围：改动面向最终用户（仪表盘、前端、真实外部依赖、真实文件输入）时必经下面的清单。Hub 内部改动（适配器、状态机、配置、文档）不走整张清单，改为用真实执行器冒烟一次：派一个最小任务，确认能跑 git、跑测试、写文件并提交，由总控独立核对结果。
 
 代码审核和固定时钟的单测查不出真实使用中的问题。**全部任务合并后、交付前**，实测角色按下面清单实际操作，逐项写出“操作步骤 → 实际结果”，附截图：
 
@@ -89,14 +106,14 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 7. **破坏性操作之后**：删除、撤销、重置后，界面提示和停留位置是否正确。
 8. **目标设备与分辨率**：按 `SPEC.md` 承诺的范围。
 
-发现的问题按严重程度登记：符合第 7 节条件的走快速通道修复，否则回到阶段 2。修完后只复测相关条目。总控最后抽查复核并给出交付结论。
+发现的问题按严重程度登记：属于第 7 节「小改动」档的直接修复，否则回到阶段 2。修完后只复测相关条目。总控最后抽查复核并给出交付结论。
 
 ## 6. 执行器限制与固定做法（设计时直接写进 plan）
 
 | 限制 | 固定做法 |
 | :--- | :--- |
-| `grok_build` 可在 Cursor Seatbelt 沙箱内于工作区跑命令与 `git commit` | Hub 不额外放行目录。沙箱拦截 `.git` 的 `config` / `hooks` / `info`，但 git 对象与分支引用可写；合并前核对 SHA。Hub 收尾若发现非本任务分支变化（`ref_integrity.status=changed`）会隔离工作区并设 `merge_blocked=true`，总控核对后才能合并。仓库启用 `extensions.worktreeConfig` 时 Shell 被禁止。沙箱内 `/tmp` 不可写，Hub 已为任务设置 `TMPDIR`；沙箱也禁止新建名为 `.git`、`.cursor`、`.claude` 的目录，依赖这类目录的测试由总控在本机沙箱外跑，不因此阻塞提交 |
-| `codex` 沙箱可能不能联网，也可能写不了 git 索引而无法提交 | 依赖在主仓库装一次；验证任务把 `node_modules` 等依赖目录链接进工作区，并在 plan 中登记。无法提交时由 `antigravity_hydrogen` 代为提交，总控不代劳。检查默认不派给它，除非总控不在场（见代跑检查） |
+| 默认不开沙箱：Codex 用 `sandbox_mode: danger-full-access`，Cursor 用 `sandbox: disabled`（等价 `--force`），Antigravity 用 `os_sandbox: off`；执行器能跑 git、测试和装依赖 | 执行器自己跑测试并提交。总控仍在本机重跑一次，不信执行器自报。Hub 收尾若发现非本任务分支变化（`ref_integrity.status=changed`）会隔离工作区并设 `merge_blocked=true`，总控核对后才能合并（并行任务时多为误报）。关沙箱后 `read_only` 在 Antigravity 上不再有写保护，只读由提示词约束；Cursor 的 Mcp/WebFetch 禁用规则在 `--force` 下未验证 |
+| 若 `config.json` 重新打开沙箱（`sandbox_mode: workspace-write`、`sandbox: enabled`、`os_sandbox: seatbelt`），执行器可能不能联网、写不了 git 索引或 `/tmp` | 依赖在主仓库装一次，验证任务把 `node_modules` 等链接进工作区；无法提交时由 `antigravity_hydrogen` 代为提交，总控不代劳；依赖 `.git`、`.cursor` 目录的测试由总控本机跑 |
 | `antigravity` 和 `antigravity_hydrogen` 的 `read_only` 只检出 HEAD | 审核材料按第 4 节附上，不能靠工作区里的文件 |
 | `muse` 和 `grokbot` 仅支持 `delegate`，Hub 无法强制只读 | 在委托中明确允许的操作范围 |
 | `grokbot` 在云端运行，读不到本地仓库 | 只做外部资料调研（SDK 文档、版本与破坏性变更、报错检索、选型对比）。不改本地代码，也不审 Cursor 的代码 |
@@ -105,15 +122,21 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 **审核快照和临时工作区放在仓库外**（例如 `~/.agent-hub/review/<项目>/`）。如果必须放在仓库内，同一提交里把该目录加进 `.gitignore`、测试和 lint 的排除配置，否则全量测试和 lint 会扫到它们而失败。
 
-## 7. 小改动快速通道
+## 7. 按风险分三档（默认入口）
 
-同时满足以下条件时，不更新 `SPEC.md`，不走设计审核：
-- 不改 `SPEC.md` 的契约、数据模型、权限规则；
-- 不碰第 4 节列出的核心模块；
-- 不新增依赖；
-- 改动不超过约 3 个文件、150 行。
+先判档，再选流程。判档由总控在派发前定，写进 plan 任务行；拿不准就往高一档。目标是效率加少出错，审核轮数跟着风险走，不是所有任务走同一条链。
 
-流程：普通编码（或中高编码）改 → 换一个模型家族审 1 轮 → 代跑检查 → 合并 → 清理。`docs/plan.md` 任务表里补一行即可。实测中发现的问题大多走这条通道。
+| 档位 | 判定（同时满足） | 流程 | 审核 |
+| :--- | :--- | :--- | :--- |
+| **小改动** | 不改 `SPEC.md` 契约、数据模型、权限规则；不碰核心模块；不新增依赖；约 3 个文件、150 行以内 | 总控可直接改（文案、配置、几行修复），或派普通编码；跑相关测试模块与 skill 同步检查；合并；清理 | 总控直接改时无需模型审核。派给执行器时只做总控本机检查，不另派审核 |
+| **普通功能** | 适配器、新工具、前端、一般模块的新增或修改，不碰核心模块 | 一个执行器编码并自跑测试、自行提交；总控本机重跑相关测试一次；合并；清理 | 默认无单独审核轮，靠测试加总控检查。仅当 diff 含不易测的逻辑时，换家族审 1 轮 |
+| **核心模块** | 全局状态与持久化、状态机（`service.py`、`store.py`）、数据丢失或失败静默路径、鉴权与权限、密钥 | 编码；总控本机跑完整全量；合并前再走一轮第二模型审核；清理 | 最多 1 轮（作者不是 Claude 时先 Claude 借用额度，再 Astra 最终把关；两者择一即可，时间紧只做 Astra）。**只有 P0/P1（数据丢失、fail-open、静默降级、永久卡死）阻塞合并**，其余写入已知限制，不再开第二轮 |
+
+通用规则：
+- **返工合并**：把一轮审核的所有意见合成一个返工任务，返工期间只跑相关测试文件，完整全量只在合并前跑一次。
+- **升级链**仍按分工铁律 2，但"连续 2 轮审核不过才升档"只适用于核心模块；小改动和普通功能测试不过两次就换执行器。
+- **批量**：同一大步内的多个相关任务打包成一个需求派出，合并到暂存分支，跑一次全量后再快进 `main`。
+- **路线检查点**：开始长路线（多个任务的计划）前，先向用户确认目标和前提是否仍成立；做到一半发现收益不明显，立即停下来问，不要把路线做完。
 
 ## 8. 阶段 5：合并与清理（总控）
 
@@ -130,7 +153,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 - **`SPEC.md`** 是静态契约：编码中发现假设不成立，先在 §9 登记并让总控确认，再改代码。
 - **`docs/plan.md` 只维护任务表**（状态、角色、文件范围、SHA）。过程记录（谁派发、谁审核、几轮、结论）用 Hub 的 `record_activity` 和事件流，不再手填交接日志。
-- **提交署名**：执行器自行提交，或代跑检查代为提交时，标题只写改动本身，执行者和审核者写在尾注里（角色名 + 执行器，模型名只出现在第 1 节），便于统计：
+- **提交署名**（可选，大功能才需要）：执行器自行提交，或代跑检查代为提交时，标题只写改动本身，需要统计时才在尾注写执行者和审核者（角色名 + 执行器，模型名只出现在第 1 节）。日常的用量统计以后由 Hub 记录，不靠尾注：
   ```
   fix: 入库时识别 GBK 编码
 
