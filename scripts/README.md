@@ -22,3 +22,12 @@
 ## 仓库根目录的辅助脚本
 
 `verify_muse.py` 和 `Authenticate-Muse.ps1` 是对外文档化的入口，留在仓库根目录，用法见 `docs/portable-helpers.md`。
+
+## 本机 Token 统计（无需账号）
+
+在仓库根目录运行 `python3 scripts/token_usage.py`。默认读取 `AGENT_HUB_DATA_DIR` 或 `~/.agent-hub` 下的任务数据库和 stdout 日志，不启动 Hub、不派发任务。可用 `--data-dir` 指定其他数据目录。
+
+- `python3 scripts/token_usage.py --agent codex --details` 显示 Codex 各任务的用量和状态。
+- `python3 scripts/token_usage.py --json` 输出按执行器汇总的 JSON。可叠加 `--details`。
+
+覆盖数指有有效用量事件的任务数，分母包含所有状态。脚本累加 Codex 的 `turn.completed` 和 Cursor 的 `result` 事件中报告的 usage。日志被清理、未输出用量、记录不完整都可能导致统计不全。缺失值显示为 `-`，JSON 中缺失的指标省略，缺失的整条用量为 `null`。缓存、推理与输入输出可能重叠。历史执行器名不代表特定模型版本，Token 数不能直接换算订阅余额。

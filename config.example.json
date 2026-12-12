@@ -42,7 +42,6 @@
     },
     "codex": {
       "executable": "codex",
-      "model": "gpt-6.3-astra",
       "reasoning_effort": "medium",
       "sandbox_mode": "workspace-write"
     },

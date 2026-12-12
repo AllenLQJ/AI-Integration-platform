@@ -12,6 +12,9 @@ from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_WORKSPACE_ISOLATION,
                      WORKSPACE_ISOLATIONS, HubError)
 
 
+DEFAULT_CODEX_MODEL = 'gpt-6.3-astra'
+
+
 def scheduler_options(root):
     path = Path(root) / 'config.json'
     config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
@@ -155,7 +158,7 @@ def adapters(root):
             continue
         kind = item.get('kind')
         if name == 'codex' and kind in (None, 'codex'):
-            item.setdefault('model', 'gpt-6.3-astra')
+            item.setdefault('model', DEFAULT_CODEX_MODEL)
         if kind == 'plugin':
             # Type, enum, and unimplemented isolation must fail before plugin create().
             _configured_isolation(name, item)

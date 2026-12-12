@@ -46,12 +46,12 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn('model', adapter.diagnose())
 
     def test_codex_model_option_and_validation(self):
-        adapter = Codex('codex.exe', model='gpt-6.3-astra')
+        adapter = Codex('codex.exe', model='test-model')
         init_args = adapter.command({'prompt': 'hi', 'mode': 'read_only'})
         resume_args = adapter.command({'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid'})
         for argv in (init_args, resume_args):
             idx = argv.index('-m')
-            self.assertEqual(argv[idx + 1], 'gpt-6.3-astra')
+            self.assertEqual(argv[idx + 1], 'test-model')
             self.assertIn('--', argv)
         self.assertEqual(init_args[-2:], ['--', 'hi'])
         self.assertEqual(resume_args[-3:], ['--', 'sid', 'hi'])
@@ -59,15 +59,15 @@ class AdapterTests(unittest.TestCase):
         dash_resume = adapter.command({'prompt': '-m foo', 'mode': 'edit_worktree', 'resume_session': '-sid'})
         self.assertEqual(dash_init[-2:], ['--', '--dangerously-bypass-approvals-and-sandbox'])
         self.assertEqual(dash_resume[-3:], ['--', '-sid', '-m foo'])
-        self.assertEqual(adapter.diagnose()['model'], 'gpt-6.3-astra')
+        self.assertEqual(adapter.diagnose()['model'], 'test-model')
         for bad in ('', '  ', '-m', '--dangerously-bypass-approvals-and-sandbox', 'gpt 6.2', 'gpt\n6', 123):
             with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
                 Codex('codex.exe', model=bad)
             self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
     def test_codex_reasoning_effort_option_and_example_config(self):
-        from agent_hub.config import adapters as load_adapters
-        adapter = Codex('codex.exe', model='gpt-6.3-astra', reasoning_effort='medium')
+        from agent_hub.config import DEFAULT_CODEX_MODEL, adapters as load_adapters
+        adapter = Codex('codex.exe', model='test-model', reasoning_effort='medium')
         for task in ({'prompt': 'hi', 'mode': 'read_only'},
                      {'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid'}):
             argv = adapter.command(task)
@@ -83,7 +83,7 @@ class AdapterTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             (Path(td) / 'config.json').write_text(example.read_text(encoding='utf-8'), encoding='utf-8')
             configured = load_adapters(td)
-        for name, model in [('codex', 'gpt-6.3-astra'), ('codex_sol', 'gpt-6.2-sol')]:
+        for name, model in [('codex', DEFAULT_CODEX_MODEL), ('codex_sol', 'gpt-6.2-sol')]:
             with self.subTest(name=name):
                 self.assertEqual(configured[name].model, model)
                 self.assertEqual(configured[name].reasoning_effort, 'medium')
