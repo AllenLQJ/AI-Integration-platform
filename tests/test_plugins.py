@@ -219,6 +219,18 @@ class PluginTests(unittest.TestCase):
         finally:
             service.close()
 
+    def test_codex_default_model(self):
+        for kind in ({}, {'kind': 'codex'}):
+            with self.subTest(kind=kind):
+                agents = {
+                    'codex': {'executable': 'codex', **kind},
+                    'codex_other': {'kind': 'codex', 'executable': 'codex'},
+                }
+                (self.root / 'config.json').write_text(json.dumps({'agents': agents}), encoding='utf-8')
+                loaded = adapters(self.root)
+                self.assertEqual(loaded['codex'].model, 'gpt-6.3-astra')
+                self.assertIsNone(loaded['codex_other'].model)
+
     def test_codex_model_and_named_profile_config(self):
         from agent_hub.adapters.codex import Codex
         (self.root / 'config.json').write_text(json.dumps({'agents': {

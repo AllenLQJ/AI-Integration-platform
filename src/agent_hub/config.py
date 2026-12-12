@@ -154,6 +154,8 @@ def adapters(root):
         if not item.get('enabled', True):
             continue
         kind = item.get('kind')
+        if name == 'codex' and kind in (None, 'codex'):
+            item.setdefault('model', 'gpt-6.3-astra')
         if kind == 'plugin':
             # Type, enum, and unimplemented isolation must fail before plugin create().
             _configured_isolation(name, item)
