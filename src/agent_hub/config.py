@@ -91,6 +91,7 @@ def private_dir(root):
 
 _SANDBOX_KEY_OWNERS = {
     'sandbox_mode': 'codex',
+    'readonly_sandbox': 'codex',
     'sandbox': 'grok_build',
     'os_sandbox': 'antigravity',
 }
@@ -176,7 +177,8 @@ def adapters(root):
                 raise HubError('INVALID_CONFIG', 'Codex executable 必须为非空字符串')
             result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'),
                                  item.get('model'), item.get('reasoning_effort'),
-                                 item.get('sandbox_mode', 'workspace-write'))
+                                 item.get('sandbox_mode', 'workspace-write'),
+                                 item.get('readonly_sandbox', 'enabled'))
         elif kind == 'antigravity' or (name == 'antigravity' and kind is None):
             if name != 'antigravity':
                 validate_instance_name(name)
@@ -211,7 +213,8 @@ def adapters(root):
             elif name == 'codex':
                 result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'),
                                    item.get('model'), item.get('reasoning_effort'),
-                                   item.get('sandbox_mode', 'workspace-write'))
+                                   item.get('sandbox_mode', 'workspace-write'),
+                                   item.get('readonly_sandbox', 'enabled'))
             elif name == 'grok_build':
                 result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),
                                    item.get('sandbox', 'enabled'), name)

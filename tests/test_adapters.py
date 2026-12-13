@@ -95,6 +95,7 @@ class AdapterTests(unittest.TestCase):
         from agent_hub.config import adapters as load_adapters
         default = Codex('codex.exe')
         self.assertEqual(default.sandbox_mode, 'workspace-write')
+        self.assertEqual(default.readonly_sandbox, 'enabled')
         self.assertIn('sandbox_mode="workspace-write"',
                       default.command({'prompt': 'hi', 'mode': 'edit_worktree'}))
         self.assertIn('sandbox_mode="read-only"',
@@ -102,11 +103,13 @@ class AdapterTests(unittest.TestCase):
 
         full = Codex('codex.exe', sandbox_mode='danger-full-access')
         self.assertEqual(full.sandbox_mode, 'danger-full-access')
+        self.assertEqual(full.readonly_sandbox, 'enabled')
         edit_args = full.command({'prompt': 'hi', 'mode': 'edit_worktree'})
         ro_args = full.command({'prompt': 'hi', 'mode': 'read_only'})
         self.assertIn('sandbox_mode="danger-full-access"', edit_args)
         self.assertIn('sandbox_mode="read-only"', ro_args)
         self.assertNotIn('sandbox_mode="danger-full-access"', ro_args)
+        self.assertEqual(ro_args[-1], 'hi')
 
         for bad in ('', 'read-only', 'off', 'disabled', None, 123, True):
             with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
@@ -123,7 +126,9 @@ class AdapterTests(unittest.TestCase):
             }}), encoding='utf-8')
             loaded = load_adapters(td)
             self.assertEqual(loaded['codex'].sandbox_mode, 'workspace-write')
+            self.assertEqual(loaded['codex'].readonly_sandbox, 'enabled')
             self.assertEqual(loaded['codex_full'].sandbox_mode, 'danger-full-access')
+            self.assertEqual(loaded['codex_full'].readonly_sandbox, 'enabled')
             self.assertEqual(loaded['grok_build'].sandbox, 'enabled')
             self.assertEqual(loaded['antigravity'].os_sandbox, 'seatbelt')
 
@@ -131,6 +136,96 @@ class AdapterTests(unittest.TestCase):
                 {'codex': {'executable': 'codex', 'sandbox_mode': 'invalid'}},
                 {'codex': {'executable': 'codex', 'sandbox_mode': None}},
                 {'codex_bad': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'read-only'}},
+            ):
+                cfg.write_text(json.dumps({'agents': bad_agents}), encoding='utf-8')
+                with self.subTest(bad_agents=bad_agents), self.assertRaises(HubError) as caught:
+                    load_adapters(td)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+    def test_codex_readonly_sandbox_opt_in(self):
+        from agent_hub.adapters.codex import _READONLY_PROMPT_CONSTRAINT
+        from agent_hub.config import adapters as load_adapters
+
+        open_ro = Codex('codex.exe', sandbox_mode='danger-full-access', readonly_sandbox='disabled')
+        self.assertEqual(open_ro.readonly_sandbox, 'disabled')
+        ro_args = open_ro.command({'prompt': 'review me', 'mode': 'read_only'})
+        resume_args = open_ro.command({
+            'prompt': 'review me', 'mode': 'read_only', 'resume_session': 'sid'})
+        edit_args = open_ro.command({'prompt': 'edit me', 'mode': 'edit_worktree'})
+        self.assertIn('sandbox_mode="danger-full-access"', ro_args)
+        self.assertNotIn('sandbox_mode="read-only"', ro_args)
+        self.assertTrue(ro_args[-1].startswith(_READONLY_PROMPT_CONSTRAINT))
+        self.assertIn('review me', ro_args[-1])
+        self.assertEqual(resume_args[-2:], ['sid', ro_args[-1]])
+        self.assertIn('sandbox_mode="danger-full-access"', edit_args)
+        self.assertEqual(edit_args[-1], 'edit me')
+
+        policy = open_ro.permission_policy('read_only')
+        self.assertFalse(policy['enforced'])
+        self.assertEqual(policy['enforced_by'], 'none')
+        self.assertTrue(policy['allows_write'])
+        self.assertFalse(policy['os_sandbox'])
+        self.assertEqual(policy['workspace'], 'original')
+        self.assertIn('提示词', policy['scope_note'])
+
+        # 默认 enabled：danger-full-access 下 read_only 仍硬编码 Codex read-only 沙箱。
+        kept = Codex('codex.exe', sandbox_mode='danger-full-access', readonly_sandbox='enabled')
+        kept_args = kept.command({'prompt': 'hi', 'mode': 'read_only'})
+        self.assertIn('sandbox_mode="read-only"', kept_args)
+        self.assertEqual(kept_args[-1], 'hi')
+        kept_policy = kept.permission_policy('read_only')
+        self.assertTrue(kept_policy['enforced'])
+        self.assertTrue(kept_policy['os_sandbox'])
+        self.assertFalse(kept_policy['allows_write'])
+
+        for bad in ('', 'off', 'read-only', None, 123, True):
+            with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                Codex('codex.exe', sandbox_mode='danger-full-access', readonly_sandbox=bad)
+            self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+        with self.assertRaises(HubError) as caught:
+            Codex('codex.exe', sandbox_mode='workspace-write', readonly_sandbox='disabled')
+        self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+        self.assertIn('danger-full-access', str(caught.exception))
+
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / 'config.json'
+            cfg.write_text(json.dumps({'agents': {
+                'codex': {
+                    'executable': 'codex',
+                    'sandbox_mode': 'danger-full-access',
+                    'readonly_sandbox': 'disabled',
+                },
+                'codex_sol': {
+                    'kind': 'codex',
+                    'executable': 'codex',
+                    'sandbox_mode': 'danger-full-access',
+                    'readonly_sandbox': 'disabled',
+                },
+                'codex_ws': {
+                    'kind': 'codex',
+                    'executable': 'codex',
+                    'sandbox_mode': 'workspace-write',
+                    'readonly_sandbox': 'enabled',
+                },
+            }}), encoding='utf-8')
+            loaded = load_adapters(td)
+            self.assertEqual(loaded['codex'].readonly_sandbox, 'disabled')
+            self.assertEqual(loaded['codex_sol'].readonly_sandbox, 'disabled')
+            self.assertEqual(loaded['codex_ws'].readonly_sandbox, 'enabled')
+            for name in ('codex', 'codex_sol'):
+                argv = loaded[name].command({'prompt': 'x', 'mode': 'read_only'})
+                self.assertIn('sandbox_mode="danger-full-access"', argv)
+                self.assertTrue(argv[-1].startswith(_READONLY_PROMPT_CONSTRAINT))
+            self.assertIn('sandbox_mode="read-only"',
+                          loaded['codex_ws'].command({'prompt': 'x', 'mode': 'read_only'}))
+
+            for bad_agents in (
+                {'codex': {'executable': 'codex', 'sandbox_mode': 'workspace-write',
+                           'readonly_sandbox': 'disabled'}},
+                {'codex': {'executable': 'codex', 'sandbox_mode': 'danger-full-access',
+                           'readonly_sandbox': 'off'}},
+                {'codex_bad': {'kind': 'codex', 'executable': 'codex',
+                               'sandbox_mode': 'danger-full-access', 'readonly_sandbox': None}},
             ):
                 cfg.write_text(json.dumps({'agents': bad_agents}), encoding='utf-8')
                 with self.subTest(bad_agents=bad_agents), self.assertRaises(HubError) as caught:
@@ -169,6 +264,12 @@ class AdapterTests(unittest.TestCase):
                  'sandbox_mode', 'codex'),
                 ({'agents': {'claude': {'executable': 'claude', 'sandbox_mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
+                ({'readonly_sandbox': 'disabled', 'agents': {'codex': {'executable': 'codex'}}},
+                 'readonly_sandbox', 'codex'),
+                ({'agents': {'grok_build': {'executable': 'cursor-agent', 'readonly_sandbox': 'disabled'}}},
+                 'readonly_sandbox', 'codex'),
+                ({'agents': {'antigravity': {'executable': 'agy', 'readonly_sandbox': 'enabled'}}},
+                 'readonly_sandbox', 'codex'),
             ]
             for payload, key, owner in cases:
                 cfg.write_text(json.dumps(payload), encoding='utf-8')
@@ -180,7 +281,8 @@ class AdapterTests(unittest.TestCase):
 
             # 正确位置的沙箱键照常通过。
             cfg.write_text(json.dumps({'agents': {
-                'codex': {'executable': 'codex', 'sandbox_mode': 'danger-full-access'},
+                'codex': {'executable': 'codex', 'sandbox_mode': 'danger-full-access',
+                          'readonly_sandbox': 'disabled'},
                 'codex_ws': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'workspace-write'},
                 'grok_build': {'executable': 'cursor-agent', 'sandbox': 'disabled'},
                 'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent', 'sandbox': 'enabled'},
@@ -188,7 +290,9 @@ class AdapterTests(unittest.TestCase):
             }}), encoding='utf-8')
             loaded = load_adapters(td)
             self.assertEqual(loaded['codex'].sandbox_mode, 'danger-full-access')
+            self.assertEqual(loaded['codex'].readonly_sandbox, 'disabled')
             self.assertEqual(loaded['codex_ws'].sandbox_mode, 'workspace-write')
+            self.assertEqual(loaded['codex_ws'].readonly_sandbox, 'enabled')
             self.assertEqual(loaded['grok_build'].sandbox, 'disabled')
             self.assertEqual(loaded['cursor_claude'].sandbox, 'enabled')
             self.assertEqual(loaded['antigravity'].os_sandbox, 'off')
@@ -206,6 +310,8 @@ class AdapterTests(unittest.TestCase):
                  'os_sandbox', 'antigravity'),
                 ({'agents': {'codex': {'executable': 'codex', 'Sandbox_Mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
+                ({'agents': {'codex': {'executable': 'codex', 'Readonly_Sandbox': 'disabled'}}},
+                 'readonly_sandbox', 'codex'),
                 ({'agents': {'grok_build': {'executable': 'cursor-agent', 'SANDBOX': 'disabled'}}},
                  'sandbox', 'grok_build'),
                 ({'agents': {'antigravity': {'executable': 'agy', 'Os_Sandbox': 'off'}}},
