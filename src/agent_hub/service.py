@@ -772,8 +772,10 @@ class Service:
             self.store.update(task_id, resume_receipts=receipts)
             return dict(task_id=task_id, intervention_id=intervention_id, acknowledged=True)
         intervention = task.get('intervention') or {}
+        adapter = self.adapters.get(executor_id(task['agent']))
         if (task['state'] != 'waiting_for_user' or intervention.get('intervention_id') != intervention_id
-                or task_id not in self.active or task['agent'] != 'muse'):
+                or task_id not in self.active
+                or not (task['agent'] == 'muse' or getattr(adapter, 'supports_user_resume', False))):
             raise HubError('NOT_WAITING_FOR_USER', '任务没有等待此人工处理；请先查询原任务')
         if time.time() >= intervention['wait_deadline']:
             raise HubError('USER_WAIT_EXPIRED', '人工等待期限已到，不续发')

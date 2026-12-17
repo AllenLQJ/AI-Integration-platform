@@ -19,10 +19,6 @@
 | `acceptance.py` | 使用一次性私有 Git 仓库的真实账号验收 |
 | `synthetic_collaboration_timeline.py` | 生成隔离的合成双模型协作时间线，用于预览看板 |
 
-## 仓库根目录的辅助脚本
-
-`verify_muse.py` 和 `Authenticate-Muse.ps1` 是对外文档化的入口，留在仓库根目录，用法见 `docs/portable-helpers.md`。
-
 ## 本机 Token 统计（无需账号）
 
 在仓库根目录运行 `python3 scripts/token_usage.py`。默认读取 `AGENT_HUB_DATA_DIR` 或 `~/.agent-hub` 下的任务数据库和 stdout 日志，不启动 Hub、不派发任务。可用 `--data-dir` 指定其他数据目录。

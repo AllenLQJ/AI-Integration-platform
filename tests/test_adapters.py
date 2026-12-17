@@ -15,22 +15,6 @@ from agent_hub.models import HubError
 
 
 class AdapterTests(unittest.TestCase):
-    def test_muse_json_text_response_preserves_session_and_errors(self):
-        for payload in ({'ok': True, 'result': {'session_id': 'sid'}},
-                        {'ok': False, 'error': {'code': 'AUTH_REQUIRED'}}):
-            response = SimpleNamespace(structuredContent=None,
-                content=[SimpleNamespace(type='text', text=json.dumps(payload))])
-            self.assertEqual(Muse.response_payload(response), payload)
-
-    def test_muse_text_history_and_empty_history(self):
-        rows = [{'seq': 1}, {'seq': 2}]
-        response = SimpleNamespace(structuredContent=None,
-            content=[SimpleNamespace(type='text', text=json.dumps(row)) for row in rows])
-        self.assertEqual(Muse.response_payload(response), rows)
-        self.assertEqual(Muse.response_payload(SimpleNamespace(structuredContent=None, content=[])), [])
-        response.content = [SimpleNamespace(type='text', text='invalid')]
-        with self.assertRaises(HubError): Muse.response_payload(response)
-
     def test_codex_parse_and_resume_policy(self):
         adapter = Codex('codex.exe')
         output = '\n'.join(json.dumps(e) for e in [
@@ -385,13 +369,6 @@ class AdapterTests(unittest.TestCase):
                         {'raw': {'payload': {'status': 'completed', 'display_text_ready': False}}}):
             with self.subTest(changes=changes):
                 self.assertIsNone(Muse.find_reply([dict(reply, **changes)], 6186, marker))
-    def test_muse_unwrap_preserves_uncertain_delivery(self):
-        import builtins
-        # Built in since 3.11; on 3.10 anyio already depends on the backport.
-        ExceptionGroup = getattr(builtins, 'ExceptionGroup', None) or __import__('exceptiongroup').ExceptionGroup
-        wrapped = ExceptionGroup('outer', [ExceptionGroup('inner', [HubError('DELIVERY_UNKNOWN', 'unknown')])])
-        self.assertEqual(Muse.unwrap(wrapped).code, 'DELIVERY_UNKNOWN')
-
     def test_muse_inline_links_are_returned_without_duplicates(self):
         reply = {'seq': 10, 'text': '官方 [事务](https://www.sqlite.org/lang_transaction.html)。'}
         rows = [reply, {'seq': 11, 'event_name': 'delta.presentation',
@@ -402,27 +379,5 @@ class AdapterTests(unittest.TestCase):
         answer, links = Muse.answer_with_links(rows, reply)
         self.assertEqual(len(links), 1)
         self.assertEqual(answer.count(links[0]), 1)
-    def test_muse_disconnect_after_send_is_remote_unknown(self):
-        events = []
-        class Session:
-            sent = False
-            async def initialize(self): pass
-            async def call_tool(self, name, args, **kw):
-                if name == 'muse_raw': payload = {'result': {'session_id': 'sid'}}
-                elif name == 'muse_send': self.sent=True; payload = {'ok': True, 'sent': True}
-                elif self.sent: raise OSError('synthetic disconnected')
-                else: payload = []
-                return SimpleNamespace(isError=False, structuredContent={'result': payload})
-        @asynccontextmanager
-        async def transport(*args): yield (None, None)
-        @asynccontextmanager
-        async def session(*args): yield Session()
-        with patch('mcp.client.stdio.stdio_client', transport), patch('mcp.ClientSession', session):
-            with self.assertRaises(HubError) as error:
-                asyncio.run(Muse('unused').execute(dict(id='123', prompt='hello', deadline=time.time()+10),
-                                   threading.Event(), lambda *args: events.append(args)))
-        self.assertEqual(error.exception.code, 'REMOTE_STATE_UNKNOWN')
-        self.assertIn('session', [e[0] for e in events])
-        self.assertIn('accepted', [e[0] for e in events])
 
 if __name__ == '__main__': unittest.main()

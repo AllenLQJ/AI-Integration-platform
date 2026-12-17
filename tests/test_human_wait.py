@@ -6,11 +6,12 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from agent_hub.adapters.muse import Muse
 from agent_hub.adapters.muse_wait import HumanWait, find_intervention
 from agent_hub.models import HubError
 from agent_hub.service import Service
 from agent_hub.store import Store
-import test_muse_recovery as recovery
+from test_muse import FakeBridge
 
 
 def message(seq, text):
@@ -134,85 +135,84 @@ class ServiceWaitTests(unittest.TestCase):
 
 class MuseFlowTests(unittest.TestCase):
     def test_block_then_manual_confirmation_then_original_task_result(self):
-        harness = recovery.MuseRecoveryTests()
-        original_execute = harness.execute
-        with tempfile.TemporaryDirectory() as td:
-            # 直接执行 worker 契约，确认文件由人工确认入口写入。
-            from agent_hub.adapters.muse import Muse
-            real = Muse.execute
-            def wrapped(adapter, task, cancel, event):
-                task['log_dir'] = td
-                adapter.env['HUB_MUSE_STATE_DIR'] = td
-                def capture(kind, payload):
-                    event(kind, payload)
-                    if kind == 'waiting_for_user':
-                        Path(td, 'muse-resume.json').write_text(json.dumps(
-                            dict(intervention_id=payload['intervention_id'])))
-                return real(adapter, task, cancel, capture)
-            wait = [message(2, '请接管 [HUB_WAIT:recovery:human_verification]')]
-            with patch.object(Muse, 'execute', wrapped):
-                result = original_execute({'muse_raw': [{'session_id': 'sid'}],
-                    'muse_send': [{'sent': True}, {'sent': True}],
-                    'muse_history': [[], wait, wait, harness.reply(), harness.reply()]})
+        with FakeBridge() as bridge, tempfile.TemporaryDirectory() as td:
+            events = []
+            def responder(b, sid, msg):
+                if '用户已确认人工处理完成' in msg:
+                    b.add_assistant(sid, 'done\n[HUB:recovery]')
+                else:
+                    b.add_assistant(sid, '请接管 [HUB_WAIT:recovery:human_verification]')
+            def capture(kind, payload):
+                events.append((kind, payload))
+                if kind == 'waiting_for_user':
+                    Path(td, 'muse-resume.json').write_text(json.dumps(
+                        dict(intervention_id=payload['intervention_id'])), encoding='utf-8')
+            bridge.on_send = responder
+            adapter = Muse(bridge.url, token=bridge.token, poll_interval=0.05)
+            result = adapter.run({'id': 'recovery', 'prompt': 'check', 'log_dir': td,
+                                  'deadline': time.time() + 10, 'context': {}},
+                                 threading.Event(), capture)
         self.assertIn('done', result['answer'])
-        sends = [args for name, args in harness.arguments if name == 'muse_send']
-        self.assertEqual(len(sends), 2)  # 原派发 + 一次明确确认后的继续
-        self.assertEqual({args['thread'] for args in sends}, {'sid'})
-        self.assertEqual(sum(kind == 'waiting_for_user' for kind, _ in harness.events), 1)
-        self.assertEqual(sum(kind == 'user_wait_resumed' for kind, _ in harness.events), 1)
+        self.assertEqual(len(bridge.send_calls), 2)
+        self.assertEqual(len({sid for sid, _ in bridge.send_calls}), 1)
+        self.assertEqual(sum(kind == 'waiting_for_user' for kind, _ in events), 1)
+        self.assertEqual(sum(kind == 'user_wait_resumed' for kind, _ in events), 1)
 
     def test_completion_before_confirmation_does_not_send_extra_turn(self):
-        harness = recovery.MuseRecoveryTests()
-        from agent_hub.adapters.muse import Muse
-        real = Muse.execute
-        with tempfile.TemporaryDirectory() as td:
-            def wrapped(adapter, task, cancel, event):
-                task['log_dir'] = td
-                adapter.env['HUB_MUSE_STATE_DIR'] = td
-                return real(adapter, task, cancel, event)
-            def finish_and_confirm():
-                Path(td, 'muse-resume.json').write_text(json.dumps(
-                    dict(intervention_id='recovery:2')))
-                return harness.reply()
-            with patch.object(Muse, 'execute', wrapped):
-                result = harness.execute({'muse_raw': [{'session_id': 'sid'}],
-                    'muse_send': [{'sent': True}], 'muse_history': [[],
-                        [message(2, '[HUB_WAIT:recovery:login]')], finish_and_confirm, harness.reply()]})
+        with FakeBridge() as bridge, tempfile.TemporaryDirectory() as td:
+            polls = [0]
+            def on_history(b, sid, _events):
+                polls[0] += 1
+                if polls[0] == 1:
+                    return [message(2, '[HUB_WAIT:recovery:login]')]
+                if polls[0] == 2:
+                    Path(td, 'muse-resume.json').write_text(json.dumps(
+                        dict(intervention_id='recovery:2')), encoding='utf-8')
+                return [message(3, 'done\n[HUB:recovery]')]
+            bridge.on_history = on_history
+            adapter = Muse(bridge.url, token=bridge.token, poll_interval=0.05)
+            result = adapter.run({'id': 'recovery', 'prompt': 'check', 'log_dir': td,
+                                  'deadline': time.time() + 10, 'context': {}},
+                                 threading.Event(), lambda *_: None)
         self.assertIn('done', result['answer'])
-        self.assertEqual(harness.calls.count('muse_send'), 1)
+        self.assertEqual(len(bridge.send_calls), 1)
 
     def test_earlier_final_reply_cannot_complete_a_later_wait(self):
-        harness = recovery.MuseRecoveryTests()
-        from agent_hub.adapters.muse import Muse
-        real = Muse.execute
-        rows = harness.reply() + [message(10, '[HUB_WAIT:recovery:login]')]
-        newer = [message(11, 'new completion [HUB:recovery]')]
-        with tempfile.TemporaryDirectory() as td:
-            def wrapped(adapter, task, cancel, event):
-                task['log_dir'] = td
-                adapter.env['HUB_MUSE_STATE_DIR'] = td
-                def capture(kind, payload):
-                    event(kind, payload)
-                    if kind == 'waiting_for_user':
-                        Path(td, 'muse-resume.json').write_text(json.dumps(
-                            dict(intervention_id=payload['intervention_id'])))
-                return real(adapter, task, cancel, capture)
-            with patch.object(Muse, 'execute', wrapped):
-                result = harness.execute({'muse_raw': [{'session_id': 'sid'}],
-                    'muse_send': [{'sent': True}, {'sent': True}],
-                    'muse_history': [[], rows, rows, rows, newer, newer]})
+        with FakeBridge() as bridge, tempfile.TemporaryDirectory() as td:
+            resumed = [False]
+            def responder(b, sid, msg):
+                if '用户已确认人工处理完成' in msg:
+                    resumed[0] = True
+            def on_history(b, sid, _events):
+                if resumed[0]:
+                    return [message(11, 'new completion [HUB:recovery]')]
+                return [message(9, 'done [HUB:recovery]'), message(10, '[HUB_WAIT:recovery:login]')]
+            def capture(kind, payload):
+                if kind == 'waiting_for_user':
+                    Path(td, 'muse-resume.json').write_text(json.dumps(
+                        dict(intervention_id=payload['intervention_id'])), encoding='utf-8')
+            bridge.on_send = responder
+            bridge.on_history = on_history
+            adapter = Muse(bridge.url, token=bridge.token, poll_interval=0.05)
+            result = adapter.run({'id': 'recovery', 'prompt': 'check', 'log_dir': td,
+                                  'deadline': time.time() + 10, 'context': {}},
+                                 threading.Event(), capture)
         self.assertEqual(result['completion_evidence']['reply_seq'], 11)
-        self.assertEqual(harness.calls.count('muse_send'), 2)
+        self.assertEqual(len(bridge.send_calls), 2)
 
     def test_waiting_with_final_marker_does_not_claim_success_and_expires(self):
-        harness = recovery.MuseRecoveryTests()
-        wait = [message(2, '请处理 [HUB_WAIT:recovery:login] [HUB:recovery]')]
-        with patch('agent_hub.adapters.muse_wait.USER_WAIT_SECONDS', .2):
-            with self.assertRaises(HubError) as error:
-                harness.execute({'muse_raw': [{'session_id': 'sid'}],
-                    'muse_send': [{'sent': True}], 'muse_history': [[], wait]})
+        with FakeBridge() as bridge:
+            bridge.on_history = lambda b, sid, _events: [
+                message(2, '请处理 [HUB_WAIT:recovery:login] [HUB:recovery]')
+            ]
+            adapter = Muse(bridge.url, token=bridge.token, poll_interval=0.05)
+            with patch('agent_hub.adapters.muse_wait.USER_WAIT_SECONDS', .2):
+                with self.assertRaises(HubError) as error:
+                    adapter.run({'id': 'recovery', 'prompt': 'check',
+                                 'deadline': time.time() + 10, 'context': {}},
+                                threading.Event(), lambda *_: None)
         self.assertEqual(error.exception.code, 'TIMED_OUT')
-        self.assertEqual(harness.calls.count('muse_send'), 1)
+        self.assertEqual(len(bridge.send_calls), 1)
 
 
 class ProcessDeadlineTests(unittest.TestCase):

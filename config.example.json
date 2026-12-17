@@ -101,14 +101,8 @@
     },
     "muse": {
       "enabled": false,
-      "executable": "D:/path/to/muse-mcp/.venv/Scripts/python.exe",
-      "args": [
-        "-m",
-        "muse_mcp"
-      ],
-      "env": {
-        "HTTPS_PROXY": "http://127.0.0.1:PORT"
-      }
+      "bridge_url": "http://127.0.0.1:7898",
+      "token_file": "/Users/your-name/.config/muse-gadget/bridge_token"
     },
     "antigravity": {
       "enabled": true,

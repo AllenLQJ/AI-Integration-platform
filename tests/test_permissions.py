@@ -15,7 +15,7 @@ class PermissionTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
         self.claude = Claude('unused')
-        self.muse = Muse('unused')
+        self.muse = Muse('http://127.0.0.1:7898', token='test-token')
         self.seen = []
         def run(task, cancel, event):
             self.seen.append(task['mode'])

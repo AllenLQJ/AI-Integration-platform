@@ -99,7 +99,7 @@ _SANDBOX_KEY_OWNERS = {
 
 def _sandbox_agent_type(name, item):
     kind = item.get('kind')
-    if kind in {'plugin', 'command', 'codex', 'antigravity', 'grok_build', 'remote'}:
+    if kind in {'plugin', 'command', 'codex', 'antigravity', 'grok_build', 'muse', 'remote'}:
         return kind
     if kind is None:
         return name
@@ -187,6 +187,16 @@ def adapters(root):
                 raise HubError('INVALID_CONFIG', 'Antigravity executable 必须为非空字符串')
             result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'),
                                        os_sandbox=item.get('os_sandbox'))
+        elif kind == 'muse' or (name == 'muse' and kind is None):
+            if name != 'muse':
+                validate_instance_name(name)
+            result[name] = Muse(
+                item.get('bridge_url'),
+                token_file=item.get('token_file'),
+                token=item.get('token'),
+                session_id=item.get('session_id'),
+                poll_interval=item.get('poll_interval', 1.0),
+            )
         elif kind == 'grok_build' or (name == 'grok_build' and kind is None):
             if name != 'grok_build':
                 validate_instance_name(name)
@@ -202,14 +212,13 @@ def adapters(root):
             result[name] = Remote(item['ssh_host'], item['python'], item['data_dir'],
                                   item['agent'], item['cwd'], item['mode'],
                                   platform=platform, shell=item.get('shell'))
-    for name, cls in [('codex', Codex), ('claude', Claude), ('muse', Muse),
+    for name, cls in [('codex', Codex), ('claude', Claude),
                       ('grok_build', GrokBuild), ('grokbot', GrokBot)]:
         item = items.get(name)
         if item and item.get('enabled', True) and item.get('kind') not in {'remote', 'plugin', 'command', 'codex'}:
             if name == 'grokbot':
                 result[name] = cls(item['bot_name'], item.get('credentials_file'),
                                    item.get('state_file'), item.get('env'), item.get('session_id'))
-            elif name == 'muse': result[name] = cls(item['executable'], item.get('args'), item.get('env'), item.get('session_id'))
             elif name == 'codex':
                 result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'),
                                    item.get('model'), item.get('reasoning_effort'),
