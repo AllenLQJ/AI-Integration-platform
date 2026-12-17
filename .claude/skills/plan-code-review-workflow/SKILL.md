@@ -1,6 +1,6 @@
 ---
 name: plan-code-review-workflow
-description: Enforce a quota-aware Plan → Code → Review → Real-world Acceptance → Merge & Cleanup workflow. Claude is the scarce controller (planning, key decisions, merge and cleanup, local check runs, and adjudication only; it does not edit code). Borrowed-quota Claude (Antigravity quota and Cursor quota) does core-review second opinions, ordinary cross-family review, security rework, and the coding tier after GPT. GPT is next (design review, final core review, and escalation coding). Cursor grok_build and Antigravity take ordinary coding, mid-high coding, other rework, cross-family ordinary review, local-repo research, and first-pass testing. Grok Bot does external research. Use when designing architecture, splitting and routing coding tasks, running cross-family reviews, doing real-environment acceptance, taking the small-change fast path, or merging and cleaning up Hub worktrees.
+description: Enforce a quota-aware Plan → Code → Review → Real-world Acceptance → Merge & Cleanup workflow. Claude is the scarce controller (planning, key decisions, merge and cleanup, local check runs, and adjudication only; it does not edit code). Borrowed-quota Claude (Antigravity quota) does core-review second opinions, ordinary cross-family review, security rework, and the coding tier after GPT. GPT is next (design review, final core review, and escalation coding). Antigravity takes ordinary coding (Hydrogen), mid-high coding (Neon), other rework, local-repo research, external research (Hydrogen, delegate), and first-pass testing. Cursor and Grok Bot were retired on 2026-12-17. Use when designing architecture, splitting and routing coding tasks, running cross-family reviews, doing real-environment acceptance, taking the small-change fast path, or merging and cleaning up Hub worktrees.
 ---
 # Plan-Code-Review Multi-Model Workflow（额度优先分工版）
 
@@ -10,12 +10,12 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 | 场景 | 默认执行器 |
 | :--- | :--- |
-| 小改动、普通功能编码与返工 | `grok_build`（额度最多） |
+| 小改动、普通功能编码与返工 | `antigravity_hydrogen` |
 | 中高难度、跨模块、本地调研 | `antigravity` |
-| 互审（普通代码） | 与作者不同家族：Cursor ↔ Antigravity |
+| 互审（普通代码） | 与作者不同家族：Gemini 写的交 `antigravity_claude` 审，不可用时 `codex_sol` |
 | 核心模块最终把关 | `codex`（Astra），`read_only`，最多 1 轮 |
 | 两次失败后升级 | `codex_sol` → `antigravity_claude` → 总控裁决 |
-| 外部资料调研 | `grokbot` |
+| 外部资料调研 | `antigravity_hydrogen`（`delegate`，联网检索能力待实测） |
 
 下面第 1 节的完整角色表是备用与细则：只在默认路由不适用（额度用完、家族冲突、安全类任务）时查它。
 
@@ -27,14 +27,12 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | :--- | :--- | :--- | :--- |
 | **总控** | 规划、关键裁决、合并与清理、本机代跑检查、实测抽查复核。不写代码 | Claude Opus | 总控自己的会话（有终端和浏览器） |
 | **本地代码库调研** | 读本地仓库与旧代码，写入 `docs/research-context.md` 的代码库部分 | Gemini Neon | `antigravity`，`read_only` |
-| **外部资料调研** | SDK 文档、版本与破坏性变更、报错检索、选型对比 | Grok Bot | `grokbot`，`delegate`（云端，读不到本地仓库） |
+| **外部资料调研** | SDK 文档、版本与破坏性变更、报错检索、选型对比 | Gemini Hydrogen | `antigravity_hydrogen`，`delegate`（联网检索能力待实测；Grok Bot 已停用） |
 | **设计审核** | 审 `SPEC.md` 与 `docs/plan.md` | GPT Astra | `codex`，`read_only`，`relation=review` |
-| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动。可在工作区跑命令、跑测试并自行 `git commit`（默认不开沙箱，见第 6 节） | Grok Medium（关闭 Fast。Hub `config.json` 里 `grok_build` 通过 `args` 的 `--model` 显式指定模型，否则 Cursor 默认 Auto 可能选到其他家族） | `grok_build`，`edit_worktree` |
+| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动。可在工作区跑命令、跑测试并自行 `git commit`（默认不开沙箱，见第 6 节） | Gemini Hydrogen（Hub `config.json` 里 `antigravity_hydrogen` 通过 `args` 的 `--model` 固定模型） | `antigravity_hydrogen`，`edit_worktree` |
 | **中高编码** | 复杂逻辑、状态机、跨模块联调，以及安全类以外的返工。中高任务从这里起步 | Gemini Neon | `antigravity`，`edit_worktree` |
-| **普通审核** | 审 Cursor（`grok_build`）写的普通代码。Grok 与 Gemini 互审 | Gemini Neon | `antigravity`，`read_only`，`relation=review` |
-| **普通审核** | 审 Antigravity 写的普通代码 | Grok Medium（与普通编码同一固定方式） | `grok_build`，`read_only`，`relation=review` |
-| **Claude（借用额度）** | 审 Neon 写的普通代码（与 Cursor 审 Antigravity 并列，按额度宽松程度选）。核心模块的第二意见（作者不是 Claude 时）：通过后再交核心审核最终把关。不得审 Claude 写的代码（含总控）。不使用总控的 Claude 订阅额度 | Claude Opus Medium | `cursor_claude`（`grok_build` 命名实例，用 Cursor 额度） |
-| **Claude（借用额度）** | 审 Cursor 写的普通代码（与 Antigravity 审 Cursor 并列，按额度宽松程度选）。核心模块的第二意见（作者不是 Claude 时）。安全类返工（沙箱、权限、git 内部机制、持久化）直接交给这里，不必先过 Neon。升级链在 GPT 之后的编码档。总控可判断沙箱/权限/git/持久化类任务直接从这里起步。不得审 Claude 写的代码（含总控）。不使用总控的 Claude 订阅额度 | Claude Opus Medium | `antigravity_claude`（antigravity，用 Antigravity 额度） |
+| **普通审核** | 审 Antigravity（Hydrogen / Neon，Gemini 家族）写的普通代码，必须换家族，Hydrogen 与 Neon 互不审 | Claude Opus Medium（借用额度，优先）；备用 GPT Sol | `antigravity_claude`，`read_only`，`relation=review`；备用 `codex_sol` |
+| **Claude（借用额度）** | 审 Antigravity（Gemini）写的普通代码。核心模块的第二意见（作者不是 Claude 时）。安全类返工（沙箱、权限、git 内部机制、持久化）直接交给这里，不必先过 Neon。升级链在 GPT 之后的编码档。总控可判断沙箱/权限/git/持久化类任务直接从这里起步。不得审 Claude 写的代码（含总控）。不使用总控的 Claude 订阅额度 | Claude Opus Medium | `antigravity_claude`（antigravity，用 Antigravity 额度） |
 | **核心审核** | 核心模块的最终把关，不降级：全局状态与持久化、事务回滚、鉴权与权限/沙箱、密钥、检索打分、外部模型流式调用。作者不是 Claude 时，须先过 Claude（借用额度）第二意见 | GPT Astra | `codex`，`read_only`，`relation=review` |
 | **升级档（普通模块）** | 普通模块经中高编码仍连续 2 轮审核不过后的编码 | GPT Sol | `codex_sol`，`edit_worktree` |
 | **升级档（核心模块）** | 核心模块经中高编码仍连续 2 轮审核不过后的编码 | GPT Astra | `codex`，`edit_worktree` |
@@ -46,27 +44,27 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 额度从紧到松。能派给额度多的就不要占用更紧的：
 
-- **总控的 Claude 订阅最珍贵**：只做总控（规划、关键裁决、合并与清理、本机代跑检查）。不写代码。`antigravity_claude` 与 `cursor_claude` 不使用这份订阅额度。
-- **Claude（借用额度）**：`antigravity_claude`（Antigravity 额度）与 `cursor_claude`（Cursor 额度），模型见角色表。日常不只是升级链最后一档：核心审核的第二意见；普通审核（与 Cursor↔Antigravity 互审并列，按额度宽松程度选）；安全类返工和 GPT 之后的编码档走 `antigravity_claude`。两者都是 Claude 家族，不得审 Claude 写的代码（含总控）。Cursor 的 Fable 系列模型一律不用（NO ZDR）。
+- **总控的 Claude 订阅最珍贵**：只做总控（规划、关键裁决、合并与清理、本机代跑检查）。不写代码。`antigravity_claude` 不使用这份订阅额度。
+- **Claude（借用额度）**：`antigravity_claude`（Antigravity 额度），模型见角色表。日常不只是升级链最后一档：核心审核的第二意见；Gemini 写的普通代码的换家族审核；安全类返工和 GPT 之后的编码档。它是 Claude 家族，不得审 Claude 写的代码（含总控）。
 - **GPT 第二珍贵**：只做重要审核（设计审核、核心审核的最终把关）和升级档编码。Astra 仍是核心审核的最终把关，不降级。
-- **Cursor（`grok_build`）与 Antigravity 额度多**：普通编码、中高编码、安全类以外的返工、普通互审、本地代码库调研和首轮实测，能派就派。**Grok Bot 额度充足**，外部资料调研交给它。
+- **Antigravity 额度多**：普通编码（Hydrogen）、中高编码（Neon）、安全类以外的返工、本地代码库调研、外部资料调研（Hydrogen）和首轮实测，能派就派。
 - 两个 Antigravity Pro 账号由用户手动切换，本 skill 不管。
-- `submit_task` 无 `model` 参数。模型由 Hub 的 `config.json` 按执行器静态绑定。`grok_build` 必须写 `args: ["--model","<Grok Medium 模型 ID>"]`（关闭 Fast）。
+- `submit_task` 无 `model` 参数。模型由 Hub 的 `config.json` 按执行器静态绑定。`antigravity_hydrogen` 与 `pa_neon` 通过 `args` 的 `--model` 固定模型。
 
 ### 无 Claude 时的替补分工
 
 1. 先用 `list_agents` 确认 `claude` 不可用，明确告知用户后再切换。
 2. 由当前 Antigravity 会话担任总控（规划、关键裁决、合并与清理）。两个 Pro 账号仍由用户手动切换。
 3. 编码升级链仍可到 Claude（借用额度，`antigravity_claude`；不占总控订阅）。该档不可用或仍不过时，由 Antigravity 总控只裁决（拆小任务、改方案或请用户决定），不亲自改代码。Antigravity 总控不承接普通编码、中高编码与返工。
-4. 跨家族互审保持不变：Grok 与 Gemini 互审普通代码；Claude（借用额度）在场时仍可作普通审核与核心第二意见（作者不是 Claude 时）；核心模块仍由 Astra 最终把关，不降级；Grok Bot 不审 Cursor 的代码。
+4. 跨家族互审保持不变：Gemini 写的普通代码由 Claude（借用额度）或 GPT Sol 审；Claude（借用额度）在场时仍可作核心第二意见（作者不是 Claude 时）；核心模块仍由 Astra 最终把关，不降级。
 
 ### 分工铁律
-1. **跨家族互审，禁止自审**：Cursor（Grok）与 Antigravity（Gemini）互审普通代码。与之并列，可按额度由 `cursor_claude` 审 Neon 写的普通代码、由 `antigravity_claude` 审 Cursor 写的普通代码。Claude（借用额度）与总控同属 Claude 家族，不得审 Claude 写的代码（含总控）；这类改动不安排 Claude 第二意见。核心模块在作者不是 Claude 时，先由 Claude（借用额度）审一轮，通过后再由核心审核（Astra）最终把关，不降级。GPT 升级档写的代码交给 Antigravity 审。Grok Bot 不得审 Cursor 的代码（同属 Grok 家族）。
-2. **升级链**：普通任务从普通编码（Cursor）起步；同一任务审核连续 2 轮不过，升到中高编码（Neon）；再连续 2 轮不过，升到 GPT（普通模块 Sol，核心模块 Astra）；仍不过，升到 Claude（借用额度，`antigravity_claude`）；仍不过则总控只裁决（拆小任务、换方案或请用户决定），不亲自改代码。中高任务从 Neon 起步。安全类返工（沙箱、权限、git 内部机制、持久化）直接交给 `antigravity_claude`，不必先过 Neon；其他返工从 Neon 起步。派任务时总控可判断「沙箱/权限/git/持久化」类任务直接从 `antigravity_claude` 起步（可，不是硬规则）。每档最多 2 轮审核后升档。
+1. **跨家族互审，禁止自审**：Antigravity 的 Hydrogen 与 Neon 同属 Gemini 家族，互相不审；Gemini 写的普通代码由 `antigravity_claude` 审，不可用时由 `codex_sol` 审。Claude（借用额度）与总控同属 Claude 家族，不得审 Claude 写的代码（含总控）；这类改动不安排 Claude 第二意见。核心模块在作者不是 Claude 时，先由 Claude（借用额度）审一轮，通过后再由核心审核（Astra）最终把关，不降级。GPT 升级档写的代码交给 Antigravity 审。
+2. **升级链**：普通任务从普通编码（Hydrogen）起步；同一任务审核连续 2 轮不过，升到中高编码（Neon）；再连续 2 轮不过，升到 GPT（普通模块 Sol，核心模块 Astra）；仍不过，升到 Claude（借用额度，`antigravity_claude`）；仍不过则总控只裁决（拆小任务、换方案或请用户决定），不亲自改代码。中高任务从 Neon 起步。安全类返工（沙箱、权限、git 内部机制、持久化）直接交给 `antigravity_claude`，不必先过 Neon；其他返工从 Neon 起步。派任务时总控可判断「沙箱/权限/git/持久化」类任务直接从 `antigravity_claude` 起步（可，不是硬规则）。每档最多 2 轮审核后升档。
 3. **审核轮数**：核心模块最多 1 轮审核，普通功能默认不设审核轮（见第 7 节）；需要审核且不过时，每一档最多 2 轮就升档，不在同一档打第三轮。设计审核最多 2 轮，之后由总控裁决。
 4. **回复要短，总控只读结论**：审核只写结论 + P0/P1，不超过 15 行（P2 写进备注，不挡合并）。执行结果不超过 25 行。总控不把完整事件流拉进上下文。等待任务的具体操作见 `agent-hub-orchestrator` 第 4 步。
 5. **总控不做机械活，也不做普通返工**：总控只做规划、关键裁决、合并与清理，以及本机代跑检查（这是例外：不派给模型）。不亲自改代码，不搬运 diff、不 `git apply`、不代为提交。能提交的执行器自行提交；不能提交的由备用代跑执行器代为提交。返工按升级链走（安全类见铁律 2）。
-6. **额度保护**：按上面的额度优先级派发。总控的 Claude 不写代码，也不无边界漫游大仓库；其订阅额度不用于 `antigravity_claude` / `cursor_claude`。GPT 不承接普通编码、中高编码和普通审核。
+6. **额度保护**：按上面的额度优先级派发。总控的 Claude 不写代码，也不无边界漫游大仓库；其订阅额度不用于 `antigravity_claude`。GPT 不承接普通编码和中高编码；普通审核优先走 `antigravity_claude`，不可用时才用 `codex_sol`。
 
 ## 2. 阶段 1：计划
 
@@ -87,7 +85,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 ## 4. 阶段 3：审核
 
 - **审什么**：每次审核必须给出精确 SHA 或完整 diff（含新增未跟踪文件）；对空 diff 一律不得给 `PASS`。材料如何交给审核方见 `agent-hub-orchestrator` 第 5 步。
-- **谁来审**：按角色表。**核心模块**在 plan 里列明，默认包括：全局状态与持久化、事务回滚、鉴权与权限/沙箱、密钥、检索打分、外部模型流式调用。作者不是 Claude 时，先由 Claude（借用额度）审一轮，通过后由核心审核做最终把关，不降级；Claude 写的代码（含总控）不安排 Claude 第二意见。派发核心模块（含沙箱/权限/git/持久化）任务时，提示词必须附上 `templates/review-checklist.md` 的 Part S，核心审核按 Part S 逐条核对。普通代码在 Cursor↔Antigravity 互审之外，可按额度由 Claude（借用额度）审（谁审谁见角色表）。
+- **谁来审**：按角色表。**核心模块**在 plan 里列明，默认包括：全局状态与持久化、事务回滚、鉴权与权限/沙箱、密钥、检索打分、外部模型流式调用。作者不是 Claude 时，先由 Claude（借用额度）审一轮，通过后由核心审核做最终把关，不降级；Claude 写的代码（含总控）不安排 Claude 第二意见。派发核心模块（含沙箱/权限/git/持久化）任务时，提示词必须附上 `templates/review-checklist.md` 的 Part S，核心审核按 Part S 逐条核对。普通代码（Gemini 写）按角色表换家族审。
 - **代跑检查**：默认总控在本机终端对固定 SHA 执行，不派给模型；只读结尾几行。命令与备用代跑执行器的限制见 `agent-hub-orchestrator` 第 5 步。合并前跑哪些检查见第 8 节分层检查，不是每次都跑完整全量。
 - 审核按 `templates/review-checklist.md` Part A；大 PR 加 Part B。P0/P1 按升级链派发（见分工铁律 2）。`relation` 写法见 `agent-hub-orchestrator` 第 5 步。
 
@@ -112,11 +110,10 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 
 | 限制 | 固定做法 |
 | :--- | :--- |
-| 默认不开沙箱：Codex 用 `sandbox_mode: danger-full-access`，Cursor 用 `sandbox: disabled`（等价 `--force`），Antigravity 用 `os_sandbox: off`；执行器能跑 git、测试和装依赖 | 执行器自己跑测试并提交。总控仍在本机重跑一次，不信执行器自报。Hub 收尾若发现非本任务分支变化（`ref_integrity.status=changed`）会隔离工作区并设 `merge_blocked=true`，总控核对后才能合并（并行任务时多为误报）。关沙箱后 `read_only` 在 Antigravity 上不再有写保护，只读由提示词约束；Cursor 的 Mcp/WebFetch 禁用规则在 `--force` 下未验证 |
-| 若 `config.json` 重新打开沙箱（`sandbox_mode: workspace-write`、`sandbox: enabled`、`os_sandbox: seatbelt`），执行器可能不能联网、写不了 git 索引或 `/tmp` | 依赖在主仓库装一次，验证任务把 `node_modules` 等链接进工作区；无法提交时由 `antigravity_hydrogen` 代为提交，总控不代劳；依赖 `.git`、`.cursor` 目录的测试由总控本机跑 |
+| 默认不开沙箱：Codex 用 `sandbox_mode: danger-full-access`，Antigravity 用 `os_sandbox: off`；执行器能跑 git、测试和装依赖 | 执行器自己跑测试并提交。总控仍在本机重跑一次，不信执行器自报。Hub 收尾若发现非本任务分支变化（`ref_integrity.status=changed`）会隔离工作区并设 `merge_blocked=true`，总控核对后才能合并（并行任务时多为误报）。关沙箱后 `read_only` 在 Antigravity 上不再有写保护，只读由提示词约束 |
+| 若 `config.json` 重新打开沙箱（`sandbox_mode: workspace-write`、`os_sandbox: seatbelt`），执行器可能不能联网、写不了 git 索引或 `/tmp` | 依赖在主仓库装一次，验证任务把 `node_modules` 等链接进工作区；无法提交时由 `antigravity_hydrogen` 代为提交，总控不代劳；依赖 `.git` 目录的测试由总控本机跑 |
 | `antigravity` 和 `antigravity_hydrogen` 的 `read_only` 只检出 HEAD | 审核材料按第 4 节附上，不能靠工作区里的文件 |
-| `muse` 和 `grokbot` 仅支持 `delegate`，Hub 无法强制只读 | 在委托中明确允许的操作范围 |
-| `grokbot` 在云端运行，读不到本地仓库 | 只做外部资料调研（SDK 文档、版本与破坏性变更、报错检索、选型对比）。不改本地代码，也不审 Cursor 的代码 |
+| `muse` 仅支持 `delegate`，Hub 无法强制只读 | 在委托中明确允许的操作范围 |
 | Hub 的 `claude` 适配器不能跑终端 | 不派编码任务给该适配器，也不用总控的 Claude 订阅额度跑编码。升级链在 GPT 之后的编码档派给 `antigravity_claude`。总控不亲自改代码 |
 | 代跑结果要能对上被审的代码 | 必须对上该 SHA（`git rev-parse HEAD`），对不上就失败。默认总控本机跑，只读结尾几行，输出连同 SHA 归档。备用代跑执行器（`antigravity_hydrogen`）仅总控不在场时备用，其结果不能替代总控本机结果。具体命令见 `agent-hub-orchestrator` 第 5 步 |
 
@@ -157,8 +154,8 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
   ```
   fix: 入库时识别 GBK 编码
 
-  Executed-by: 普通编码 (grok_build)
-  Reviewed-by: 普通审核 (antigravity)
+  Executed-by: 普通编码 (antigravity_hydrogen)
+  Reviewed-by: 普通审核 (antigravity_claude)
   Task: T2.4
   ```
   统计命令：`git log --format='%(trailers:key=Executed-by,valueonly)' | sort | uniq -c`

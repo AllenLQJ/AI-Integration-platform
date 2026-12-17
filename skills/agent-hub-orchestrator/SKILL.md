@@ -1,9 +1,9 @@
 ---
 name: agent-hub-orchestrator
-description: Orchestrate multi-agent tasks across Codex, Claude Code, Muse, Grok Build, Grok Bot, and Antigravity using the AI-Integration-platform (HubGateway v1) MCP tools. Use when the user asks to dispatch tasks to local or remote agents, manage work items, switch executors, handle isolated Git worktree edits, pin review SHAs and run checks, run real-world acceptance with a browser executor, clean up merged Hub worktrees, recover unknown remote task states, or resume browser tasks after human intervention.
+description: Orchestrate multi-agent tasks across Codex, Claude Code, Muse, and Antigravity using the AI-Integration-platform (HubGateway v1) MCP tools. Use when the user asks to dispatch tasks to local or remote agents, manage work items, switch executors, handle isolated Git worktree edits, pin review SHAs and run checks, run real-world acceptance with a browser executor, clean up merged Hub worktrees, recover unknown remote task states, or resume browser tasks after human intervention.
 ---
 # Agent Hub Orchestrator
-Coordinate heterogeneous AI executors (Codex, Claude Code, Muse, Grok Build, Grok Bot, and Antigravity) through the HubGateway v1 MCP tools exposed by `local-agent-hub`.
+Coordinate heterogeneous AI executors (Codex, Claude Code, Muse, and Antigravity) through the HubGateway v1 MCP tools exposed by `local-agent-hub`.
 
 > **分工以 `plan-code-review-workflow` 的「角色表」为准**（`skills/plan-code-review-workflow/SKILL.md` 第 1 节）。本 skill 只讲怎么用 Hub 工具把各角色串起来，不重复写模型名；角色对应的执行器和模型以那张表和 Hub `config.json` 为准。
 
@@ -35,7 +35,7 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 - `text_only`: only on executors that advertise it (for example `claude`). `codex` and `antigravity` do not; use `read_only` for their reviews.
 - `read_only`: local-repo research, plan review, code review, diagnosis.
 - `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD. Dispatch order: `plan-code-review-workflow` §3.
-- `delegate`: browser backup (`muse`) or external research on `grokbot`. Limits: `plan-code-review-workflow` §6.
+- `delegate`: browser backup (`muse`) or external research on `antigravity_hydrogen`. Limits: `plan-code-review-workflow` §6.
 - Prompts reference `SPEC.md` and the single task in `docs/plan.md`, and state the allowed file scope.
 - Call `record_activity` at each stage change, escalation and review verdict. What this replaces in `docs/plan.md`: `plan-code-review-workflow` §9.
 
@@ -46,7 +46,7 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 
 ### 5. Pin the SHA, Run Checks, Review
 Every review and check run targets one exact commit. Review materials and the empty-diff rule: `plan-code-review-workflow` §4.
-- **Executors that commit themselves** (`grok_build`, `antigravity`, `codex` / `codex_sol`; sandboxes are off by default): they commit on `hub/<task_id>` and report the SHA. Verify that SHA against `get_result` and the branch tip. Executor limits: `plan-code-review-workflow` §6. The controller does not apply that diff by hand (分工铁律 5).
+- **Executors that commit themselves** (`antigravity`, `antigravity_hydrogen`, `codex` / `codex_sol`; sandboxes are off by default): they commit on `hub/<task_id>` and report the SHA. Verify that SHA against `get_result` and the branch tip. Executor limits: `plan-code-review-workflow` §6. The controller does not apply that diff by hand (分工铁律 5).
 - **Executors that truly cannot commit** (for example `codex` when a re-enabled sandbox cannot write the git index): `antigravity_hydrogen`, not the controller, creates `review/<task_id>` from main, applies the diff and untracked files from `get_result`, and commits. That is the commit proxy only, not the check run. Commit trailers: `plan-code-review-workflow` §9.
 - **Check run**: by default the controller runs this in its own local terminal and does not dispatch it to a model. From a detached checkout (`git checkout --detach <SHA>`) or a read-only checkout, `git rev-parse HEAD` must equal that SHA or the run fails; then typecheck / lint / test / build through local entry points (`npm run …`, `npm exec -- …`, `python -m …`). Read only the last few lines, and archive them with the SHA. This saves quota, does not end early, and the executor cannot forge the result. `antigravity_hydrogen` is only a backup when the controller is absent; its result cannot replace the controller's local result. Which suite to run: `plan-code-review-workflow` §8. Dependency install and linking if a sandbox is re-enabled and cannot reach the network: `plan-code-review-workflow` §6.
 - **Review**: `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, the reviewer from the role table, and `read_only` (or `text_only` where supported). `related_task_id` does not mount the implementation worktree, so the prompt must carry the §4 materials. `read_only` checkout limits: `plan-code-review-workflow` §6.
