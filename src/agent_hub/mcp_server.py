@@ -41,8 +41,8 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
     审核/返修还须 relation=review|rework 与同一工作项内的 related_task_id。
-    Claude: text_only/read_only/edit_worktree；Codex、grok_build: read_only/edit_worktree。
-    Muse、Grok Bot 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
+    Claude: text_only/read_only/edit_worktree；Codex: read_only/edit_worktree；Antigravity: read_only/edit_worktree/delegate。
+    Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
     permissions 返回限制执行方及允许写入等信息。
     acceptance.review={agent:执行器名称, timeout_seconds?} 显式开启 content_review 自动审核，审核端须支持 text_only 且不能自审核。

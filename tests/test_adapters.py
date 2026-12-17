@@ -105,7 +105,6 @@ class AdapterTests(unittest.TestCase):
             cfg.write_text(json.dumps({'agents': {
                 'codex': {'executable': 'codex'},
                 'codex_full': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'danger-full-access'},
-                'grok_build': {'executable': 'cursor-agent'},
                 'antigravity': {'executable': 'agy'},
             }}), encoding='utf-8')
             loaded = load_adapters(td)
@@ -113,7 +112,6 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(loaded['codex'].readonly_sandbox, 'enabled')
             self.assertEqual(loaded['codex_full'].sandbox_mode, 'danger-full-access')
             self.assertEqual(loaded['codex_full'].readonly_sandbox, 'enabled')
-            self.assertEqual(loaded['grok_build'].sandbox, 'enabled')
             self.assertEqual(loaded['antigravity'].os_sandbox, 'seatbelt')
 
             for bad_agents in (
@@ -223,34 +221,25 @@ class AdapterTests(unittest.TestCase):
             cases = [
                 ({'sandbox_mode': 'danger-full-access', 'agents': {'codex': {'executable': 'codex'}}},
                  'sandbox_mode', 'codex'),
-                ({'sandbox': 'disabled', 'agents': {'grok_build': {'executable': 'cursor-agent'}}},
-                 'sandbox', 'grok_build'),
                 ({'os_sandbox': 'off', 'agents': {'antigravity': {'executable': 'agy'}}},
                  'os_sandbox', 'antigravity'),
-                ({'agents': {'grok_build': {'executable': 'cursor-agent', 'sandbox_mode': 'danger-full-access'}}},
-                 'sandbox_mode', 'codex'),
-                ({'agents': {'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent',
-                                               'sandbox_mode': 'danger-full-access'}}},
-                 'sandbox_mode', 'codex'),
-                ({'agents': {'codex': {'executable': 'codex', 'sandbox': 'disabled'}}},
-                 'sandbox', 'grok_build'),
-                ({'agents': {'codex_full': {'kind': 'codex', 'executable': 'codex', 'sandbox': 'disabled'}}},
-                 'sandbox', 'grok_build'),
-                ({'agents': {'cmd_tool': {'kind': 'command', 'args': ['-c', 'print(1)'], 'sandbox': 'disabled'}}},
-                 'sandbox', 'grok_build'),
+                ({'agents': {'codex': {'executable': 'codex', 'os_sandbox': 'off'}}},
+                 'os_sandbox', 'antigravity'),
+                ({'agents': {'codex_full': {'kind': 'codex', 'executable': 'codex', 'os_sandbox': 'off'}}},
+                 'os_sandbox', 'antigravity'),
+                ({'agents': {'cmd_tool': {'kind': 'command', 'args': ['-c', 'print(1)'], 'os_sandbox': 'off'}}},
+                 'os_sandbox', 'antigravity'),
                 ({'agents': {'cmd_tool': {'kind': 'command', 'args': ['-c', 'print(1)'],
                                           'sandbox_mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
-                ({'agents': {'plug_tool': {'kind': 'plugin', 'plugin': 'echo', 'sandbox': 'disabled'}}},
-                 'sandbox', 'grok_build'),
+                ({'agents': {'plug_tool': {'kind': 'plugin', 'plugin': 'echo', 'os_sandbox': 'off'}}},
+                 'os_sandbox', 'antigravity'),
                 ({'agents': {'plug_tool': {'kind': 'plugin', 'plugin': 'echo',
                                            'sandbox_mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
                 ({'agents': {'claude': {'executable': 'claude', 'sandbox_mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
                 ({'readonly_sandbox': 'disabled', 'agents': {'codex': {'executable': 'codex'}}},
-                 'readonly_sandbox', 'codex'),
-                ({'agents': {'grok_build': {'executable': 'cursor-agent', 'readonly_sandbox': 'disabled'}}},
                  'readonly_sandbox', 'codex'),
                 ({'agents': {'antigravity': {'executable': 'agy', 'readonly_sandbox': 'enabled'}}},
                  'readonly_sandbox', 'codex'),
@@ -268,8 +257,6 @@ class AdapterTests(unittest.TestCase):
                 'codex': {'executable': 'codex', 'sandbox_mode': 'danger-full-access',
                           'readonly_sandbox': 'disabled'},
                 'codex_ws': {'kind': 'codex', 'executable': 'codex', 'sandbox_mode': 'workspace-write'},
-                'grok_build': {'executable': 'cursor-agent', 'sandbox': 'disabled'},
-                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent', 'sandbox': 'enabled'},
                 'antigravity': {'executable': 'agy', 'os_sandbox': 'off'},
             }}), encoding='utf-8')
             loaded = load_adapters(td)
@@ -277,8 +264,6 @@ class AdapterTests(unittest.TestCase):
             self.assertEqual(loaded['codex'].readonly_sandbox, 'disabled')
             self.assertEqual(loaded['codex_ws'].sandbox_mode, 'workspace-write')
             self.assertEqual(loaded['codex_ws'].readonly_sandbox, 'enabled')
-            self.assertEqual(loaded['grok_build'].sandbox, 'disabled')
-            self.assertEqual(loaded['cursor_claude'].sandbox, 'enabled')
             self.assertEqual(loaded['antigravity'].os_sandbox, 'off')
 
     def test_sandbox_key_case_variants_and_disabled_instances(self):
@@ -288,16 +273,12 @@ class AdapterTests(unittest.TestCase):
             case_variants = [
                 ({'Sandbox_Mode': 'danger-full-access', 'agents': {'codex': {'executable': 'codex'}}},
                  'sandbox_mode', 'codex'),
-                ({'SANDBOX': 'disabled', 'agents': {'grok_build': {'executable': 'cursor-agent'}}},
-                 'sandbox', 'grok_build'),
                 ({'Os_Sandbox': 'off', 'agents': {'antigravity': {'executable': 'agy'}}},
                  'os_sandbox', 'antigravity'),
                 ({'agents': {'codex': {'executable': 'codex', 'Sandbox_Mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
                 ({'agents': {'codex': {'executable': 'codex', 'Readonly_Sandbox': 'disabled'}}},
                  'readonly_sandbox', 'codex'),
-                ({'agents': {'grok_build': {'executable': 'cursor-agent', 'SANDBOX': 'disabled'}}},
-                 'sandbox', 'grok_build'),
                 ({'agents': {'antigravity': {'executable': 'agy', 'Os_Sandbox': 'off'}}},
                  'os_sandbox', 'antigravity'),
                 ({'agents': {'claude': {'executable': 'claude', 'enabled': False,
@@ -307,8 +288,8 @@ class AdapterTests(unittest.TestCase):
                                        'Sandbox_Mode': 'danger-full-access'}}},
                  'sandbox_mode', 'codex'),
                 ({'agents': {'codex_sol': {'kind': 'codex', 'executable': 'codex', 'enabled': False,
-                                           'sandbox': 'disabled'}}},
-                 'sandbox', 'grok_build'),
+                                           'os_sandbox': 'off'}}},
+                 'os_sandbox', 'antigravity'),
             ]
             for payload, canonical, owner in case_variants:
                 cfg.write_text(json.dumps(payload), encoding='utf-8')
@@ -323,8 +304,8 @@ class AdapterTests(unittest.TestCase):
                 'claude': {'executable': 'claude', 'enabled': False},
                 'codex_sol': {'kind': 'codex', 'executable': 'codex', 'enabled': False,
                               'sandbox_mode': 'danger-full-access'},
-                'cursor_claude': {'kind': 'grok_build', 'executable': 'cursor-agent', 'enabled': False,
-                                  'sandbox': 'enabled'},
+                'antigravity_claude': {'kind': 'antigravity', 'executable': 'agy', 'enabled': False,
+                                       'os_sandbox': 'off'},
             }}), encoding='utf-8')
             self.assertEqual(load_adapters(td), {})
 

@@ -41,9 +41,9 @@ uv pip install --python .venv/bin/python -e .
 .venv/bin/python -m agent_hub mcp
 ```
 
-在 `~/.agent-hub/config.json` 填写自己的 Codex、Claude 和 Muse 连接器可执行文件绝对路径。CLI 类执行器（codex / claude / grok_build）的 `executable` 也可写成会随升级变化的形式：支持环境变量与 `~`（如 `%LOCALAPPDATA%`）、通配符（匹配多个时取修改时间最新的文件，如 Windows Codex 桌面版 `%LOCALAPPDATA%/OpenAI/Codex/bin/*/codex.exe`，可避免更新后哈希目录变化找不到），以及仅写命令名（按 PATH 查找）；每次检测和启动任务时重新解析，原绝对路径写法不变；`status` 会同时显示 `resolved_executable`。Muse、Remote 不走该解析逻辑，仍需填写绝对路径（或其自身约定的写法）。Muse 使用独立 Python 环境运行 `-m muse_mcp`，先按 [连接器补丁说明](vendor/muse-mcp/README.md) 安装，再验证认证。MCP 注册的 command 使用本机 `.venv/bin/python` 绝对路径，args 为 `["-m", "agent_hub", "mcp"]`。CLI 登录、Cookie 和模型密钥保留在各执行器的私有用户配置中。
+在 `~/.agent-hub/config.json` 填写自己的 Codex、Claude、Antigravity 与 Muse 桥接配置。CLI 类执行器（codex / claude / antigravity）的 `executable` 也可写成会随升级变化的形式：支持环境变量与 `~`（如 `%LOCALAPPDATA%`）、通配符（匹配多个时取修改时间最新的文件，如 Windows Codex 桌面版 `%LOCALAPPDATA%/OpenAI/Codex/bin/*/codex.exe`，可避免更新后哈希目录变化找不到），以及仅写命令名（按 PATH 查找）；每次检测和启动任务时重新解析，原绝对路径写法不变；`status` 会同时显示 `resolved_executable`。Muse、Remote 不走该解析逻辑：Muse 通过 HTTP 连接单点托管的 **Muse Gadget Link bridge**（配置 `bridge_url` 与 `token_file`，仅出站 `register_device=False`，参见 `config.example.json`）。MCP 注册的 command 使用本机 `.venv/bin/python` 绝对路径，args 为 `["-m", "agent_hub", "mcp"]`。CLI 登录、设备令牌与模型密钥保留在各执行器的私有用户配置中。
 
-可选的[跨目录诊断工具](docs/portable-helpers.md)支持显式指定 Muse Python 环境并继承代理配置；Windows 认证脚本提供仅检查本机命令的 `-CheckOnly` 模式。
+可选的[跨目录诊断工具](docs/portable-helpers.md)提供按需运行的 CLI 实机探针。
 
 ## Windows 安装
 
@@ -56,8 +56,6 @@ uv pip install --python .venv/bin/python -e .
 ```
 
 在 `%USERPROFILE%\.agent-hub\config.json` 配置实际路径，参见 `config.example.json`。代理按实际环境填写，127.0.0.1:PORT 是网络代理，Claude 的 CCR 3456 保留在 Claude 自己的配置中。无需把 Cookie 或模型密钥写进 Hub 配置。
-
-Grok Build 可通过原生 Node 的 `executable` 与入口脚本 `args` 启动，并用 `credentials_file` 引用 BDK 的既有私有凭据；`sandbox` 默认 enabled，本轮经用户明确批准仅 Windows CLI 使用 disabled 权限白名单模式，不提供 OS 沙箱。
 
 调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"grokbot":1}}`。各额度允许 1–32 的整数。修改后在没有在途任务时停止后台，下次调用自动加载新配置。同一实际工作区始终串行。
 
@@ -200,17 +198,11 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 ## 执行器限制
 
-- Grok Build：read_only 使用 ask（禁止写入与 Shell）；edit_worktree 在 sandbox="enabled" 时放行工作区文件工具与 Seatbelt 沙箱内工作区 Shell，支持原生 resume。Hub 不额外放行目录；Cursor 内置沙箱允许任务 git commit，但拦截工作区外写入及 .git 的 config、hooks、info（git 对象、含其他分支在内的分支引用及 .git/worktrees/<name> 元数据仍可写，合并前须核对提交 SHA；仓库启用 extensions.worktreeConfig 时仍禁止 Shell）；sandbox="disabled" 仍禁止 Shell。执行配置独立于总控 MCP，拒绝项目级 MCP/hooks/权限配置；禁止 MCP/WebFetch，不使用 --force/--yolo。已完成本机文件、沙箱内 Shell、续接、取消及超时探针，未独立审计完整跨平台 OS 沙箱。也可使用 `"kind": "grok_build"` 配置命名实例（如 `cursor_claude`），字段与 `grok_build` 相同（`executable`、`env`、`args`、`credentials_file`、`sandbox`），模型写在 `args`（例如 `["--model", "claude-opus-5-5-medium"]`）。
-- Grok Bot：delegate，通过 Cursor BDK 公布的 session API 接收并回收任务；使用专用 Bot，cwd 不自动同步。续接、远端取消、期限中断和正常后台退出已实测；只有 interrupt 后独立确认回合停止，或本任务已自然完成并确认 idle，才报告 `remote_cancelled=true`，已发生操作不回滚。不确定派发或停止保留跨数据目录的私有锁，先人工核对再续发。
-
-- Codex：read_only 使用自身 read-only 沙箱；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。内置 `codex` 默认使用 Astra。在 `config.json` 设置 `agents.codex.model` 即可通过 `-m <model>` 覆盖默认值，重启后台后用 `list_agents` 核对，也可使用 `"kind": "codex"` 配置多模型命名实例（如 `codex_sol`）。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
+- Antigravity：支持 `read_only`、`edit_worktree` 与 `delegate`；多模型命名实例（`antigravity`、`antigravity_hydrogen`、`antigravity_claude`）通过 `config.json` 的 `model` 字段绑定规范模型 ID（如 `gemini-4-neon-medium`、`gemini-4-hydrogen-medium`、`claude-opus-5-5-medium`），可按需配置 `os_sandbox`。
+- Codex：read_only 使用自身 read-only 沙箱（在 `danger-full-access` 下可显式设 `readonly_sandbox="disabled"`）；edit_worktree 使用 workspace-write；不加载用户 MCP 配置。内置 `codex` 默认使用 Astra。在 `config.json` 设置 `agents.codex.model` 即可通过 `-m <model>` 覆盖默认值，重启后台后用 `list_agents` 核对，也可使用 `"kind": "codex"` 配置多模型命名实例（如 `codex_sol`）。Windows 默认使用已在本机探针通过的 MXC（Codex 0.162.0）；其他设备可明确配置 windows_sandbox，不能通过关闭沙箱解决权限问题。
 - Claude：已验证 Windows CCR/apiKeyHelper 和 Mac DeepSeek Anthropic 兼容 API 配置；Claude 订阅认证尚未验收。text_only 禁用所有工具，适合提供上下文后的文本分析；read_only 仅开放 Read/Glob/Grep；edit_worktree 仅 Read/Glob/Grep/Edit/Write，第一版不允许运行命令。safe-mode 禁用自定义技能/插件，严格空 MCP 配置防止递归。
-- Muse：使用 delegate 委托模式，Hub 不强制只读，可能调用云端及已连接 Mac 的写入工具；操作由 Muse/客户端权限与审批决定。文本调研，每个初始任务独立会话。结果采用会话、消息序号与最终回答标记关联；不宣称远端工作流已完成。取消/超时会尝试中断原 Muse 会话，并独立核验停止状态；以结果中的 `remote_cancelled` 为准，未确认时远端仍可能继续。发送状态不确定时不自动重发。
-  正文链接与后续 external_link 附件均汇入 source_urls；两次稳定轮询后返回。该列表保留 Muse 返回的来源，不等于 Hub 已核实网页内容。
-  MCP 内层 `ok=false` 作为失败处理并保留上游错误码。仅历史读取遇到临时网关、超时或 VM 不可用时最多尝试三次，间隔为 1、2 秒；受任务期限和取消约束，并记录 retry 事件。认证失败和异常响应格式不重试。会话创建和任务发送不自动重试，避免重复会话或重复执行。
-  completion_evidence 保留最终回复的 reply_to_message_id（可能为空）；非空字段不会排除已完成且带本任务标记的回复。读取失败耗尽后保留远端状态不确定，不将其视为远端已停止。
-  Muse 发送使用 fire_and_forget，只取得派发确认；回复由 Hub 的历史轮询统一回收，不在发送工具内重复等待回复。
-  Hub 专用 Muse 子进程启用 `MUSE_MCP_REUSE_GATEWAY=1`，配套 muse-mcp 支持在锁保护下复用连接，减少重复 HTTPS 认证；连接异常会丢弃缓存，不重放业务操作。普通 Muse 工具默认仍使用独立连接。配套兼容性补丁和基线安装步骤见 [vendor/muse-mcp/README.md](vendor/muse-mcp/README.md)，部署时需应用补丁并配置自己的认证与 Python 路径。
+- Muse：通过单点托管的 **Muse Gadget Link bridge**（`bridge_url` + `token_file`，仅出站 `register_device=False`）运行 `delegate` 与 `continue`，Hub 不强制只读；操作由 Muse/客户端权限与审批决定。初始任务自动使用独立 UUID 旁聊，续接复用 `session_id` 并基于历史序号隔离上文；结果通过会话、序号、最终标记与两次稳定轮询确认，并支持 `muse_wait.py` 人工等待与 `resume_task` 恢复。因 Gadget 凭据不支持 `/api/chat/cancel`，`remote_cancel=false`（取消仅停本地等待，远端可能继续执行）；发送不确定（`DELIVERY_UNKNOWN`）绝不自动重发。
+- *(2026-12-17 已移除旧 Cookie 版 `muse-mcp`、Cursor / `grok_build` 与 `grokbot` 适配器代码；历史任务记录在看板与 Token 统计中仍保持只读兼容。)*
 - 后台重启：running/cancelling 标 interrupted，不按旧 PID 杀进程，也不自动重跑。无法确认旧执行已停止的工作区隔离，拒绝直接续接；同工作区此前已排队的任务也转 interrupted，其他工作区 queued 继续。需人工核对，在新工作区提交。正常终态使用已保存的 session_id 续接。Mac 上强制杀死后台不保证旧执行器停止。
 - 已记录的 Mac 实机验收未覆盖严格的睡眠期间到期后恢复处理、DeepSeek Harness、Claude 订阅模式，以及 Muse 底层浏览器动作独立审计、数小时持续稳定性、真实登录自然过期后的恢复。Muse 原会话远端取消和 SSH 跨机器调度已实现；2026-10-11 当时真实双机 SSH 尚未验收，2026-10-13 的跨网络实机见「额外说明」。Mac 不使用 Windows lock 文件：创建环境后 `pip install -e .`，按本机路径配置。
 

@@ -6,10 +6,9 @@
       "codex_sol": 5,
       "claude": 5,
       "muse": 5,
-      "grok_build": 5,
-      "grokbot": 5,
       "antigravity": 5,
-      "antigravity_hydrogen": 5
+      "antigravity_hydrogen": 5,
+      "antigravity_claude": 2
     }
   },
   "verification": {
@@ -78,27 +77,6 @@
         "{request_file}"
       ]
     },
-    "grok_build": {
-      "enabled": false,
-      "executable": "cursor-agent",
-      "sandbox": "enabled"
-    },
-    "cursor_claude": {
-      "enabled": false,
-      "kind": "grok_build",
-      "executable": "cursor-agent",
-      "args": [
-        "--model",
-        "claude-opus-5-5-medium"
-      ],
-      "sandbox": "enabled"
-    },
-    "grokbot": {
-      "enabled": false,
-      "bot_name": "Agent Hub Worker",
-      "session_id": "YOUR_VERIFIED_EXISTING_SESSION_ID",
-      "credentials_file": "/Users/your-name/.config/agent-serve/credentials.json"
-    },
     "muse": {
       "enabled": false,
       "bridge_url": "http://127.0.0.1:7898",
@@ -107,7 +85,7 @@
     "antigravity": {
       "enabled": true,
       "executable": "agy",
-      "model": "Gemini 4 Neon (Medium)",
+      "model": "gemini-4-neon-medium",
       "os_sandbox": "seatbelt",
       "args": []
     },
@@ -115,7 +93,15 @@
       "enabled": true,
       "kind": "antigravity",
       "executable": "agy",
-      "model": "Gemini 4 Hydrogen (Medium)",
+      "model": "gemini-4-hydrogen-medium",
+      "os_sandbox": "seatbelt",
+      "args": []
+    },
+    "antigravity_claude": {
+      "enabled": true,
+      "kind": "antigravity",
+      "executable": "agy",
+      "model": "claude-opus-5-5-medium",
       "os_sandbox": "seatbelt",
       "args": []
     }

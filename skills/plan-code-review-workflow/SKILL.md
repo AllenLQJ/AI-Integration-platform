@@ -29,7 +29,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 | **本地代码库调研** | 读本地仓库与旧代码，写入 `docs/research-context.md` 的代码库部分 | Gemini Neon | `antigravity`，`read_only` |
 | **外部资料调研** | SDK 文档、版本与破坏性变更、报错检索、选型对比 | Gemini Hydrogen | `antigravity_hydrogen`，`delegate`（联网检索能力待实测；Grok Bot 已停用） |
 | **设计审核** | 审 `SPEC.md` 与 `docs/plan.md` | GPT Astra | `codex`，`read_only`，`relation=review` |
-| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动。可在工作区跑命令、跑测试并自行 `git commit`（默认不开沙箱，见第 6 节） | Gemini Hydrogen（Hub `config.json` 里 `antigravity_hydrogen` 通过 `args` 的 `--model` 固定模型） | `antigravity_hydrogen`，`edit_worktree` |
+| **普通编码** | 普通页面、补测试、修 P2、文案与无障碍、单文件极小改动。可在工作区跑命令、跑测试并自行 `git commit`（默认不开沙箱，见第 6 节） | Gemini Hydrogen（Hub `config.json` 里 `antigravity_hydrogen` 通过 `model` 固定模型） | `antigravity_hydrogen`，`edit_worktree` |
 | **中高编码** | 复杂逻辑、状态机、跨模块联调，以及安全类以外的返工。中高任务从这里起步 | Gemini Neon | `antigravity`，`edit_worktree` |
 | **普通审核** | 审 Antigravity（Hydrogen / Neon，Gemini 家族）写的普通代码，必须换家族，Hydrogen 与 Neon 互不审 | Claude Opus Medium（借用额度，优先）；备用 GPT Sol | `antigravity_claude`，`read_only`，`relation=review`；备用 `codex_sol` |
 | **Claude（借用额度）** | 审 Antigravity（Gemini）写的普通代码。核心模块的第二意见（作者不是 Claude 时）。安全类返工（沙箱、权限、git 内部机制、持久化）直接交给这里，不必先过 Neon。升级链在 GPT 之后的编码档。总控可判断沙箱/权限/git/持久化类任务直接从这里起步。不得审 Claude 写的代码（含总控）。不使用总控的 Claude 订阅额度 | Claude Opus Medium | `antigravity_claude`（antigravity，用 Antigravity 额度） |
@@ -49,7 +49,7 @@ description: Enforce a quota-aware Plan → Code → Review → Real-world Accep
 - **GPT 第二珍贵**：只做重要审核（设计审核、核心审核的最终把关）和升级档编码。Astra 仍是核心审核的最终把关，不降级。
 - **Antigravity 额度多**：普通编码（Hydrogen）、中高编码（Neon）、安全类以外的返工、本地代码库调研、外部资料调研（Hydrogen）和首轮实测，能派就派。
 - 两个 Antigravity Pro 账号由用户手动切换，本 skill 不管。
-- `submit_task` 无 `model` 参数。模型由 Hub 的 `config.json` 按执行器静态绑定。`antigravity_hydrogen` 与 `pa_neon` 通过 `args` 的 `--model` 固定模型。
+- `submit_task` 无 `model` 参数。模型由 Hub 的 `config.json` 按执行器静态绑定（`antigravity`、`antigravity_hydrogen`、`antigravity_claude` 均通过 `model` 字段固定规范模型 ID）。
 
 ### 无 Claude 时的替补分工
 

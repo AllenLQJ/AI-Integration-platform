@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 from agent_hub import prune
 from agent_hub.adapters.antigravity import Antigravity
-from agent_hub.adapters.grok_build import GrokBuild
 from agent_hub.models import HubError
 from agent_hub.service import Service
 from agent_hub.store import Store
@@ -388,12 +387,6 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertFalse(hook_marker.exists(), 'Antigravity worktree add/remove must disable hooks')
         self.assertFalse(filter_marker.exists(), 'Antigravity worktree add must disable filters')
         self.assertFalse(fsmon_marker.exists(), 'Antigravity worktree add/remove must disable fsmonitor')
-
-        with patch.dict(os.environ, {'GIT_CONFIG_PARAMETERS': "'extensions.worktreeConfig=true'"}):
-            self.assertFalse(GrokBuild._worktree_config_enabled(self.repo))
-        git(self.repo, 'config', 'extensions.worktreeConfig', 'true')
-        self.assertTrue(GrokBuild._worktree_config_enabled(self.repo))
-        self.assertFalse(fsmon_marker.exists(), 'GrokBuild git config must disable fsmonitor')
 
     def test_uncertain_stop_quarantines_without_reading_workspace_or_running_git(self):
         class _UncertainAdapter:

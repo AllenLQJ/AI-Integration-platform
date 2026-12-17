@@ -5,8 +5,6 @@ from .adapters.codex import Codex
 from .adapters.antigravity import Antigravity
 from .adapters.claude import Claude
 from .adapters.muse import Muse
-from .adapters.grok_build import GrokBuild
-from .adapters.grokbot import GrokBot
 from .adapters.remote import Remote
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_WORKSPACE_ISOLATION,
                      WORKSPACE_ISOLATIONS, HubError)
@@ -27,8 +25,6 @@ def scheduler_options(root):
             not isinstance(per_agent, dict) or
             any(type(v) is not int or not 1 <= v <= 32 for v in per_agent.values())):
         raise HubError('INVALID_CONFIG', '并发额度必须为 1–32 的整数')
-    if 'cursor_cli' in per_agent:
-        per_agent.setdefault('grok_build', per_agent.pop('cursor_cli'))
     return {'concurrency': global_limit, 'per_agent_concurrency': per_agent}
 
 
@@ -92,14 +88,13 @@ def private_dir(root):
 _SANDBOX_KEY_OWNERS = {
     'sandbox_mode': 'codex',
     'readonly_sandbox': 'codex',
-    'sandbox': 'grok_build',
     'os_sandbox': 'antigravity',
 }
 
 
 def _sandbox_agent_type(name, item):
     kind = item.get('kind')
-    if kind in {'plugin', 'command', 'codex', 'antigravity', 'grok_build', 'muse', 'remote'}:
+    if kind in {'plugin', 'command', 'codex', 'antigravity', 'muse', 'remote'}:
         return kind
     if kind is None:
         return name
@@ -147,9 +142,6 @@ def adapters(root):
     legacy_ide = items.get('cursor')
     if isinstance(legacy_ide, dict) and legacy_ide.get('kind') == 'ide':
         items.pop('cursor')
-    legacy_cli = items.pop('cursor_cli', None)
-    if legacy_cli is not None:
-        items.setdefault('grok_build', legacy_cli)
     result = {}
     for name, item in items.items():
         if not isinstance(item, dict) or type(item.get('enabled', True)) is not bool:
@@ -197,14 +189,6 @@ def adapters(root):
                 session_id=item.get('session_id'),
                 poll_interval=item.get('poll_interval', 1.0),
             )
-        elif kind == 'grok_build' or (name == 'grok_build' and kind is None):
-            if name != 'grok_build':
-                validate_instance_name(name)
-                executable = item.get('executable')
-                if not isinstance(executable, str) or not executable.strip():
-                    raise HubError('INVALID_CONFIG', 'Grok Build executable 必须为非空字符串')
-                result[name] = GrokBuild(executable, item.get('env'), item.get('args'), item.get('credentials_file'),
-                                         item.get('sandbox', 'enabled'), name)
         elif kind not in {None, 'remote'} or name not in BUILTIN_NAMES and kind != 'remote':
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if kind == 'remote' and item.get('enabled', True):
@@ -212,21 +196,14 @@ def adapters(root):
             result[name] = Remote(item['ssh_host'], item['python'], item['data_dir'],
                                   item['agent'], item['cwd'], item['mode'],
                                   platform=platform, shell=item.get('shell'))
-    for name, cls in [('codex', Codex), ('claude', Claude),
-                      ('grok_build', GrokBuild), ('grokbot', GrokBot)]:
+    for name, cls in [('codex', Codex), ('claude', Claude)]:
         item = items.get(name)
         if item and item.get('enabled', True) and item.get('kind') not in {'remote', 'plugin', 'command', 'codex'}:
-            if name == 'grokbot':
-                result[name] = cls(item['bot_name'], item.get('credentials_file'),
-                                   item.get('state_file'), item.get('env'), item.get('session_id'))
-            elif name == 'codex':
+            if name == 'codex':
                 result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'),
                                    item.get('model'), item.get('reasoning_effort'),
                                    item.get('sandbox_mode', 'workspace-write'),
                                    item.get('readonly_sandbox', 'enabled'))
-            elif name == 'grok_build':
-                result[name] = cls(item['executable'], item.get('env'), item.get('args'), item.get('credentials_file'),
-                                   item.get('sandbox', 'enabled'), name)
             else: result[name] = cls(item['executable'], item.get('env'))
     for name, adapter in result.items():
         adapter.isolation = resolve_agent_isolation(name, items[name], adapter)

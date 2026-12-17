@@ -9,8 +9,6 @@ from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.adapters.claude import Claude
 from agent_hub.adapters.codex import Codex
 from agent_hub.adapters.command import Command
-from agent_hub.adapters.grok_build import GrokBuild
-from agent_hub.adapters.grokbot import GrokBot
 from agent_hub.adapters.muse import Muse
 from agent_hub.adapters.remote import Remote
 from agent_hub.config import adapters, resolve_agent_isolation
@@ -39,7 +37,7 @@ class IsolationConfigTests(unittest.TestCase):
     def test_adapter_default_and_supported_isolation_declarations(self):
         self.assertEqual(Command.default_isolation, 'worktree')
         self.assertEqual(tuple(Command.supported_isolation), ('worktree', 'clone'))
-        for cls in (Codex, Claude, GrokBuild, Antigravity, Remote, Muse, GrokBot):
+        for cls in (Codex, Claude, Antigravity, Remote, Muse):
             self.assertEqual(cls.default_isolation, 'worktree')
             self.assertEqual(tuple(cls.supported_isolation), ('worktree',))
 
@@ -48,7 +46,6 @@ class IsolationConfigTests(unittest.TestCase):
             'agents': {
                 'codex': {'executable': sys.executable},
                 'claude': {'executable': sys.executable},
-                'grok_build': {'executable': sys.executable},
                 'antigravity': {'executable': sys.executable},
                 'cmd_tool': {'kind': 'command', 'args': ['-c', 'print("ok")'], 'modes': ['edit_worktree']},
                 'win_box': {
@@ -59,7 +56,7 @@ class IsolationConfigTests(unittest.TestCase):
             }
         })
         loaded = adapters(self.root)
-        for name in ('codex', 'claude', 'grok_build', 'antigravity', 'cmd_tool', 'win_box'):
+        for name in ('codex', 'claude', 'antigravity', 'cmd_tool', 'win_box'):
             self.assertEqual(loaded[name].isolation, 'worktree')
 
     def test_explicit_worktree_accepted_including_command_adapter(self):
@@ -77,7 +74,7 @@ class IsolationConfigTests(unittest.TestCase):
         self.assertEqual(loaded['cmd_tool'].isolation, 'worktree')
 
     def test_clone_rejected_for_cli_adapters_until_t5(self):
-        for name in ('codex', 'claude', 'grok_build', 'antigravity'):
+        for name in ('codex', 'claude', 'antigravity'):
             with self.subTest(agent=name):
                 _write_config(self.root, {
                     'agents': {name: {'executable': sys.executable, 'isolation': 'clone'}},

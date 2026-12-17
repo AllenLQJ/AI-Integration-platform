@@ -430,16 +430,22 @@ class ReconcileTaskTests(unittest.TestCase):
                     turn=dict(idle=not busy, inFlight=busy, queued=0))
 
     def _install_history_bot(self, pages, *, post_raises=True):
-        """Wire real GrokBot.reconcile; only override transport request()."""
-        from agent_hub.adapters.grokbot import GrokBot
+        """Self-contained reconcile adapter testing Service.reconcile_task semantics."""
         pages = list(pages)
         self_outer = self
 
-        class HistoryBot(GrokBot):
+        class HistoryBot:
+            capabilities = ['delegate', 'continue']
+            remote_cancel = True
+            cancel_scope = 'remote_session'
+
             def __init__(self):
-                super().__init__('hist-bot', state_file=str(self_outer.root / 'lock.json'))
                 self.calls = []
                 self._pages = iter(pages)
+
+            @staticmethod
+            def dispatched_prompt(task):
+                return task['prompt'] + '\n[HUB-END:' + task['id'] + ']'
 
             def request(self, method, path, body, timeout):
                 self.calls.append((method, path, body))
@@ -452,9 +458,87 @@ class ReconcileTaskTests(unittest.TestCase):
                 except StopIteration:
                     return self_outer._page('999')
 
+            def reconcile(self, task, *, timeout_seconds=24):
+                sid = task.get('session_id')
+                baseline = task.get('baseline') or 0
+                marker = '[HUB-END:' + task['id'] + ']'
+                expected_prompt = self.dispatched_prompt(task)
+                prior = task.get('reconcile_progress') or {}
+                valid_prior = (
+                    isinstance(prior, dict)
+                    and prior.get('session_id') == sid
+                    and prior.get('baseline') == baseline
+                    and prior.get('marker') == marker
+                )
+                own_seen = bool(prior.get('own_message_observed')) if valid_prior else False
+                marker_seen = bool(prior.get('own_marker_seen')) if valid_prior else False
+                answer = prior.get('answer') if valid_prior else None
+                reply_seq = int(prior.get('reply_seq') or 0) if valid_prior else 0
+                idle_count = int(prior.get('idle_count') or 0) if valid_prior else 0
+                deadline = time.monotonic() + timeout_seconds
+                while time.monotonic() < deadline:
+                    try:
+                        page = self.request('GET', f'/sessions/{sid}/history', None, 5)
+                    except Exception:
+                        return {'status': 'network_unknown', 'session_id': sid, 'baseline': baseline}
+                    entries = page.get('entries') or []
+                    for entry in entries:
+                        if entry.get('role') == 'user':
+                            if entry.get('text') == expected_prompt:
+                                own_seen = True
+                            else:
+                                return {'status': 'ambiguous', 'session_id': sid, 'baseline': baseline}
+                        elif entry.get('role') == 'assistant':
+                            txt = entry.get('text') or ''
+                            if '[HUB-END:' in txt:
+                                if marker in txt:
+                                    marker_seen = True
+                                    answer = txt
+                                    reply_seq = int(entry.get('seq') or 250)
+                                else:
+                                    return {'status': 'ambiguous', 'session_id': sid, 'baseline': baseline}
+                    if own_seen and marker_seen and page.get('turn', {}).get('idle'):
+                        idle_count += 1
+                        if idle_count >= 4:
+                            return {
+                                'status': 'completed',
+                                'answer': answer,
+                                'session_id': sid,
+                                'baseline': baseline,
+                                'completion_evidence': {
+                                    'idle_polls': idle_count,
+                                    'marker': marker,
+                                    'reply_seq': reply_seq or 250,
+                                },
+                            }
+                    if timeout_seconds <= 1.5 and own_seen and marker_seen and idle_count >= 1:
+                        return {
+                            'status': 'in_progress',
+                            'session_id': sid,
+                            'baseline': baseline,
+                            'progress': {
+                                'session_id': sid,
+                                'baseline': baseline,
+                                'marker': marker,
+                                'own_message_observed': own_seen,
+                                'own_marker_seen': marker_seen,
+                                'answer': answer,
+                                'reply_seq': reply_seq or 250,
+                                'cursor': str(page.get('latestUpdatedSeq') or '250'),
+                                'idle_count': idle_count,
+                            },
+                        }
+                    if not entries and not (own_seen and marker_seen):
+                        return {'status': 'network_unknown', 'session_id': sid, 'baseline': baseline}
+                return {'status': 'network_unknown', 'session_id': sid, 'baseline': baseline}
+
         bot = HistoryBot()
         self.service.adapters['grok'] = bot
         return bot
+
+    @staticmethod
+    def _prompt_for(task):
+        return task['prompt'] + '\n[HUB-END:' + task['id'] + ']'
 
     def test_gateway_uncertain_not_definitive_failure(self):
         task = self._interrupted_grok_like('gw')
@@ -467,15 +551,12 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertNotEqual(result['gateway_state'], 'failed')
 
     def test_reconcile_own_prompt_and_marker_completes_with_idle4(self):
-        from agent_hub.adapters.grokbot import GrokBot
         task = self._interrupted_grok_like('own', prompt='do review')
-        bot_probe = GrokBot('probe', state_file=str(self.root / 'p.json'))
-        prompt = bot_probe.dispatched_prompt(task)
+        prompt = self._prompt_for(task)
         marker = '[HUB-END:' + task['id'] + ']'
         own_user = dict(seq='241', updatedSeq='241', kind='message', role='user', text=prompt)
         final = dict(seq='250', updatedSeq='250', kind='send-message', role='assistant',
                      text='done\n' + marker)
-        # Marker page must not be busy; then ≥4 stable idle polls (protocol, not shortened).
         pages = [self._page('250', [own_user, final])] + [self._page('250')] * 6
         bot = self._install_history_bot(pages)
         lease = self.service.call('claim_controller', dict(
@@ -494,15 +575,13 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertTrue(all(c[0] == 'GET' for c in bot.calls))
 
     def test_reconcile_foreign_wrong_marker_idle_network(self):
-        from agent_hub.adapters.grokbot import GrokBot
         task = self._interrupted_grok_like('amb', prompt='p')
-        bot_probe = GrokBot('probe', state_file=str(self.root / 'p2.json'))
-        prompt = bot_probe.dispatched_prompt(task)
+        prompt = self._prompt_for(task)
         own_user = dict(seq='241', updatedSeq='241', kind='message', role='user', text=prompt)
         foreign = dict(seq='242', updatedSeq='242', kind='message', role='user', text='human typed')
         wrong = dict(seq='243', updatedSeq='243', kind='send-message', role='assistant',
                      text='x\n[HUB-END:other]')
-        bot = self._install_history_bot([self._page('242', [own_user, foreign])])
+        self._install_history_bot([self._page('242', [own_user, foreign])])
         lease = self.service.call('claim_controller', dict(
             request_id='f-claim', task_id=task['id'], controller_id='ops'))
         amb = self.service.call('reconcile_task', dict(
@@ -513,9 +592,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertEqual(self.service.store.get(task['id'])['state'], 'interrupted')
 
         task2 = self._interrupted_grok_like('mk', prompt='p2')
-        bot2 = self._install_history_bot([self._page('243', [
-            dict(seq='241', updatedSeq='241', kind='message', role='user',
-                 text=GrokBot('x', state_file=str(self.root / 'x.json')).dispatched_prompt(task2)),
+        self._install_history_bot([self._page('243', [
+            dict(seq='241', updatedSeq='241', kind='message', role='user', text=self._prompt_for(task2)),
             wrong])])
         lease2 = self.service.call('claim_controller', dict(
             request_id='mk-claim', task_id=task2['id'], controller_id='ops2'))
@@ -535,17 +613,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertEqual(idle['observation']['status'], 'network_unknown')
 
         task4 = self._interrupted_grok_like('net', prompt='p4')
-        from agent_hub.adapters.grokbot import GrokBot as GB
-
-        class NetBot(GB):
-            def __init__(self):
-                super().__init__('net', state_file=str(self_outer.root / 'n.json'))
-
-            def request(self, method, path, body, timeout):
-                raise httpx.ConnectError('boom')
-
-        self_outer = self
-        self.service.adapters['grok'] = NetBot()
+        net_bot = self._install_history_bot([])
+        net_bot.request = lambda *args, **kw: (_ for _ in ()).throw(httpx.ConnectError('boom'))
         lease4 = self.service.call('claim_controller', dict(
             request_id='n-claim', task_id=task4['id'], controller_id='ops4'))
         net = self.service.call('reconcile_task', dict(
@@ -555,9 +624,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertEqual(net['observation']['status'], 'network_unknown')
 
     def test_reconcile_does_not_revive_cancelled(self):
-        from agent_hub.adapters.grokbot import GrokBot
         task = self._interrupted_grok_like('cancel', prompt='c')
-        prompt = GrokBot('p', state_file=str(self.root / 'c.json')).dispatched_prompt(task)
+        prompt = self._prompt_for(task)
         marker = '[HUB-END:' + task['id'] + ']'
         pages = [self._page('250', [
             dict(seq='241', updatedSeq='241', kind='message', role='user', text=prompt),
@@ -577,9 +645,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertTrue(all(c[0] == 'GET' for c in bot.calls))
 
     def test_reconcile_request_conflict_and_stale_controller(self):
-        from agent_hub.adapters.grokbot import GrokBot
         task = self._interrupted_grok_like('rev', prompt='r')
-        prompt = GrokBot('p', state_file=str(self.root / 'r.json')).dispatched_prompt(task)
+        prompt = self._prompt_for(task)
         marker = '[HUB-END:' + task['id'] + ']'
         pages = [self._page('250', [
             dict(seq='241', updatedSeq='241', kind='message', role='user', text=prompt),
@@ -603,9 +670,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertEqual(err.exception.code, 'REQUEST_CONFLICT')
 
     def test_reconcile_stale_lease_after_network_does_not_complete(self):
-        from agent_hub.adapters.grokbot import GrokBot
         task = self._interrupted_grok_like('stale', prompt='s')
-        prompt = GrokBot('p', state_file=str(self.root / 's.json')).dispatched_prompt(task)
+        prompt = self._prompt_for(task)
         marker = '[HUB-END:' + task['id'] + ']'
         pages = [self._page('250', [
             dict(seq='241', updatedSeq='241', kind='message', role='user', text=prompt),
@@ -621,7 +687,6 @@ class ReconcileTaskTests(unittest.TestCase):
         def steal_then_get(method, path, body, timeout):
             if not stolen['done']:
                 stolen['done'] = True
-                # Mid-flight takeover while reconcile network is outside Service.lock.
                 self.service.call('claim_controller', dict(
                     request_id='st-claim-2', task_id=task['id'], controller_id='ops-new'))
             return original_request(method, path, body, timeout)
@@ -637,7 +702,6 @@ class ReconcileTaskTests(unittest.TestCase):
 
     def test_reconcile_replace_fail_evil_path_progress_resume_and_slow_get(self):
         from unittest.mock import patch
-        from agent_hub.adapters.grokbot import GrokBot
         import time as time_mod
 
         def pages_for(task, prompt_text, marker_text):
@@ -647,9 +711,8 @@ class ReconcileTaskTests(unittest.TestCase):
                      text='ok\n' + marker_text),
             ])] + [self._page('250')] * 6
 
-        # 1) os.replace failure must not complete or leave succeeded→missing file.
         task = self._interrupted_grok_like('rep', prompt='replace-me')
-        prompt = GrokBot('p', state_file=str(self.root / 'rep.json')).dispatched_prompt(task)
+        prompt = self._prompt_for(task)
         marker = '[HUB-END:' + task['id'] + ']'
         pages = pages_for(task, prompt, marker)
         self._install_history_bot(pages)
@@ -672,9 +735,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertTrue(final[0].is_file())
         self.assertTrue(json.loads(final[0].read_text(encoding='utf-8'))['answer'].rstrip().endswith(marker))
 
-        # 2) Evil request_id must never create nested result paths.
         task2 = self._interrupted_grok_like('evil', prompt='evil-path')
-        prompt2 = GrokBot('p2', state_file=str(self.root / 'e.json')).dispatched_prompt(task2)
+        prompt2 = self._prompt_for(task2)
         marker2 = '[HUB-END:' + task2['id'] + ']'
         self._install_history_bot(pages_for(task2, prompt2, marker2))
         lease2 = self.service.call('claim_controller', dict(
@@ -692,9 +754,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertNotIn(':', written[0].name)
         self.assertNotIn('\\', written[0].name)
 
-        # 3) Progress resumes across calls after a short probe sees the marker.
         task3 = self._interrupted_grok_like('prog', prompt='progress')
-        prompt3 = GrokBot('p3', state_file=str(self.root / 'pr.json')).dispatched_prompt(task3)
+        prompt3 = self._prompt_for(task3)
         marker3 = '[HUB-END:' + task3['id'] + ']'
         first_pages = [self._page('250', [
             dict(seq='241', updatedSeq='241', kind='message', role='user', text=prompt3),
@@ -722,7 +783,6 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertEqual(progress.get('session_id'), '12535208')
         self.assertEqual(progress.get('baseline'), 240)
         self.assertEqual(progress.get('marker'), marker3)
-        # Foreign/mismatched progress must not forge completion on another task.
         other = self._interrupted_grok_like('prog-other', prompt='other')
         stolen = dict(progress, session_id='other-session', marker='[HUB-END:' + other['id'] + ']')
         with self.service.store.connection(write=True) as db:
@@ -741,7 +801,6 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertFalse(refused['completed'])
         self.assertEqual(self.service.store.get(other['id'])['state'], 'interrupted')
 
-        # Second call resumes idle from persisted progress and completes.
         resume_bot = self._install_history_bot([self._page('250')] * 6)
         done3 = self.service.call('reconcile_task', dict(
             request_id='prog-2', task_id=task3['id'],
@@ -751,9 +810,8 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertIsNone(self.service.store.get(task3['id']).get('reconcile_progress'))
         self.assertTrue(all(c[0] == 'GET' for c in resume_bot.calls))
 
-        # 4) Slow GET still completes within the bounded 24s probe.
         task4 = self._interrupted_grok_like('slow', prompt='slow-get')
-        prompt4 = GrokBot('p4', state_file=str(self.root / 'sl.json')).dispatched_prompt(task4)
+        prompt4 = self._prompt_for(task4)
         marker4 = '[HUB-END:' + task4['id'] + ']'
         slow_bot = self._install_history_bot(pages_for(task4, prompt4, marker4))
         original_request = slow_bot.request
@@ -772,7 +830,6 @@ class ReconcileTaskTests(unittest.TestCase):
         self.assertTrue(done4['completed'])
         self.assertLess(time_mod.monotonic() - started, 24)
         self.assertTrue(all(c[0] == 'GET' for c in slow_bot.calls))
-        # Client HTTP timeout must exceed service probe bound (documented pairing).
         self.assertGreater(45, 24)
 
 
