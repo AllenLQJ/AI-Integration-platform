@@ -187,6 +187,13 @@ class ServiceTests(unittest.TestCase):
         task = self.submit(request_id='new2')
         self.assertEqual(self.wait(task['id'])['state'], 'succeeded')
 
+    def test_legacy_clone_record_without_workspace_does_not_break_admission(self):
+        from agent_hub import quarantine
+        legacy = {'id': 'c' * 32, 'cwd': str(self.root), 'mode': 'edit_worktree', 'workspace_isolation': 'clone'}
+        self.assertEqual(quarantine.isolation_workspace(self.service.workspaces, legacy), str(self.root))
+        with self.assertRaises(HubError):
+            quarantine.isolation_workspace(self.service.workspaces, dict(legacy, workspace_isolation='bogus'))
+
     def test_clear_quarantine_refuses_unfinished_tasks(self):
         with self.service.lock:
             task = self.service.store.create('live', dict(agent='fake', prompt='x', cwd=str(self.root),

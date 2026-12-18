@@ -58,5 +58,12 @@ class WaitForTasksTests(unittest.TestCase):
         self.assertEqual(sum(1 for c in client.calls if c[0] == 'a'), 1)
 
 
+    def test_many_tasks_cannot_stretch_the_deadline(self):
+        client = FakeClient({str(i): [{'state': 'running', 'next_seq': 1}] for i in range(10)})
+        clock = Clock()
+        outcome, _ = wait_for_tasks(client, [str(i) for i in range(10)], 5, clock=clock)
+        self.assertEqual(outcome, 'timeout')
+        self.assertLess(len(client.calls), 5)
+
 if __name__ == '__main__':
     unittest.main()

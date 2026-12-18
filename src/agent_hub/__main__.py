@@ -174,6 +174,8 @@ def main():
             if args.command == 'wait':
                 from .client import wait_for_tasks
                 ids = [i for i in args.tool.split(',') if i]
+                if not ids:
+                    parser.error('wait 需要 task_id（多个用逗号分隔）')
                 outcome, tasks = wait_for_tasks(client, ids, args.timeout)
                 print(json.dumps({'outcome': outcome, 'tasks': tasks}, ensure_ascii=False, indent=2))
                 raise SystemExit({'done': 0, 'needs_user': 3, 'timeout': 2}[outcome])

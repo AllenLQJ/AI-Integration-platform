@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -14,7 +15,8 @@ from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
 from . import quarantine
 from .store import WORKER_HELD_STATES, Store
 from .gateway import Gateway, result_fields
-from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, task_isolation, workspace_key
+from .workspaces import (Workspaces, commit_reachable_from_branches, is_fast_forward,
+                         reject_cwd_in_hub_workspaces, task_isolation, workspace_key)
 from .verification import Verification, validate
 
 
@@ -1306,7 +1308,7 @@ class Service:
 
         Planned edit_worktree path when the row has no workspace yet, never the source checkout.
         """
-        return self.workspaces.planned_workspace(task, isolation=self._resolved_task_isolation(task))
+        return quarantine.isolation_workspace(self.workspaces, task)
 
     def _workspaces_pending_isolation(self):
         """Workspaces of in-flight tasks whose runner is already gone.
@@ -1452,30 +1454,44 @@ class Service:
             self._mark_workspace_quarantined(task)
 
     def _ref_change_reason(self, task, item):
-        """Why another branch changed during this task, if Hub can tell; None otherwise."""
+        """Why another branch changed during this task, if Hub can tell; None otherwise.
+
+        Only changes that cannot lose commits are attributed: an added branch, a
+        deleted branch whose tip is still on another branch, and a fast-forward
+        of another active Hub task's branch. Anything else, and any git error,
+        stays unexplained so it still blocks the merge.
+        """
         ref, change = item.get('ref'), item.get('change')
         if not isinstance(ref, str) or not ref.startswith('refs/heads/'):
             return None
         name = ref[len('refs/heads/'):]
-        other_id = name[len('hub/'):] if name.startswith('hub/') else None
-        if other_id is not None:
-            if not re.fullmatch(r'[0-9a-f]{32}', other_id) or other_id == task['id']:
+        cwd = task.get('cwd')
+        try:
+            other_id = name[len('hub/'):] if name.startswith('hub/') else None
+            if other_id is not None:
+                if not re.fullmatch(r'[0-9a-f]{32}', other_id) or other_id == task['id']:
+                    return None
+                try:
+                    other = self.store.get(other_id)
+                except HubError:
+                    return None
+                if change == 'added':
+                    return 'hub_task_lifecycle'
+                if change == 'deleted' and commit_reachable_from_branches(cwd, item.get('before')):
+                    return 'hub_task_lifecycle'
+                if (change == 'moved' and other.get('mode') == 'edit_worktree'
+                        and other.get('updated', 0) >= task.get('created', 0)
+                        and is_fast_forward(cwd, item.get('before'), item.get('after'))):
+                    return 'hub_task_commits'
                 return None
-            try:
-                other = self.store.get(other_id)
-            except HubError:
-                return None
-            if change in {'added', 'deleted'}:
-                # Hub creates hub/<id> at prepare and deletes it at cleanup/prune.
-                return 'hub_task_lifecycle'
-            if (change == 'moved' and other.get('mode') == 'edit_worktree'
-                    and other.get('updated', 0) >= task.get('created', 0)):
-                # That task's own executor committed while this one ran.
-                return 'hub_task_commits'
+            if name.startswith(self.controller_ref_prefixes):
+                if change == 'added':
+                    return 'controller_namespace'
+                if change == 'deleted' and commit_reachable_from_branches(cwd, item.get('before')):
+                    return 'controller_namespace'
             return None
-        if change in {'added', 'deleted'} and name.startswith(self.controller_ref_prefixes):
-            return 'controller_namespace'
-        return None
+        except (HubError, OSError, subprocess.SubprocessError):
+            return None
 
     def _attribute_ref_changes(self, task, info):
         """Split changed refs into attributable ones (no block) and unexplained ones."""

@@ -309,6 +309,39 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertTrue(result.get('merge_blocked'))
         self.assertTrue(task.get('workspace_quarantined'))
 
+    def test_attribution_never_hides_lost_commits(self):
+        service = Service(self.root / 'data', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+        unmerged_id = self._known_task(service, 'other-unmerged')
+        rewritten_id = self._known_task(service, 'other-rewritten')
+        # An unmerged commit on another task's branch, and a branch to be rewritten.
+        git(self.repo, 'checkout', '-q', '-b', 'hub/' + unmerged_id)
+        (self.repo / 'tracked.txt').write_text('base\nunmerged\n', encoding='utf-8')
+        git(self.repo, 'commit', '-qam', 'unmerged work')
+        git(self.repo, 'checkout', '-q', 'main')
+        git(self.repo, 'branch', 'hub/' + rewritten_id)
+        git(self.repo, 'branch', 'review/merged')          # tip == main, so deleting it loses nothing
+
+        def touch_refs(task):
+            target = Path(task['workspace'])
+            git(target, 'branch', '-D', 'hub/' + unmerged_id)
+            git(target, 'branch', '-D', 'review/merged')
+            # Non-fast-forward: point the other task's branch at an unrelated orphan commit.
+            orphan = git(target, 'commit-tree', 'HEAD^{tree}', '-m', 'orphan').decode().strip()
+            git(target, 'update-ref', 'refs/heads/hub/' + rewritten_id, orphan)
+            with service.store.connection(write=True) as db:
+                db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time(), rewritten_id))
+
+        task, result, events = self._run_edit_task(service, 'req-lost', touch_refs)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'changed', info)
+        self.assertEqual(sorted(i['ref'] for i in info['changed']),
+                         sorted(['refs/heads/hub/' + unmerged_id, 'refs/heads/hub/' + rewritten_id]))
+        self.assertEqual([(i['ref'], i['attributed_to']) for i in info['attributed']],
+                         [('refs/heads/review/merged', 'controller_namespace')])
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+
     def test_safe_config_and_env_prevent_hooks_fsmonitor_and_ext_diff(self):
         hook_marker = self.root / 'hook_triggered.txt'
         fsmon_marker = self.root / 'fsmon_triggered.txt'

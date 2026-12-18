@@ -12,8 +12,16 @@ CLEAR_HINT = '人工核对旧任务的工作区与进程后，运行 agent-hub c
 
 
 def isolation_workspace(workspaces, task):
-    return workspaces.planned_workspace(
-        task, isolation=task.get('workspace_isolation', DEFAULT_WORKSPACE_ISOLATION))
+    """Workspace a task occupies for admission and quarantine checks."""
+    try:
+        return workspaces.planned_workspace(
+            task, isolation=task.get('workspace_isolation', DEFAULT_WORKSPACE_ISOLATION))
+    except HubError:
+        if task.get('workspace_isolation') != 'clone':
+            raise
+        # Clone isolation was removed. A legacy record without a stored workspace
+        # must not break scheduling; holding its source checkout is the safe side.
+        return task.get('workspace') or task['cwd']
 
 
 def blockers(store, workspaces, path):

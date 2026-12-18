@@ -79,10 +79,16 @@ def main(argv=None):
     finally:
         if args.keep and worktree.exists():
             print(f'kept worktree: {worktree}')
+        elif worktree.exists():
+            # Remove only our own worktree; never a repo-wide `git worktree prune`.
+            removed = subprocess.run(['git', 'worktree', 'remove', '--force', str(worktree)],
+                                     cwd=ROOT, capture_output=True, text=True)
+            if removed.returncode == 0:
+                shutil.rmtree(workdir, ignore_errors=True)
+            else:
+                print(f'warning: could not remove {worktree}: {removed.stderr.strip()}', file=sys.stderr)
         else:
-            subprocess.run(['git', 'worktree', 'remove', '--force', str(worktree)], cwd=ROOT, capture_output=True)
             shutil.rmtree(workdir, ignore_errors=True)
-            subprocess.run(['git', 'worktree', 'prune'], cwd=ROOT, capture_output=True)
 
 
 if __name__ == '__main__':

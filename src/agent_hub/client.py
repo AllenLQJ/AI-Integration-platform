@@ -174,10 +174,14 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=time.monotonic):
         if remaining <= 0:
             return 'timeout', [status[i] for i in task_ids]
         # One task: long waits. Several: short slices so any waiting_for_user surfaces quickly.
-        slice_seconds = min(remaining, 10 if len(pending) == 1 else 2)
+        slice_seconds = 10 if len(pending) == 1 else 2
         for ident in pending:
+            # Re-check per call so N tasks cannot stretch the deadline by N slices.
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return 'timeout', [status[i] for i in task_ids]
             snapshot = client.call('wait_for_task', {'task_id': ident, 'after_seq': cursors[ident],
-                                                     'timeout_seconds': max(0, min(10, slice_seconds))})
+                                                     'timeout_seconds': max(0, min(slice_seconds, remaining))})
             if not isinstance(snapshot, dict):
                 raise HubError('INVALID_RESPONSE', 'wait_for_task 返回格式不正确')
             if type(snapshot.get('next_seq')) is int:

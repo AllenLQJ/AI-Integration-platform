@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 import stat
 import subprocess
 from pathlib import Path
@@ -337,6 +338,24 @@ def git(cwd, *args, expected_gitdir=None, expected_commondir=None):
         expected_gitdir=expected_gitdir,
         expected_commondir=expected_commondir,
     ).stdout
+
+
+_SHA_RE = re.compile(r'[0-9a-f]{40}([0-9a-f]{24})?')
+
+
+def commit_reachable_from_branches(cwd, sha):
+    """True when some refs/heads/* still contains sha, i.e. deleting a branch lost no commits."""
+    if not isinstance(sha, str) or not _SHA_RE.fullmatch(sha):
+        return False
+    result = run_safe_git(cwd, 'for-each-ref', '--contains', sha, '--format=%(refname)', 'refs/heads')
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
+def is_fast_forward(cwd, old, new):
+    """True when new descends from old (a branch moved forward without rewriting history)."""
+    if not all(isinstance(v, str) and _SHA_RE.fullmatch(v) for v in (old, new)):
+        return False
+    return run_safe_git(cwd, 'merge-base', '--is-ancestor', old, new).returncode == 0
 
 
 def git_common_dir(cwd):
