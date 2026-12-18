@@ -1,11 +1,15 @@
 """Shared helpers for Hub tests."""
 
+import os
 import subprocess
 import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
+
+# Never drive the developer's real Orca window from tests.
+os.environ.pop('ORCA_CLI_COMMAND', None)
 
 from agent_hub.service import Service
 

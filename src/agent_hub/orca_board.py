@@ -126,6 +126,9 @@ def ensure_board(client, cwd=None, controller=None, cli=None, create=True):
         if not current or current.get('url') != tab.get('url') or not _is_hub_page(cli, current, port, cwd):
             page = None
     if page:
+        # Same URL plus a new #ticket is only a fragment change and would not reload the
+        # page (old code, ticket never consumed): leave the page first.
+        _orca(cli, ['goto', '--page', page, '--url', 'about:blank'], cwd)
         _orca(cli, ['goto', '--page', page, '--url', url], cwd)
         status = 'refreshed'
     else:

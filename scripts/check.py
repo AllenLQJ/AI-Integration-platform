@@ -28,7 +28,9 @@ def git(*args, cwd=ROOT):
 
 
 def run_step(name, argv, cwd, env_extra, tail, summary_prefixes=()):
-    env = dict(os.environ, **env_extra)
+    # Tests must never reach the developer's real Orca window.
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORCA_')}
+    env.update(env_extra)
     completed = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True)
     lines = (completed.stdout + completed.stderr).rstrip().splitlines()
     status = 'PASS' if completed.returncode == 0 else f'FAIL (exit {completed.returncode})'

@@ -5,6 +5,9 @@ from unittest.mock import patch
 
 from agent_hub import mcp_server
 
+# Never drive the developer's real Orca window from tests.
+os.environ.pop('ORCA_CLI_COMMAND', None)
+
 
 class McpControllerLabelTests(unittest.TestCase):
     def test_default_label_from_env_or_working_directory(self):
@@ -25,6 +28,7 @@ class McpControllerLabelTests(unittest.TestCase):
                 return {'error': {'code': 'INVALID_ARGUMENT', 'message': '不允许设置内部任务字段'}}
             return {'id': 'task-1'}
         with patch.object(mcp_server, 'invoke', side_effect=fake_invoke), \
+             patch.object(mcp_server, 'auto_board'), \
              patch.object(mcp_server, 'default_controller', return_value='mini-03'):
             result = mcp_server.submit_task(request_id='r', agent='codex', prompt='p', cwd='/tmp', mode='read_only')
         self.assertEqual(result, {'id': 'task-1'})
@@ -36,7 +40,7 @@ class McpControllerLabelTests(unittest.TestCase):
         def fake_invoke(name, arguments):
             calls.append(dict(arguments))
             return {'error': {'code': 'INVALID_ARGUMENT', 'message': '不允许设置内部任务字段'}}
-        with patch.object(mcp_server, 'invoke', side_effect=fake_invoke):
+        with patch.object(mcp_server, 'invoke', side_effect=fake_invoke), patch.object(mcp_server, 'auto_board'):
             result = mcp_server.submit_task(request_id='r', agent='codex', prompt='p', cwd='/tmp', mode='read_only',
                                             controller='mini-01')
         self.assertIn('error', result)
