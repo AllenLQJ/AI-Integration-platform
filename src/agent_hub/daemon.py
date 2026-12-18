@@ -188,7 +188,7 @@ def make_server(service, token):
                     return self.respond(400, {'error': 'INVALID_ARGUMENT'})
             if not self.authorized(): return self.respond(401, {'error': 'UNAUTHORIZED'})
             if self.path != '/health': return self.respond(404, {'error': 'NOT_FOUND'})
-            return self.respond(200, {'ok': True, 'pid': os.getpid()})
+            return self.respond(200, {'ok': True, 'pid': os.getpid(), 'open_fds': _open_fds()})
         def do_POST(self):
             if dashboard.handle(self, 'POST'):
                 return
@@ -234,7 +234,34 @@ def make_server(service, token):
     return HubHTTPServer(('127.0.0.1', 0), Handler, dashboard)
 
 
+def _open_fds():
+    if os.name != 'posix':
+        return None
+    try:
+        return len(os.listdir('/dev/fd'))
+    except OSError:
+        return None
+
+
+def raise_nofile_limit(target=4096):
+    """Best-effort raise of RLIMIT_NOFILE soft limit up to min(hard, target) on POSIX."""
+    if os.name != 'posix':
+        return
+    try:
+        import resource
+    except ImportError:
+        return
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        desired = target if hard == resource.RLIM_INFINITY else min(hard, target)
+        if soft != resource.RLIM_INFINITY and soft < desired:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning('提升 RLIMIT_NOFILE 失败: %s', exc)
+
+
 def run(root):
+    raise_nofile_limit()
     root = Path(root)
     private_dir(root)
     try: lock = InstanceLock(root)

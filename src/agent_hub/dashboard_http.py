@@ -3,6 +3,7 @@
 The management bearer mints single-use launch tickets. Browser sessions are
 separate credentials and are never consulted by RPC or the legacy workbench.
 """
+import errno
 import json
 import hashlib
 import logging
@@ -39,6 +40,7 @@ class DashboardHTTP:
         self.lock = threading.Lock()
         self.revalidated = OrderedDict()
         self.result_files = {}
+        self.asset_cache = {}
         self.monitor = None
         self.cache_epoch = secrets.token_hex(12)
         from .dashboard_chains import SnapshotCache
@@ -94,10 +96,11 @@ class DashboardHTTP:
                 self.monitor = None
             self.revalidated.clear()
             self.result_files.clear()
+            self.asset_cache.clear()
         self.snapshots.clear()
 
     @staticmethod
-    def send(handler, status, body, content_type='application/json', cookie=None, etag=None):
+    def send(handler, status, body, content_type='application/json', cookie=None, etag=None, headers=None):
         content = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode('utf-8')
         handler.send_response(status)
         handler.send_header('Content-Type', content_type + '; charset=utf-8')
@@ -112,12 +115,15 @@ class DashboardHTTP:
             handler.send_header('ETag', etag)
         if cookie:
             handler.send_header('Set-Cookie', cookie)
+        if headers:
+            for key, value in headers.items():
+                handler.send_header(key, value)
         handler.end_headers()
         handler.wfile.write(content)
 
-    def error(self, handler, status, code):
+    def error(self, handler, status, code, headers=None):
         # Do not reflect URLs, native tokens, exception text or filesystem paths.
-        self.send(handler, status, {'error': {'code': code, 'message': code}})
+        self.send(handler, status, {'error': {'code': code, 'message': code}}, headers=headers)
         if status in {401, 403}:
             self.discard_rejected_body(handler)
 
@@ -220,6 +226,23 @@ class DashboardHTTP:
             raise FileNotFoundError(name)
         return candidate
 
+    def read_asset(self, name):
+        """Return cached static asset bytes, loading from disk on first access."""
+        with self.lock:
+            cached = self.asset_cache.get(name)
+        if cached is not None:
+            return cached
+        content = self.asset(name).read_bytes()
+        with self.lock:
+            self.asset_cache.setdefault(name, content)
+            return self.asset_cache[name]
+
+    def asset_error(self, handler, name, exc):
+        if not isinstance(exc, FileNotFoundError) and exc.errno in (errno.EMFILE, errno.ENFILE):
+            logging.getLogger(__name__).warning('读取看板静态资源失败（文件描述符耗尽）: %s', name, exc_info=True)
+            return self.error(handler, 503, 'RESOURCE_EXHAUSTED', headers={'Retry-After': '1'})
+        return self.error(handler, 503, 'DASHBOARD_ASSETS_MISSING')
+
     @staticmethod
     def json_body(handler):
         if (handler.headers.get('Transfer-Encoding') is not None
@@ -273,11 +296,11 @@ class DashboardHTTP:
             if not handler.authorized():
                 return self.error(handler, 401, 'UNAUTHORIZED')
             self.json_body(handler)
-            try:
-                for name in ASSETS:
-                    self.asset(name)
-            except OSError:
-                return self.error(handler, 503, 'DASHBOARD_ASSETS_MISSING')
+            for name in ASSETS:
+                try:
+                    self.read_asset(name)
+                except OSError as exc:
+                    return self.asset_error(handler, name, exc)
             ticket = secrets.token_urlsafe(32)
             with self.lock:
                 self.prune()
@@ -391,7 +414,7 @@ class DashboardHTTP:
         if name not in ASSETS:
             return self.error(handler, 404, 'NOT_FOUND')
         try:
-            content = self.asset(name).read_bytes()
-        except OSError:
-            return self.error(handler, 503, 'DASHBOARD_ASSETS_MISSING')
+            content = self.read_asset(name)
+        except OSError as exc:
+            return self.asset_error(handler, name, exc)
         return self.send(handler, 200, content, ASSETS[name])

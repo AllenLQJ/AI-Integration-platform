@@ -1,3 +1,4 @@
+import errno
 import http.client
 import http.cookiejar
 import urllib.request
@@ -510,6 +511,22 @@ class DashboardHTTPTests(unittest.TestCase):
             self.assertEqual(status, 503)
             self.assertEqual(json.loads(body)['error']['code'], 'DASHBOARD_ASSETS_MISSING')
             self.assertNotIn(str(self.root), body.decode())
+
+    def test_static_asset_emfile_returns_resource_exhausted_with_retry_after(self):
+        with patch('pathlib.Path.read_bytes', side_effect=OSError(errno.EMFILE, 'Too many open files')):
+            status, headers, body = self.request('/dashboard/')
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(body)['error']['code'], 'RESOURCE_EXHAUSTED')
+        self.assertEqual(headers.get('Retry-After'), '1')
+
+    def test_static_asset_cached_survives_subsequent_read_failure(self):
+        status, _, first_body = self.request('/dashboard/')
+        self.assertEqual(status, 200)
+        self.assertTrue(first_body)
+        with patch('pathlib.Path.read_bytes', side_effect=OSError(errno.EMFILE, 'Too many open files')):
+            status, _, second_body = self.request('/dashboard/')
+        self.assertEqual(status, 200)
+        self.assertEqual(second_body, first_body)
 
 
 class DashboardCLITests(unittest.TestCase):
