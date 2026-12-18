@@ -311,6 +311,34 @@ class Store:
             ).fetchall()
             return [self.decode(r) for r in rows]
 
+    def clear_workspace_quarantine(self, task_ids, reason):
+        """Clear workspace_quarantined on terminal tasks; one audit event per task.
+
+        Refuses the whole batch if any task is not terminal, so an operator can
+        never release a workspace whose execution may still be running.
+        """
+        now = time.time()
+        cleared = []
+        with self.connection(write=True) as db:
+            for task_id in task_ids:
+                row = db.execute('SELECT state, data FROM tasks WHERE id=?', (task_id,)).fetchone()
+                if row is None:
+                    raise HubError('TASK_NOT_FOUND', '任务不存在', {'task_id': task_id})
+                if row['state'] not in TERMINAL:
+                    raise HubError('WORKSPACE_BUSY', '任务尚未结束，不能解除隔离',
+                                   {'task_id': task_id, 'state': row['state']})
+                data = json.loads(row['data'])
+                if not data.pop('workspace_quarantined', False):
+                    continue
+                db.execute('UPDATE tasks SET data=?, updated=?, workspace_quarantined=0 WHERE id=?',
+                           (json.dumps(data, ensure_ascii=False), now, task_id))
+                db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
+                           (task_id, 'system', json.dumps(self.safe(
+                               {'event': 'workspace_quarantine_cleared', 'reason': reason}),
+                               ensure_ascii=False), now))
+                cleared.append(task_id)
+        return cleared
+
     def update(self, task_id, **fields):
         return self._update_task(task_id, fields, emit_event=False)
 

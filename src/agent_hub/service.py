@@ -10,6 +10,7 @@ import traceback
 from pathlib import Path
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_PER_AGENT_CONCURRENCY,
                      DEFAULT_WORKSPACE_ISOLATION, HubError, TERMINAL, redact)
+from . import quarantine
 from .store import WORKER_HELD_STATES, Store
 from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, task_isolation, workspace_key
@@ -547,8 +548,11 @@ class Service:
             raise HubError('INVALID_WORKSPACE', '目录不存在')
         reject_cwd_in_hub_workspaces(cwd, self.root)
         resolved = workspace_key(cwd)
-        if any(workspace_key(self._isolation_workspace(t)) == resolved for t in self.store.list_quarantined()):
-            raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态')
+        blocking = quarantine.blockers(self.store, self.workspaces, cwd)
+        if blocking:
+            raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态',
+                           {'workspace': resolved, 'quarantined_tasks': [quarantine.summary(t) for t in blocking[:20]],
+                            'quarantined_count': len(blocking), 'hint': quarantine.CLEAR_HINT})
         task = self.store.create(request_id, spec, initial=self._initial_isolation(spec, adapter))
         policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(task)
         updates = {'permissions': policy}
@@ -614,7 +618,8 @@ class Service:
                 and not self.call('get_result', {'task_id': task_id}).get('remote_cancelled')):
             raise HubError('REMOTE_STATE_UNKNOWN', '原任务远端停止未确认，禁止直接续发')
         if parent.get('workspace_quarantined'):
-            raise HubError('WORKSPACE_UNCERTAIN', '旧执行状态不确定，工作区已隔离；请人工核对后在新工作区提交')
+            raise HubError('WORKSPACE_UNCERTAIN', '旧执行状态不确定，工作区已隔离；请人工核对后在新工作区提交',
+                           {'quarantined_tasks': [quarantine.summary(parent)], 'hint': quarantine.CLEAR_HINT})
         if parent['state'] not in TERMINAL:
             raise HubError('WORKSPACE_BUSY', '父任务仍在执行')
         if not parent.get('session_id'):
@@ -656,7 +661,8 @@ class Service:
             if remote_scope in {'remote_session', 'remote_hub_task'} and parent['state'] in {'cancelled', 'timed_out'} and not self.call('get_result', {'task_id': task_id}).get('remote_cancelled'):
                 raise HubError('REMOTE_STATE_UNKNOWN', '原尝试远端停止未确认')
             if parent.get('workspace_quarantined'):
-                raise HubError('WORKSPACE_UNCERTAIN', '工作区已隔离')
+                raise HubError('WORKSPACE_UNCERTAIN', '工作区已隔离',
+                               {'quarantined_tasks': [quarantine.summary(parent)], 'hint': quarantine.CLEAR_HINT})
             root = self.store.get(item['root_task_id'])
             current = next(a for a in item['attempts'] if a['task_id'] == task_id)
             summary = dict(original_goal=root['prompt'][:2000], criteria=parent.get('acceptance'),

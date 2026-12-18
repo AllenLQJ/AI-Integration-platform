@@ -129,7 +129,9 @@ class SshClient:
             if (not isinstance(error, dict) or not isinstance(error.get('code'), str)
                     or not isinstance(error.get('message'), str)):
                 raise HubError('DELIVERY_UNKNOWN' if delivery else 'INVALID_RESPONSE', '目标机 Hub 错误格式不正确')
-            raise HubError(error.get('code', 'REMOTE_FAILED'), error.get('message', '目标机调用失败'))
+            details = error.get('details')
+            raise HubError(error.get('code', 'REMOTE_FAILED'), error.get('message', '目标机调用失败'),
+                           details if isinstance(details, dict) else None)
         if completed.returncode:
             raise HubError('DELIVERY_UNKNOWN' if delivery else 'REMOTE_UNAVAILABLE', 'SSH 或目标机 Hub 未成功返回')
         return response

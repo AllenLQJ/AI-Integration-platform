@@ -134,6 +134,46 @@ class ServiceTests(unittest.TestCase):
             self.service.call('continue_task', dict(request_id='b', task_id=parent['id'], prompt='next'))
         self.assertEqual(error.exception.code, 'WORKSPACE_UNCERTAIN')
 
+    def test_quarantine_error_names_blockers_and_explicit_clear_releases_workspace(self):
+        from agent_hub import quarantine
+        with self.service.lock:
+            old = self.service.store.create('old', dict(agent='fake', prompt='x', cwd=str(self.root),
+                workspace=str(self.root), mode='read_only', timeout_seconds=10))
+            self.service.store.update(old['id'], state='running')
+            self.service.store.recover()
+        with self.assertRaises(HubError) as error:
+            self.submit(request_id='new')
+        details = error.exception.details
+        self.assertEqual(error.exception.code, 'WORKSPACE_UNCERTAIN')
+        self.assertEqual([t['task_id'] for t in details['quarantined_tasks']], [old['id']])
+        self.assertEqual(details['quarantined_count'], 1)
+        self.assertIn('clear-quarantine', details['hint'])
+        self.assertIn(old['id'], str(error.exception.payload()))
+        # Dry run lists the blocker by path without changing anything.
+        dry = quarantine.clear(self.service.store, self.service.root, str(self.root), 'test')
+        self.assertEqual((dry['applied'], [t['task_id'] for t in dry['tasks']], dry['cleared']),
+                         (False, [old['id']], []))
+        self.assertTrue(self.service.store.get(old['id']).get('workspace_quarantined'))
+        done = quarantine.clear(self.service.store, self.service.root, old['id'], 'verified', apply_changes=True)
+        self.assertEqual(done['cleared'], [old['id']])
+        self.assertFalse(self.service.store.get(old['id']).get('workspace_quarantined'))
+        self.assertEqual(self.service.store.list_quarantined(), [])
+        events = self.service.store.events(old['id'], limit=200)['events']
+        self.assertTrue(any(e['kind'] == 'system' and e['data'].get('event') == 'workspace_quarantine_cleared'
+                            for e in events))
+        task = self.submit(request_id='new2')
+        self.assertEqual(self.wait(task['id'])['state'], 'succeeded')
+
+    def test_clear_quarantine_refuses_unfinished_tasks(self):
+        with self.service.lock:
+            task = self.service.store.create('live', dict(agent='fake', prompt='x', cwd=str(self.root),
+                workspace=str(self.root), mode='read_only', timeout_seconds=10))
+            self.service.store.update(task['id'], state='running', workspace_quarantined=True)
+        with self.assertRaises(HubError) as error:
+            self.service.store.clear_workspace_quarantine([task['id']], 'x')
+        self.assertEqual(error.exception.code, 'WORKSPACE_BUSY')
+        self.assertTrue(self.service.store.get(task['id']).get('workspace_quarantined'))
+
     def test_recovery_blocks_already_queued_task_in_quarantined_workspace(self):
         with self.service.lock:
             spec = dict(agent='fake', prompt='x', cwd=str(self.root), workspace=str(self.root),

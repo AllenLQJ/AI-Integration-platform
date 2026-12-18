@@ -44,12 +44,13 @@ def open_dashboard(client):
 
 def main():
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune'])
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine'])
     parser.add_argument('tool', nargs='?')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')
     parser.add_argument('--data-dir')
     parser.add_argument('--older-than', type=int, metavar='DAYS', help='prune：只处理最后活动早于 DAYS 天的已结束任务组')
-    parser.add_argument('--apply', action='store_true', help='prune：真正删除；默认只列出将处理的内容')
+    parser.add_argument('--apply', action='store_true', help='prune / clear-quarantine：真正执行；默认只列出将处理的内容')
+    parser.add_argument('--reason', default='operator verified', help='clear-quarantine：写入审计事件的原因')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
     parser.add_argument('--ssh-host', help='已有 SSH 主机别名；调用目标机 Hub')
     parser.add_argument('--remote-python', help='目标机虚拟环境 Python 绝对路径')
@@ -65,11 +66,15 @@ def main():
         parser.error('show 需要 task_id')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
-    if args.command != 'prune' and (args.older_than is not None or args.apply or args.vacuum):
-        parser.error('--older-than/--apply/--vacuum 只用于 prune')
+    if args.command == 'clear-quarantine' and not args.tool:
+        parser.error('clear-quarantine 需要 task_id 或工作区路径')
+    if args.command != 'prune' and (args.older_than is not None or args.vacuum):
+        parser.error('--older-than/--vacuum 只用于 prune')
+    if args.apply and args.command not in {'prune', 'clear-quarantine'}:
+        parser.error('--apply 只用于 prune / clear-quarantine')
     if args.vacuum and not args.apply:
         parser.error('--vacuum 需要 --apply')
-    if args.command not in {'rpc', 'show'} and args.tool:
+    if args.command not in {'rpc', 'show', 'clear-quarantine'} and args.tool:
         parser.error('只有 rpc 接受工具名称')
     if args.ssh_host and (args.command not in {'mcp', 'status', 'rpc', 'show'} or not args.remote_python or not args.remote_data_dir):
         parser.error('SSH 仅支持 mcp/status/rpc/show，需 remote-python 和 remote-data-dir')
@@ -91,6 +96,21 @@ def main():
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
             raise SystemExit(1) from None
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
+    if args.command == 'clear-quarantine':
+        from .models import HubError
+        from .quarantine import clear
+        from .store import Store
+        root = data_dir()
+        store = Store(root / 'tasks.db')
+        try:
+            result = clear(store, root, args.tool, args.reason, apply_changes=args.apply)
+        except HubError as error:
+            print(json.dumps({'error': error.payload()}, ensure_ascii=False))
+            raise SystemExit(1) from None
+        finally:
+            store.close()
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return
     if args.command in {'plugins', 'check-config'}:
@@ -150,7 +170,7 @@ def main():
                       client.call(args.tool, arguments) if args.command == 'rpc' else
                       client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else client.call('list_agents'))
         except HubError as error:
-            print(json.dumps({'error': {'code': error.code, 'message': redact(str(error))}}, ensure_ascii=False))
+            print(json.dumps({'error': error.payload()}, ensure_ascii=False))
             raise SystemExit(1)
         if args.command == 'show':
             from .verification import render
