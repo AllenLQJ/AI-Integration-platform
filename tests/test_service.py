@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import threading
@@ -151,7 +152,7 @@ class ServiceTests(unittest.TestCase):
         self.assertNotIn('scope_note', task['permissions'])
         self.assertIs(task['permissions']['enforced'], False)
         self.wait(task['id'])
-        self.assertNotIn('scope_note', self.service.call('get_task', {'task_id': task['id']})['permissions'])
+        self.assertNotIn('scope_note', json.dumps(self.service.call('get_task', {'task_id': task['id']}), ensure_ascii=False))
         result = self.service.call('get_result', {'task_id': task['id']})
         self.assertNotIn('scope_note', result['permissions'])
         # Stored record keeps the full policy for audit.

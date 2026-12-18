@@ -518,6 +518,10 @@ class Service:
     def public(self, task):
         result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session'}}
         result['permissions'] = self.response_permissions(task)
+        stored = result.get('result')
+        if isinstance(stored, dict) and isinstance(stored.get('permissions'), dict):
+            result['result'] = dict(stored, permissions={k: v for k, v in stored['permissions'].items()
+                                                         if k != 'scope_note'})
         result['contract_version'] = '1.0'
         result.update(self.verification.fields(task))
         result_fields(task['state'], {})
