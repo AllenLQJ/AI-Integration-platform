@@ -275,6 +275,19 @@ def remote_node_declaration(name, item, host):
             item.get('host_id', 'ssh-host-' + hashlib.sha256(host.encode()).hexdigest()[:32]))
 
 
+def daemon_options(root):
+    """daemon.port: fixed 127.0.0.1 port (1024–65535), or 0 for a random free port."""
+    path = Path(root) / 'config.json'
+    config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    values = config.get('daemon', {})
+    if not isinstance(values, dict) or set(values) - {'port'}:
+        raise HubError('INVALID_CONFIG', 'daemon 必须为对象，且仅含 port')
+    port = values.get('port', 0)
+    if type(port) is not int or not (port == 0 or 1024 <= port <= 65535):
+        raise HubError('INVALID_CONFIG', 'daemon.port 须为 0（随机）或 1024–65535 的整数')
+    return {'port': port}
+
+
 DEFAULT_CONTROLLER_REF_PREFIXES = ('review/', 'stage/')
 
 

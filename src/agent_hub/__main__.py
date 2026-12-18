@@ -122,13 +122,13 @@ def main():
     if args.command in {'plugins', 'check-config'}:
         from .models import HubError
         from .plugins import installed_plugins
-        from .config import adapters, scheduler_options, verification_options, artifact_transfer_options, ref_integrity_options
+        from .config import adapters, scheduler_options, verification_options, artifact_transfer_options, ref_integrity_options, daemon_options
         try:
             if args.command == 'plugins':
                 result = {'plugins': installed_plugins()}
             else:
                 root = data_dir()
-                scheduler_options(root); verification_options(root); artifact_transfer_options(root); ref_integrity_options(root)
+                scheduler_options(root); verification_options(root); artifact_transfer_options(root); ref_integrity_options(root); daemon_options(root)
                 result = {'agents': {name: adapter.diagnose() for name, adapter in adapters(root).items()}}
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))

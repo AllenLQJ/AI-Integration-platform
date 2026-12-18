@@ -63,9 +63,36 @@ class DashboardHTTPTests(unittest.TestCase):
                                             {'Origin': self.origin, 'Sec-Fetch-Site': 'same-origin'})
         self.assertEqual(status, 200, body)
         cookie = headers['Set-Cookie']
-        for flag in ['HttpOnly', 'Path=/dashboard', 'SameSite=Strict', 'Max-Age=28800']:
+        for flag in ['HttpOnly', 'Path=/dashboard', 'SameSite=Strict', 'Max-Age=604800']:
             self.assertIn(flag, cookie)
         return cookie.split(';')[0]
+
+    def test_dashboard_session_survives_restart_and_rejects_tampering_or_expiry(self):
+        import os, stat
+        from agent_hub.dashboard_http import DashboardHTTP, SESSION_KEY_FILE
+        cookie = self.session()
+        name, value = cookie.split('=', 1)
+        headers = {'Cookie': cookie, 'Origin': self.origin}
+        self.assertEqual(self.request('/dashboard/api/v1/agents', headers=headers)[0], 200)
+        key_file = Path(self.service.root) / SESSION_KEY_FILE
+        if os.name == 'posix':
+            self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
+        # A new dashboard over the same data dir (daemon restart) accepts the same cookie.
+        restarted = DashboardHTTP(self.service)
+        self.assertTrue(restarted.session_valid(value))
+        expiry, nonce, sig = value.split('.')
+        for forged in (str(int(expiry) + 1) + '.' + nonce + '.' + sig, expiry + '.' + nonce + 'x.' + sig,
+                       expiry + '.' + nonce + '.' + sig[:-1] + ('A' if sig[-1] != 'A' else 'B'), 'garbage', ''):
+            with self.subTest(forged=forged):
+                self.assertFalse(restarted.session_valid(forged))
+                self.assertEqual(self.request('/dashboard/api/v1/agents',
+                                              headers={'Cookie': name + '=' + forged, 'Origin': self.origin})[0], 401)
+        with patch('agent_hub.dashboard_http.time') as clock:
+            clock.time.return_value = int(expiry) + 1
+            self.assertFalse(restarted.session_valid(value))
+        # Another data dir (another Hub) has its own key.
+        with tempfile.TemporaryDirectory() as other:
+            self.assertFalse(DashboardHTTP(Service(Path(other) / 'data', {})).session_valid(value))
 
     def test_ticket_is_native_only_and_cookie_cannot_authorize_rpc(self):
         self.assertEqual(self.request('/dashboard/ticket', 'POST', {})[0], 401)
@@ -361,7 +388,9 @@ class DashboardHTTPTests(unittest.TestCase):
             cookie = self.session()
         with patch('agent_hub.dashboard_http.time.monotonic', return_value=161):
             self.assertEqual(self.request('/dashboard/session', 'POST', {'ticket': ticket}, {'Origin': self.origin})[0], 401)
-        with patch('agent_hub.dashboard_http.time.monotonic', return_value=28901):
+        # Sessions are signed with a wall-clock expiry so they survive daemon restarts.
+        from agent_hub.dashboard_http import DASHBOARD_SESSION_TTL
+        with patch('agent_hub.dashboard_http.time.time', return_value=time.time() + DASHBOARD_SESSION_TTL + 1):
             self.assertEqual(self.request('/dashboard/api/v1/tasks', headers={'Cookie': cookie})[0], 401)
 
     def test_data_rejects_other_credentials_cross_site_and_rebinding(self):

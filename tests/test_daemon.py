@@ -81,4 +81,35 @@ class DaemonTests(unittest.TestCase):
                 raise_nofile_limit()
             setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (1024, 1024))
 
+class DaemonPortTests(unittest.TestCase):
+    def test_port_option_validation_and_busy_port_falls_back(self):
+        import json, socket
+        from agent_hub.config import daemon_options
+        from agent_hub.models import HubError
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(daemon_options(root), {'port': 0})
+            for bad in ({'port': 80}, {'port': 70000}, {'port': '8080'}, {'port': True}, {'host': 'x'}, []):
+                with self.subTest(bad=bad):
+                    (root / 'config.json').write_text(json.dumps({'daemon': bad}), encoding='utf-8')
+                    with self.assertRaises(HubError):
+                        daemon_options(root)
+            busy = socket.socket(); busy.bind(('127.0.0.1', 0)); busy.listen(1)
+            port = busy.getsockname()[1]
+            try:
+                (root / 'config.json').write_text(json.dumps({'daemon': {'port': port}}), encoding='utf-8')
+                self.assertEqual(daemon_options(root), {'port': port})
+                service = Service(root / 'data', {})
+                try:
+                    with self.assertRaises(OSError):
+                        make_server(service, 'secret', port)
+                    server = make_server(service, 'secret')
+                    self.assertNotEqual(server.server_port, port)
+                    server.server_close()
+                finally:
+                    service.close()
+            finally:
+                busy.close()
+
+
 if __name__ == '__main__': unittest.main()

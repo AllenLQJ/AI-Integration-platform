@@ -5,7 +5,10 @@ separate credentials and are never consulted by RPC or the legacy workbench.
 """
 import errno
 import json
+import base64
 import hashlib
+import hmac
+import os
 import logging
 import re
 import secrets
@@ -26,6 +29,10 @@ ASSETS = {'index.html': 'text/html', 'app.mjs': 'text/javascript',
           'status_labels.mjs': 'text/javascript',
           'api.mjs': 'text/javascript', 'state.mjs': 'text/javascript', 'style.css': 'text/css'}
 COOKIE_PREFIX = 'hub_dashboard_'
+# Dashboard sessions are signed with a key kept in the data directory, so an
+# embedded dashboard (e.g. an Orca side pane) survives daemon restarts.
+DASHBOARD_SESSION_TTL = 7 * 24 * 60 * 60
+SESSION_KEY_FILE = 'dashboard_session.key'
 SESSION_TTL = 8 * 60 * 60
 TICKET_TTL = 60
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; "
@@ -36,7 +43,7 @@ class DashboardHTTP:
     def __init__(self, service):
         self.service = service
         self.tickets = {}
-        self.sessions = {}
+        self.session_key = self._load_session_key(getattr(service, 'root', None))
         self.lock = threading.Lock()
         self.revalidated = OrderedDict()
         self.result_files = {}
@@ -192,10 +199,47 @@ class DashboardHTTP:
 
     def prune(self):
         now = time.monotonic()
-        for entries in (self.tickets, self.sessions):
-            for value, expiry in list(entries.items()):
-                if expiry <= now:
-                    del entries[value]
+        for value, expiry in list(self.tickets.items()):
+            if expiry <= now:
+                del self.tickets[value]
+
+    @staticmethod
+    def _load_session_key(root):
+        """32-byte HMAC key persisted with 0600; falls back to a per-process key."""
+        if root is None:
+            return secrets.token_bytes(32)
+        path = Path(root) / SESSION_KEY_FILE
+        try:
+            if not path.exists():
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd, 'wb') as handle:
+                    handle.write(secrets.token_bytes(32))
+            if path.is_symlink():
+                raise OSError('session key must not be a symlink')
+            key = path.read_bytes()
+            if len(key) != 32:
+                raise OSError('session key has an unexpected length')
+            return key
+        except OSError as error:
+            logging.getLogger(__name__).warning('看板会话密钥不可用，重启后需重新打开看板: %s', error)
+            return secrets.token_bytes(32)
+
+    def _sign(self, payload):
+        digest = hmac.new(self.session_key, payload.encode('ascii'), hashlib.sha256).digest()
+        return base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
+
+    def issue_session(self):
+        payload = str(int(time.time()) + DASHBOARD_SESSION_TTL) + '.' + secrets.token_urlsafe(16)
+        return payload + '.' + self._sign(payload)
+
+    def session_valid(self, value):
+        parts = value.split('.') if isinstance(value, str) else []
+        if len(parts) != 3 or not re.fullmatch(r'[0-9]{1,12}', parts[0]):
+            return False
+        payload = parts[0] + '.' + parts[1]
+        if not hmac.compare_digest(parts[2], self._sign(payload)):
+            return False
+        return int(parts[0]) > time.time()
 
     @staticmethod
     def cookie_name(handler):
@@ -210,9 +254,7 @@ class DashboardHTTP:
             cookie = cookies.get(self.cookie_name(handler))
         except CookieError:
             return False
-        with self.lock:
-            self.prune()
-            return bool(cookie and cookie.value in self.sessions)
+        return bool(cookie and self.session_valid(cookie.value))
 
     @staticmethod
     def asset(name):
@@ -319,13 +361,10 @@ class DashboardHTTP:
                 self.prune()
                 if ticket not in self.tickets:
                     return self.error(handler, 401, 'UNAUTHORIZED')
-                if len(self.sessions) >= 1024:
-                    return self.error(handler, 429, 'TOO_MANY_SESSIONS')
                 del self.tickets[ticket]
-                cookie = secrets.token_urlsafe(32)
-                self.sessions[cookie] = time.monotonic() + SESSION_TTL
+            cookie = self.issue_session()
             return self.send(handler, 200, {'ok': True}, cookie=(self.cookie_name(handler) + '=' + cookie
-                + '; HttpOnly; Path=/dashboard; SameSite=Strict; Max-Age=' + str(SESSION_TTL)))
+                + '; HttpOnly; Path=/dashboard; SameSite=Strict; Max-Age=' + str(DASHBOARD_SESSION_TTL)))
         return self.error(handler, 404, 'NOT_FOUND')
 
     @staticmethod

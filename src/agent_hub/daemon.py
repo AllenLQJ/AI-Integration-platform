@@ -10,7 +10,7 @@ from urllib.parse import urlsplit, parse_qs
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from .config import adapters, private_dir, scheduler_options
+from .config import adapters, daemon_options, private_dir, scheduler_options
 from .models import HubError
 from .service import Service
 
@@ -86,7 +86,7 @@ def work_cookie_name(server):
     return 'hub_work_' + str(server.server_port)
 
 
-def make_server(service, token):
+def make_server(service, token, port=0):
     from .dashboard_http import DashboardHTTP, SESSION_TTL
     dashboard = DashboardHTTP(service)
     # cookie -> (task_id, monotonic expiry); bounded like dashboard sessions.
@@ -231,7 +231,7 @@ def make_server(service, token):
             except Exception:
                 logging.getLogger(__name__).exception('RPC 内部错误')
                 self.respond(500, {'error': {'code': 'INTERNAL_ERROR', 'message': '服务内部错误'}})
-    return HubHTTPServer(('127.0.0.1', 0), Handler, dashboard)
+    return HubHTTPServer(('127.0.0.1', port), Handler, dashboard)
 
 
 def _open_fds():
@@ -271,7 +271,15 @@ def run(root):
     token = secrets.token_urlsafe(32)
     try:
         service = Service(root, adapters(root), **scheduler_options(root))
-        server = make_server(service, token)
+        port = daemon_options(root)['port']
+        try:
+            server = make_server(service, token, port)
+        except OSError as error:
+            if not port:
+                raise
+            # A fixed port keeps embedded dashboards reachable across restarts; never fail to start over it.
+            logging.getLogger(__name__).warning('daemon.port=%s 不可用（%s），改用随机端口', port, error)
+            server = make_server(service, token)
         temporary = root / 'connection.tmp'
         temporary.write_text(json.dumps({'url': 'http://127.0.0.1:' + str(server.server_port),
                                           'token': token, 'pid': os.getpid()}), encoding='utf-8')
