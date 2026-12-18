@@ -32,6 +32,19 @@ def _wait_terminal(service, task_id, timeout=10.0):
     raise AssertionError(f'task {task_id} did not reach terminal state')
 
 
+def overwrite(path, data):
+    """Replace a file's content in place. Git for Windows hides `.git` (core.hideDotFiles),
+    and Windows refuses to open an existing hidden file for truncating writes ('w')."""
+    path = Path(path)
+    raw = data.encode('utf-8') if isinstance(data, str) else data
+    if not path.exists():
+        path.write_bytes(raw)
+        return
+    with open(path, 'r+b') as handle:
+        handle.write(raw)
+        handle.truncate()
+
+
 class _CallbackAdapter:
     capabilities = ['read_only', 'edit_worktree', 'continue']
     remote_cancel = True
@@ -76,7 +89,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
 
         def tamper(task):
             ws = Path(task['workspace'])
-            (ws / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+            overwrite(ws / '.git', f'gitdir: {fake_git}\n')
 
         service = Service(self.root / 'data', {'fake': _CallbackAdapter(tamper)})
         self.addCleanup(service.close)
@@ -144,7 +157,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         with store.connection(write=True) as db:
             db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - 30 * 86400, ident))
         # Tamper .git pointer in the worktree
-        (Path(prepared['workspace']) / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+        overwrite(Path(prepared['workspace']) / '.git', f'gitdir: {fake_git}\n')
 
         report = prune.plan(store, data_root, 7)
         self.assertFalse(marker.exists(), 'prune must not invoke git on tampered worktree')
@@ -406,7 +419,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         dot_git = target / '.git'
 
         # CRLF with exact prefix and no extra whitespace is accepted.
-        dot_git.write_bytes(f'gitdir: {gitdir}\r\n'.encode('utf-8'))
+        overwrite(dot_git, f'gitdir: {gitdir}\r\n'.encode('utf-8'))
         verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
 
         bad_dot_git_cases = [
@@ -421,13 +434,13 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         ]
         for payload in bad_dot_git_cases:
             with self.subTest(dot_git_payload=payload):
-                dot_git.write_bytes(payload)
+                overwrite(dot_git, payload)
                 with self.assertRaises(HubError) as ctx:
                     verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
                 self.assertEqual(ctx.exception.code, 'WORKSPACE_GIT_TAMPERED')
 
         # Restore .git and test commondir ambiguity.
-        dot_git.write_bytes(f'gitdir: {gitdir}\n'.encode('utf-8'))
+        overwrite(dot_git, f'gitdir: {gitdir}\n'.encode('utf-8'))
         orig_common = (gitdir / 'commondir').read_bytes()
         for payload in (
             b'../..  \n',
@@ -580,7 +593,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertEqual(report2['groups'][0]['worktrees'][0]['expected_gitdir'], p2['workspace_gitdir'])
 
         # Tamper .git after plan() and before apply().
-        (Path(p2['workspace']) / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+        overwrite(Path(p2['workspace']) / '.git', f'gitdir: {fake_git}\n')
         applied = prune.apply(store, data_root, report2)
         self.assertEqual(applied['pruned'], [])
         self.assertTrue(Path(p2['workspace']).is_dir(), 'tampered worktree must not be deleted')
