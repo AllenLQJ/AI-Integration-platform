@@ -66,7 +66,7 @@ def status(client):
 
 def main():
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait'])
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait'])
     parser.add_argument('tool', nargs='?')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')
     parser.add_argument('--data-dir')
@@ -77,8 +77,10 @@ def main():
     parser.add_argument('--history', action='store_true', help='dashboard：打开历史任务链视图而不是实时视图')
     parser.add_argument('--print-url', action='store_true', help='dashboard：只输出一次性登录地址（60 秒内有效），不打开浏览器')
     parser.add_argument('--orca', action='store_true', help='dashboard：在当前 Orca 工作区的浏览器面板打开或复用实时看板')
+    parser.add_argument('--drain', action='store_true',
+                        help='stop：先排空（不再派发新任务，等在途任务与验收结束）再退出；超时则保持运行')
     parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
-                        help='wait：最长等待秒数（1–86400）；退出码 0=全部结束，3=需人工介入，2=超时')
+                        help='wait：最长等待秒数（1–86400）；退出码 0=全部结束，3=需人工介入，2=超时。stop --drain / restart：排空最长等待秒数')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
     parser.add_argument('--ssh-host', help='已有 SSH 主机别名；调用目标机 Hub')
     parser.add_argument('--remote-python', help='目标机虚拟环境 Python 绝对路径')
@@ -224,7 +226,8 @@ def main():
                         raise SystemExit(1) from None
                     return
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
-                      client.stop() if args.command == 'stop' else
+                      client.stop(drain=args.drain, timeout_seconds=args.timeout) if args.command == 'stop' else
+                      client.restart(args.timeout) if args.command == 'restart' else
                       client.call(args.tool, arguments) if args.command == 'rpc' else
                       client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else status(client))
         except HubError as error:

@@ -78,8 +78,47 @@ class Client:
         if 'error' in response:
             raise HubError(response['error']['code'], response['error']['message'], response['error'].get('details'))
         return response['result']
-    def stop(self):
-        return self.request('/shutdown', {})
+    def stop(self, drain=False, timeout_seconds=3600, poll=.5):
+        """Stop the daemon. drain=True waits for running work and returns once it has exited.
+
+        A drain that times out leaves the daemon running and raises DRAIN_TIMEOUT.
+        """
+        if not drain:
+            return self.request('/shutdown', {})
+        started = time.monotonic()
+        pid = self._connection_pid()
+        reply = self.request('/shutdown', {'drain': True, 'timeout_seconds': timeout_seconds})
+        while True:
+            time.sleep(poll)
+            try:
+                health = self.request('/health', timeout=5)
+            except (OSError, ValueError):
+                break  # listener closed: the daemon is cleaning up
+            if not health.get('draining'):
+                raise HubError('DRAIN_TIMEOUT', '排空超时：仍有在途工作，服务继续运行',
+                               {k: health.get(k) for k in ('running', 'verifying')})
+        # Wait for the process to finish Service.close() and give up its lock, so a new
+        # daemon can start; it removes connection.json on the way out.
+        deadline = time.monotonic() + 120
+        while self._connection_pid() == pid and pid is not None and time.monotonic() < deadline:
+            time.sleep(poll)
+        return dict(reply, stopped=True, waited_seconds=round(time.monotonic() - started, 1))
+
+    def restart(self, timeout_seconds=3600):
+        """Drain and stop the running daemon (if any), then start one from the current code."""
+        try:
+            result = self.stop(drain=True, timeout_seconds=timeout_seconds)
+        except (OSError, ValueError):
+            result = {'stopped': False, 'note': '没有正在运行的后台服务'}
+        self.ensure()
+        health = self.request('/health')
+        return dict(result, restarted=True, pid=health.get('pid'), build=health.get('build'))
+
+    def _connection_pid(self):
+        try:
+            return json.loads((self.root / 'connection.json').read_text(encoding='utf-8')).get('pid')
+        except (OSError, ValueError, AttributeError):
+            return None
 
     def create_work_item(self, request_id, title='工作项', acceptance=None):
         """Create a stable collaboration container; prefer this before dispatch.

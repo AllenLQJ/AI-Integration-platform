@@ -196,7 +196,7 @@ MCP `get_result` 同样默认用 `artifacts.diff_stat`（每个文件的增删�
 
 等待由 Hub 执行，但持续续接由总控负责；不会自动唤醒已结束聊天或发桌面通知。服务关闭时等待返回 SERVICE_STOPPING，重连后继续原任务游标。
 
-更新源码后，已运行后台不会自动加载新工具。在无在途任务且明确允许停止的时机运行 `python -m agent_hub stop`，下次调用启动新版后台；重新加载 MCP 或开启新聊天刷新当前工具集（工具数量见文首）。验收脚本使用隔离服务；2026-10-10 已按用户授权重启共享后台并验证八个工具。
+更新源码后，已运行后台不会自动加载新代码。运行 `python -m agent_hub restart`：先排空（不再派发新任务，等在途任务与验收结束，排队任务留给新后台），再用当前代码启动新后台；超过 `--timeout` 秒（默认 3600）仍有在途工作则保持旧后台运行。`stop --drain` 只排空停止、不重启；普通 `stop` 会取消在途任务，结果标记 `SERVICE_STOPPED`。`status` 的 `hub.stale` 指出后台代码落后于源码；MCP `get_capabilities` 的 `runtime.stale` 同时检查后台与 MCP 进程自身，后者需在客户端重连 MCP（工具数量见文首）。验收脚本使用隔离服务；2026-10-10 已按用户授权重启共享后台并验证八个工具。
 
 编码任务使用 `edit_worktree`，以 `HEAD` 已提交版本为基线，要求已跟踪文件没有未提交修改且有基线提交。主目录可以存在未跟踪文件：这些文件保留在原目录，不复制到任务工作区，任务状态和结果的 `excluded_untracked_files` 列出未纳入的路径，`baseline` 记录提交 SHA。需要使用未提交内容时，先明确并准备相应基线。Hub 不自动提交或合并，也不会自动删除任务 worktree；数据目录增长后可手动运行 `agent-hub prune`（见下文“清理旧任务数据”）。返回 diff、变更文件和日志路径；模型说完成不等于代码测试通过。worktree 不是安全沙箱。
 
@@ -212,10 +212,12 @@ MCP `get_result` 同样默认用 `artifacts.diff_stat`（每个文件的增删�
 
 ## 诊断与验证
 
-`status` 只检查可执行路径、版本和已配置能力；账号有效性由实际任务确认。任务状态为 failed 时读取 get_result 和私有日志。出现 delivery_unknown 时先检查 Muse 原会话，不重复提交。
+`status` 只检查可执行路径、版本和已配置能力，并在 `hub` 中对比后台运行的代码与当前源码；账号有效性由实际任务确认。任务状态为 failed 时读取 get_result 和私有日志。出现 delivery_unknown 时先检查 Muse 原会话，不重复提交。
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+# 在独立 worktree 中按 CI 口径检查指定提交，测试模块并行执行（--jobs，默认 CPU 核数）
+.\.venv\Scripts\python.exe scripts/check.py HEAD
 # 明确授权后的短真实账号验收，会消耗账号额度
 .\.venv\Scripts\python.exe scripts/acceptance.py
 ```

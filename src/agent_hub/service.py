@@ -79,6 +79,8 @@ class Service:
         self.store.reuse_connections()
         self.gateway = Gateway(self.root, self.store)
         self.stopping = threading.Event()
+        # Drain: running work finishes, queued tasks wait for the next daemon (see daemon.drain).
+        self.draining = threading.Event()
         self.scheduler_wakeup = threading.Event()
         self.verification = Verification(self.store, self.gateway, self.stopping, notify=self.scheduler_wakeup.set)
         for key, attribute in {'max_files': 'max_files', 'max_bytes': 'max_total_bytes',
@@ -95,6 +97,9 @@ class Service:
         self.lock = threading.RLock()
         self.active = {}
         self.execution_lost_grace = EXECUTION_LOST_GRACE_SECONDS
+        # close() waits this long in total for cancelled runners (remote ones get longer).
+        self.worker_join_seconds = 20
+        self.remote_worker_join_seconds = 30
         self._watch_launched = {}
         self._stall_warned_at = {}
         self._execution_lost_recorded = set()
@@ -878,6 +883,11 @@ class Service:
             # within one second, without depending on an in-memory notification.
             self.scheduler_wakeup.wait(self._scheduler_delay())
 
+    def busy(self):
+        """Runners and verification/review workers still in flight (what a drain waits for)."""
+        with self.lock:
+            return {'running': len(self.active), 'verifying': len(self.verification_active)}
+
     def _dispatch_verification(self):
         """Start verification/review/rework workers; discovery failures back off without blocking execution."""
         try:
@@ -885,8 +895,10 @@ class Service:
                 rework_pending = [i for i in self.auto_rework_pending if time.monotonic() >= self.auto_rework_retry_at.get(i, 0)]
                 review_pending = [i for i in self.review_pending if time.monotonic() >= self.review_retry_at.get(i, 0)]
                 verification_room = len(self.verification_active) < self.concurrency
+            # While draining, pending verification stays recorded for the next daemon to pick up.
             pending = (self.verification.pending() + review_pending + rework_pending
-                       if verification_room and time.monotonic() >= self.verification_retry_at else [])
+                       if verification_room and time.monotonic() >= self.verification_retry_at
+                       and not self.draining.is_set() else [])
             with self.lock:
                 for ident in pending:
                     if self.stopping.is_set() or len(self.verification_active) >= self.concurrency:
@@ -989,6 +1001,9 @@ class Service:
                 pending_isolation = self._workspaces_pending_isolation()
             except Exception:
                 logging.getLogger(__name__).exception('任务看门狗扫描失败，本轮暂停派发新任务')
+                return
+            if self.draining.is_set():
+                # Queued tasks persist and start under the next daemon.
                 return
             from collections import Counter
             used_agents = Counter(a['agent'] for a in self.active.values())
@@ -1669,6 +1684,10 @@ class Service:
 
     def _finish_execution(self, task, state, result, timed_out):
         ident = task['id']
+        if (state == 'cancelled' and self.stopping.is_set() and not timed_out.is_set()
+                and self.store.get(ident)['state'] != 'cancelling'):
+            # Service.close() cancelled it, not a user: say so, so the controller can resubmit.
+            result.update(error_code='SERVICE_STOPPED', error='服务停止，任务已取消；工作未完成，可重新提交')
         uncertain = self._writer_stop_uncertain(task, state, result)
         if uncertain:
             result.setdefault(
@@ -1804,9 +1823,12 @@ class Service:
             workers = list(self.active.values())
             for active in workers:
                 active['cancel'].set()
+        # Runners stop concurrently, so they share one budget instead of 20-30 s each in turn.
+        started = time.monotonic()
         for active in workers:
-            adapter = self.adapters[active['agent']]
-            active['thread'].join(30 if getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'} else 20)
+            remote = getattr(self.adapters[active['agent']], 'cancel_scope', None) in {'remote_session', 'remote_hub_task'}
+            budget = self.remote_worker_join_seconds if remote else self.worker_join_seconds
+            active['thread'].join(max(0, started + budget - time.monotonic()))
         with self.lock:
             verifiers = list(self.verification_active.values())
         end = time.monotonic() + getattr(self, "verification_join_seconds", 20)

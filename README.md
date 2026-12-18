@@ -191,7 +191,7 @@ MCP `get_result` likewise replaces `artifacts.diff` with `artifacts.diff_stat` (
 
 Persist the last received `next_seq`. Continue with that cursor until terminal, draining remaining events while `has_more=true` before reading the final result. Pages contain at most 200 events and advance only through returned events. Resume from the last received cursor after disconnection and deduplicate by `seq`; do not resubmit a task because a wait response was lost.
 
-The orchestrator continues the wait loop. The Hub does not wake finished chats or send desktop notifications. Shutdown returns `SERVICE_STOPPING`; reconnect with the same task/cursor. Updated code/tools require an idle, authorized daemon stop with `python -m agent_hub stop`; the next call starts the new code. Reload MCP for the current tool set (see the header). Earlier eight-tool live validation is historical.
+The orchestrator continues the wait loop. The Hub does not wake finished chats or send desktop notifications. Shutdown returns `SERVICE_STOPPING`; reconnect with the same task/cursor. After updating the code, `python -m agent_hub restart` drains the daemon (no new task starts; running tasks and verification finish; queued tasks wait for the new daemon) and starts it from the current code; if work is still running after `--timeout` seconds (default 3600) the old daemon keeps running. `stop --drain` does the same without starting a new one; plain `stop` cancels running tasks, which then report `SERVICE_STOPPED`. `status` prints `hub.stale` when the daemon runs older code than the checkout, and MCP `get_capabilities` reports `runtime.stale` for the daemon and the MCP server itself; reload MCP in the client for the latter. Earlier eight-tool live validation is historical.
 
 Coding uses `edit_worktree` based on committed `HEAD`. Tracked files must be clean and a baseline commit must exist. Untracked files stay in the original directory, are excluded from the task worktree, and appear in `excluded_untracked_files`; `baseline` records the commit SHA. Deliberately prepare a baseline if uncommitted content is required. The Hub returns diffs, changed files, and log paths without automatically committing, merging, or deleting worktrees. Worktrees are not security sandboxes, and completion claims are not proof of passing tests.
 
@@ -209,10 +209,12 @@ Recorded macOS live validation did not cover strict physical-sleep deadline hand
 
 ## Diagnostics and validation
 
-`status` checks paths, versions, and configured capabilities; actual tasks establish account validity. For failures, read `get_result` and private logs. For `delivery_unknown`, inspect the original Muse session before sending again.
+`status` checks paths, versions, and configured capabilities, and under `hub` compares the code the daemon runs with the checkout; actual tasks establish account validity. For failures, read `get_result` and private logs. For `delivery_unknown`, inspect the original Muse session before sending again.
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
+# CI-equivalent check of one commit in a detached worktree, test modules in parallel (--jobs, default CPU count)
+.\.venv\Scripts\python.exe scripts/check.py HEAD
 # Explicit authorization required: this uses real accounts and quota.
 .\.venv\Scripts\python.exe scripts/acceptance.py
 ```

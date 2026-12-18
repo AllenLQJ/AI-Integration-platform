@@ -19,6 +19,43 @@ from .service import Service
 MAX_HTTP_THREADS = int(os.environ.get('AGENT_HUB_MAX_HTTP_THREADS', '64'))
 # Longest request is a 10 s wait_for_task page; it returns early once Service.stopping is set.
 REQUEST_DRAIN_SECONDS = 15
+DRAIN_DEFAULT_SECONDS = 3600
+DRAIN_POLL_SECONDS = .5
+
+
+def start_drain(server, service, timeout):
+    """Stop starting work, let running tasks and verification finish, then shut down.
+
+    Queued tasks stay queued in the database and start under the next daemon. If work
+    is still running at the deadline the drain is abandoned and dispatch resumes: a
+    drain never cancels anything (plain /shutdown does). A second request while a
+    drain is running reports it instead of starting another.
+    """
+    with _drain_lock:
+        if service.draining.is_set():
+            return dict(draining=True, already=True, **service.busy())
+        service.draining.set()
+    logging.getLogger(__name__).info('开始排空：不再派发新任务，等待在途任务结束后退出')
+
+    def wait_then_stop():
+        deadline = time.monotonic() + timeout
+        while True:
+            busy = service.busy()
+            if not any(busy.values()):
+                server.shutdown()
+                return
+            if time.monotonic() >= deadline or service.stopping.is_set():
+                break
+            time.sleep(DRAIN_POLL_SECONDS)
+        with _drain_lock:
+            service.draining.clear()
+        service.scheduler_wakeup.set()
+        logging.getLogger(__name__).warning('排空超时，仍有在途工作 %s；已恢复派发，未停止服务', busy)
+    threading.Thread(target=wait_then_stop, name='agent-hub-drain', daemon=True).start()
+    return dict(draining=True, already=False, timeout_seconds=timeout, **service.busy())
+
+
+_drain_lock = threading.Lock()
 
 
 class HubHTTPServer(ThreadingHTTPServer):
@@ -220,7 +257,8 @@ def make_server(service, token, port=0):
             if not self.authorized(): return self.respond(401, {'error': 'UNAUTHORIZED'})
             if self.path != '/health': return self.respond(404, {'error': 'NOT_FOUND'})
             return self.respond(200, {'ok': True, 'pid': os.getpid(), 'open_fds': _open_fds(),
-                                      'build': service.build})
+                                      'build': service.build, 'draining': service.draining.is_set(),
+                                      **service.busy()})
         def do_POST(self):
             if dashboard.handle(self, 'POST'):
                 return
@@ -246,6 +284,19 @@ def make_server(service, token, port=0):
                 self.end_headers()
                 return
             if self.path == '/shutdown':
+                try:
+                    size = int(self.headers.get('Content-Length', 0))
+                    if not 0 <= size <= 4096: raise ValueError('invalid size')
+                    body = json.loads(self.rfile.read(size)) if size else {}
+                    if not isinstance(body, dict): raise ValueError('not an object')
+                    drain = body.get('drain', False)
+                    timeout = body.get('timeout_seconds', DRAIN_DEFAULT_SECONDS)
+                    if type(drain) is not bool or type(timeout) not in (int, float) or not 0 <= timeout <= 86400:
+                        raise ValueError('invalid drain request')
+                except (ValueError, TypeError):
+                    return self.respond(400, {'error': {'code': 'INVALID_ARGUMENT', 'message': '停止参数不正确'}})
+                if drain:
+                    return self.respond(200, dict(start_drain(self.server, service, timeout), ok=True))
                 self.respond(200, {'ok': True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
