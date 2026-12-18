@@ -1,4 +1,5 @@
 """Antigravity CLI (agy) adapter — mode routing mirrors Codex/Cursor."""
+import json
 import os
 import re
 import shutil
@@ -298,7 +299,7 @@ class Antigravity(CLI):
             raise HubError('UNSUPPORTED_MODE', 'Antigravity does not support ' + str(mode))
         args += [
             '-p', task['prompt'],
-            '--output-format', 'text',
+            '--output-format', 'stream-json',
             '--add-dir', task['workspace'],
         ]
         if task.get('resume_session'):
@@ -312,10 +313,38 @@ class Antigravity(CLI):
         return args
 
     def parse(self, output):
+        """Read the final stream-json result; live steps were already emitted as events.
+
+        Plain text (an agy build without stream-json) is still accepted as the answer.
+        """
         text = (output or '').rstrip('\r\n')
         if not text.strip():
             raise HubError('INVALID_OUTPUT', 'Antigravity returned empty output')
-        return {'answer': text}
+        result, structured = None, False
+        for line in text.splitlines():
+            try:
+                record = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get('event') in {'init', 'step_update', 'result'}:
+                structured = True
+                if record.get('event') == 'result' and isinstance(record.get('result'), dict):
+                    result = record['result']
+        if not structured:
+            return {'answer': text}
+        if result is None:
+            raise HubError('INVALID_OUTPUT', 'Antigravity stream ended without a result record')
+        if result.get('status') != 'SUCCESS':
+            raise HubError('CLI_FAILED', 'Antigravity 回合未成功: ' + str(result.get('status'))[:100],
+                           {'agy_status': str(result.get('status'))[:100]})
+        answer = result.get('response') if isinstance(result.get('response'), str) else ''
+        if not answer.strip():
+            raise HubError('INVALID_OUTPUT', 'Antigravity returned an empty response')
+        parsed = {'answer': answer.rstrip('\r\n')}
+        usage = result.get('usage')
+        if isinstance(usage, dict):
+            parsed['usage'] = {k: v for k, v in usage.items() if type(v) is int}
+        return parsed
 
     def _prepare_readonly_workspace(self, original):
         """Return (workspace_path, cleanup_callable) that must not touch *original*."""

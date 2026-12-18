@@ -4,6 +4,7 @@ import subprocess
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from pathlib import Path
@@ -181,6 +182,7 @@ def run_process(argv, cwd, env, cancel, deadline, log_dir, event, allow_hub_even
         from .store import Store
         tool_names = {}
         session_seen = False
+        agy = AgyStream()
         with path.open('w', encoding='utf-8') as log:
             for line in iter(lambda: stream.readline(MAX_LINE_BYTES + 1), b''):
                 if len(line) > MAX_LINE_BYTES:
@@ -210,6 +212,9 @@ def run_process(argv, cwd, env, cancel, deadline, log_dir, event, allow_hub_even
                         if allow_hub_events:
                             entry = data['hub_event']
                             event(entry['kind'], entry['data'])
+                    elif structured and parse_cli_events and isinstance(data, dict) and data.get('event') in AGY_EVENTS:
+                        for kind, payload in agy.events(data):
+                            event(kind, payload)
                     elif structured and parse_cli_events and isinstance(data, dict):
                         initialization = data.get('type') == 'thread.started' or (data.get('type') == 'system' and data.get('subtype') == 'init')
                         first_init = initialization and not session_seen
@@ -705,6 +710,101 @@ def stream_events(data):
         yield 'activity', {k: v for k, v in mapped['activity'].items() if v is not None}
 
 
+AGY_EVENTS = frozenset({'init', 'step_update', 'result'})
+AGY_READ_TOOLS = frozenset({'view_file', 'read_file', 'view_file_outline', 'list_dir', 'grep_search',
+                            'find_by_name', 'read_url_content', 'read_resource', 'read_browser_page'})
+AGY_WRITE_TOOLS = frozenset({'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content',
+                             'sed_file', 'notebook_edit'})
+AGY_COMMAND_TOOLS = frozenset({'run_command', 'send_command_input', 'command_status', 'notebook_execution'})
+_AGY_EXIT = re.compile(r'exited with code (-?[0-9]{1,4})')
+
+
+class AgyStream:
+    """Map Antigravity (agy) --output-format stream-json records onto Hub events.
+
+    agy emits init, step_update (user_input / agent_response / tool, ACTIVE→DONE)
+    and a final result. Tool steps become tool/activity events through the same
+    whitelist as Codex items; agent text deltas are buffered per step and emitted
+    as one message when the step completes. Stateful, one instance per stream.
+    """
+
+    def __init__(self):
+        self.session_seen = False
+        self.started = set()
+        self.text = {}
+
+    @staticmethod
+    def _item(step, index):
+        info = step.get('tool_info') if isinstance(step.get('tool_info'), dict) else {}
+        params = info.get('parameters') if isinstance(info.get('parameters'), dict) else {}
+        name = step.get('tool_name') or info.get('name') or 'unknown'
+        item = {'id': 'agy-' + str(index), 'tool': name}
+        path = next((params[k] for k in ('Path', 'AbsolutePath', 'TargetFile', 'DirectoryPath', 'SearchPath',
+                                         'SearchDirectory', 'File') if isinstance(params.get(k), str)), None)
+        output = info.get('output') if isinstance(info.get('output'), str) else None
+        if name in AGY_READ_TOOLS:
+            item.update(type='file_read', path=path)
+        elif name in AGY_WRITE_TOOLS:
+            item.update(type='file_edit', path=path)
+        elif name in AGY_COMMAND_TOOLS:
+            item.update(type='command_execution', command=params.get('CommandLine') or params.get('Input') or name)
+            match = _AGY_EXIT.search(output or '')
+            if match:
+                item['exit_code'] = int(match.group(1))
+            if output:
+                item['aggregated_output'] = output
+        else:
+            item.update(type='mcp_tool_call')
+        return item
+
+    def events(self, data):
+        kind = data.get('event')
+        if kind == 'init':
+            session_id = data.get('conversation_id')
+            if isinstance(session_id, str) and session_id and not self.session_seen:
+                self.session_seen = True
+                yield 'session', {'session_id': session_id, 'source': 'cli_init'}
+                yield 'progress', {'type': 'round.started', 'message': '执行器初始化本轮'}
+            return
+        if kind == 'result':
+            result = data.get('result') if isinstance(data.get('result'), dict) else {}
+            status = str(result.get('status', ''))[:100]
+            yield 'progress', {'type': 'turn.completed' if status == 'SUCCESS' else 'turn.failed', 'message': status}
+            return
+        step = data.get('step_update') if isinstance(data.get('step_update'), dict) else {}
+        index, state, step_type = step.get('step_index'), step.get('state'), step.get('step_type')
+        if type(index) is not int:
+            return
+        if step_type == 'agent_response':
+            if isinstance(step.get('text_delta'), str):
+                self.text[index] = (self.text.get(index, '') + step['text_delta'])[-4000:]
+            if state != 'ACTIVE':
+                text = self.text.pop(index, '').strip()
+                if text:
+                    yield 'message', {'message': _clip(text, 1000), 'role': 'assistant',
+                                      'provider_message_id': 'agy-' + str(index)}
+            return
+        if step_type != 'tool':
+            return
+        if state == 'ACTIVE':
+            if index in self.started:
+                return
+            self.started.add(index)
+            phase = 'started'
+        else:
+            phase = 'completed'
+        item = self._item(step, index)
+        if phase == 'completed' and state != 'DONE':
+            item['error'] = str(state)[:100]
+        activity, tool_payload = _operation_from_item(item, phase)
+        if tool_payload:
+            yield 'tool', {k: tool_payload[k] for k in (
+                'name', 'status', 'tool_use_id', 'operation', 'activity_kind', 'completeness')
+                if k in tool_payload and tool_payload[k] is not None}
+        if activity:
+            yield 'activity', activity
+
+
 def log_record(data):
     """Keep parseable final replies, but omit complete tool inputs/file contents."""
     if not isinstance(data, dict):
@@ -725,4 +825,10 @@ def log_record(data):
         data['message'] = message
     if data.get('type') in {'tool_call', 'tool_result'}:
         data = {k: v for k, v in data.items() if k in {'type', 'subtype', 'name', 'is_error', 'session_id'}}
+    step = data.get('step_update')
+    if data.get('event') == 'step_update' and isinstance(step, dict) and step.get('step_type') == 'tool':
+        data['step_update'] = {k: v for k, v in step.items() if k in {
+            'conversation_id', 'step_index', 'state', 'step_type', 'tool_name', 'duration_seconds'}}
+    if data.get('event') == 'init' and isinstance(data.get('init'), dict):
+        data['init'] = {k: v for k, v in data['init'].items() if k in {'permission_mode'}}
     return data
