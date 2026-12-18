@@ -1,4 +1,5 @@
 import json
+import re
 import os
 from pathlib import Path
 from .adapters.codex import Codex
@@ -272,6 +273,25 @@ def remote_node_declaration(name, item, host):
         raise HubError('INVALID_CONFIG', 'remote 节点必须显式声明 platform 为 darwin/windows/linux')
     return (item.get('node_id', 'ssh-' + name), os_platform,
             item.get('host_id', 'ssh-host-' + hashlib.sha256(host.encode()).hexdigest()[:32]))
+
+
+DEFAULT_CONTROLLER_REF_PREFIXES = ('review/', 'stage/')
+
+
+def ref_integrity_options(root):
+    """Branch namespaces the controller owns; their add/delete never blocks a merge."""
+    path = Path(root) / 'config.json'
+    config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    values = config.get('ref_integrity', {})
+    if not isinstance(values, dict) or set(values) - {'controller_ref_prefixes'}:
+        raise HubError('INVALID_CONFIG', 'ref_integrity 必须为对象，且仅含 controller_ref_prefixes')
+    prefixes = values.get('controller_ref_prefixes', list(DEFAULT_CONTROLLER_REF_PREFIXES))
+    if (not isinstance(prefixes, list) or len(prefixes) > 20
+            or any(not isinstance(p, str) or not re.fullmatch(r'[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*/', p)
+                   or p.startswith('hub/') for p in prefixes)):
+        raise HubError('INVALID_CONFIG',
+                       'ref_integrity.controller_ref_prefixes 须为最多 20 个以 / 结尾的分支前缀（不含 refs/heads/，不得为 hub/）')
+    return {'controller_ref_prefixes': tuple(prefixes)}
 
 
 def artifact_transfer_options(root):

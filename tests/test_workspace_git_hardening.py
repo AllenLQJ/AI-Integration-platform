@@ -233,6 +233,82 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             for e in events
         ))
 
+    def _known_task(self, service, request_id):
+        with service.lock:
+            other = service.store.create(request_id, dict(agent='fake', prompt='x', cwd=str(self.repo),
+                                                          mode='edit_worktree', timeout_seconds=10))
+            service.store.update(other['id'], state='cancelled')
+        return other['id']
+
+    def _run_edit_task(self, service, request_id, callback):
+        service.adapters['fake'].callback = callback
+        submitted = service.call('submit_task', with_work_item(service, dict(
+            request_id=request_id, agent='fake', prompt='refs', cwd=str(self.repo), mode='edit_worktree')))
+        task = _wait_terminal(service, submitted['id'])
+        result = service.call('get_result', {'task_id': task['id']})
+        events = service.call('get_events', {'task_id': task['id']})['events']
+        return service.store.get(task['id']), result, events
+
+    def test_ref_changes_from_hub_tasks_and_controller_namespaces_are_attributed(self):
+        service = Service(self.root / 'data', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+        created_id = self._known_task(service, 'other-created')
+        running_id = self._known_task(service, 'other-running')
+        git(self.repo, 'branch', 'hub/' + running_id)
+
+        def touch_refs(task):
+            target = Path(task['workspace'])
+            git(target, 'branch', 'review/x')
+            git(target, 'branch', 'stage/y')
+            git(target, 'branch', 'hub/' + created_id)
+            # The other task's executor commits on its own branch while this task runs.
+            (target / 'tracked.txt').write_text('base\nother\n', encoding='utf-8')
+            git(target, 'commit', '-am', 'own work')
+            git(target, 'update-ref', 'refs/heads/hub/' + running_id, 'HEAD')
+            # That task finished after this one started (its last update is newer).
+            with service.store.connection(write=True) as db:
+                db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time(), running_id))
+
+        task, result, events = self._run_edit_task(service, 'req-attr', touch_refs)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'attributed', info)
+        self.assertEqual(info['changed'], [])
+        reasons = {item['ref']: item['attributed_to'] for item in info['attributed']}
+        self.assertEqual(reasons, {
+            'refs/heads/review/x': 'controller_namespace',
+            'refs/heads/stage/y': 'controller_namespace',
+            'refs/heads/hub/' + created_id: 'hub_task_lifecycle',
+            'refs/heads/hub/' + running_id: 'hub_task_commits',
+        })
+        self.assertIsNot(result.get('merge_blocked'), True)
+        self.assertFalse(task.get('workspace_quarantined'))
+        self.assertTrue(any(e['kind'] == 'system' and e['data'].get('event') == 'ref_integrity_attributed'
+                            for e in events))
+        self.assertFalse(any(e['kind'] == 'system' and e['data'].get('event') == 'ref_integrity_changed'
+                             for e in events))
+
+    def test_unexplained_ref_changes_still_block_and_quarantine(self):
+        service = Service(self.root / 'data', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+        stranger = 'f' * 32
+
+        def touch_refs(task):
+            target = Path(task['workspace'])
+            git(target, 'branch', 'review/x')
+            git(target, 'branch', 'hub/' + stranger)
+            (target / 'tracked.txt').write_text('base\nmoved\n', encoding='utf-8')
+            git(target, 'commit', '-am', 'move main')
+            git(target, 'update-ref', 'refs/heads/main', 'HEAD')
+
+        task, result, events = self._run_edit_task(service, 'req-mixed', touch_refs)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'changed')
+        self.assertEqual(sorted(item['ref'] for item in info['changed']),
+                         ['refs/heads/hub/' + stranger, 'refs/heads/main'])
+        self.assertEqual([item['ref'] for item in info['attributed']], ['refs/heads/review/x'])
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+
     def test_safe_config_and_env_prevent_hooks_fsmonitor_and_ext_diff(self):
         hook_marker = self.root / 'hook_triggered.txt'
         fsmon_marker = self.root / 'fsmon_triggered.txt'

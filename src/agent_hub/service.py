@@ -3,6 +3,7 @@ import json
 import logging
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -69,8 +70,9 @@ class Service:
     def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None):
         self.root = Path(data_dir)
         self.root.mkdir(parents=True, exist_ok=True)
-        from .config import verification_options
+        from .config import ref_integrity_options, verification_options
         verification_config = verification_options(self.root)
+        self.controller_ref_prefixes = ref_integrity_options(self.root)['controller_ref_prefixes']
         self.stall_warn_default, self.stall_warn_seconds = self._load_stall_warn_seconds()
         self.store = Store(self.root / 'tasks.db')
         self.event_condition = self.store.event_condition
@@ -1428,6 +1430,50 @@ class Service:
         if info.get('status') == 'changed' and info.get('changed'):
             self._mark_workspace_quarantined(task)
 
+    def _ref_change_reason(self, task, item):
+        """Why another branch changed during this task, if Hub can tell; None otherwise."""
+        ref, change = item.get('ref'), item.get('change')
+        if not isinstance(ref, str) or not ref.startswith('refs/heads/'):
+            return None
+        name = ref[len('refs/heads/'):]
+        other_id = name[len('hub/'):] if name.startswith('hub/') else None
+        if other_id is not None:
+            if not re.fullmatch(r'[0-9a-f]{32}', other_id) or other_id == task['id']:
+                return None
+            try:
+                other = self.store.get(other_id)
+            except HubError:
+                return None
+            if change in {'added', 'deleted'}:
+                # Hub creates hub/<id> at prepare and deletes it at cleanup/prune.
+                return 'hub_task_lifecycle'
+            if (change == 'moved' and other.get('mode') == 'edit_worktree'
+                    and other.get('updated', 0) >= task.get('created', 0)):
+                # That task's own executor committed while this one ran.
+                return 'hub_task_commits'
+            return None
+        if change in {'added', 'deleted'} and name.startswith(self.controller_ref_prefixes):
+            return 'controller_namespace'
+        return None
+
+    def _attribute_ref_changes(self, task, info):
+        """Split changed refs into attributable ones (no block) and unexplained ones."""
+        if not isinstance(info, dict) or info.get('status') != 'changed' or not info.get('changed'):
+            return info
+        unexplained, attributed = [], []
+        for item in info['changed']:
+            reason = self._ref_change_reason(task, item) if isinstance(item, dict) else None
+            if reason:
+                attributed.append(dict(item, attributed_to=reason))
+            else:
+                unexplained.append(item)
+        if not attributed:
+            return info
+        if unexplained:
+            return dict(info, changed=unexplained, attributed=attributed)
+        return {'status': 'attributed', 'changed': [], 'attributed': attributed, 'merge_blocked': False,
+                'note': '其他分支的变化均来自 Hub 自身任务的分支或总控命名空间，未阻断合并'}
+
     @staticmethod
     def _ref_integrity_summary(result):
         info = result.get('ref_integrity')
@@ -1443,6 +1489,10 @@ class Service:
             'status': info.get('status'),
             'changed': changed_refs,
         }
+        attributed = [item['ref'] for item in info.get('attributed') or []
+                      if isinstance(item, dict) and isinstance(item.get('ref'), str)]
+        if attributed:
+            summary['attributed'] = attributed
         if isinstance(info.get('source'), str) and info['source']:
             summary['source'] = info['source']
         if 'merge_blocked' in info and isinstance(info['merge_blocked'], bool):
@@ -1611,7 +1661,7 @@ class Service:
                 })
             if task.get('mode') == 'edit_worktree' and (task.get('workspace') or task.get('ref_snapshot') is not None):
                 try:
-                    ref_integrity = self.workspaces.check_ref_integrity(task)
+                    ref_integrity = self._attribute_ref_changes(task, self.workspaces.check_ref_integrity(task))
                 except HubError as error:
                     ref_integrity = {
                         'status': 'error',
@@ -1631,6 +1681,12 @@ class Service:
                             'merge_blocked': True,
                             'changed': ref_integrity.get('changed', []),
                             **({'note': ref_integrity['note']} if 'note' in ref_integrity else {}),
+                        })
+                    elif status == 'attributed':
+                        self.store.event(ident, 'system', {
+                            'event': 'ref_integrity_attributed',
+                            'merge_blocked': False,
+                            'attributed': ref_integrity.get('attributed', []),
                         })
                     elif status not in ('not_checked', 'unchanged', None):
                         self.store.event(ident, 'system', {

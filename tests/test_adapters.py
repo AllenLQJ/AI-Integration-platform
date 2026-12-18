@@ -62,6 +62,29 @@ class AdapterTests(unittest.TestCase):
                 (root / 'config.json').write_text(json.dumps({'agents': {name: {'enabled': False}}}), encoding='utf-8')
                 self.assertNotIn(name, adapters(root))
 
+    def test_ref_integrity_controller_prefixes_config(self):
+        from agent_hub.config import ref_integrity_options
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(ref_integrity_options(root)['controller_ref_prefixes'], ('review/', 'stage/'))
+            (root / 'config.json').write_text(json.dumps({'ref_integrity': {'controller_ref_prefixes': ['ops/snap/']}}), encoding='utf-8')
+            self.assertEqual(ref_integrity_options(root)['controller_ref_prefixes'], ('ops/snap/',))
+            bad_sections = [
+                {'controller_ref_prefixes': ['review']},      # must end with /
+                {'controller_ref_prefixes': ['hub/']},        # Hub task namespace is never ignorable
+                {'controller_ref_prefixes': ['bad name/']},
+                {'controller_ref_prefixes': ['']},
+                {'controller_ref_prefixes': 'review/'},       # not a list
+                {'controller_ref_prefixes': [1]},
+                {'controller_ref_prefixes': [], 'extra': 1},  # unknown key
+            ]
+            for section in bad_sections:
+                with self.subTest(section=section):
+                    (root / 'config.json').write_text(json.dumps({'ref_integrity': section}), encoding='utf-8')
+                    with self.assertRaises(HubError) as caught:
+                        ref_integrity_options(root)
+                    self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
     def test_codex_reasoning_effort_option_and_example_config(self):
         from agent_hub.config import DEFAULT_CODEX_MODEL, adapters as load_adapters
         adapter = Codex('codex.exe', model='test-model', reasoning_effort='medium')
