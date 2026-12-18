@@ -153,8 +153,6 @@ class WorkbenchBrowserTests(unittest.TestCase):
         self.service.max_auto_rework = 0
         self.token = 'browser-private-token'
         self.server = make_server(self.service, self.token)
-        # ThreadingHTTPServer 默认不跟踪请求线程；改为跟踪，server_close() 才会等待仍在读写 data 的长轮询结束。
-        self.server.daemon_threads = False
         self.worker = threading.Thread(target=self.server.serve_forever, daemon=True); self.worker.start()
         self.origin = 'http://127.0.0.1:' + str(self.server.server_port)
         self.chrome = Chrome(chrome_path(), str(self.root / 'profile'))

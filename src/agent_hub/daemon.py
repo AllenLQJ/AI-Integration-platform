@@ -17,6 +17,8 @@ from .models import HubError
 from .service import Service
 
 MAX_HTTP_THREADS = int(os.environ.get('AGENT_HUB_MAX_HTTP_THREADS', '64'))
+# Longest request is a 10 s wait_for_task page; it returns early once Service.stopping is set.
+REQUEST_DRAIN_SECONDS = 15
 
 
 class HubHTTPServer(ThreadingHTTPServer):
@@ -25,6 +27,10 @@ class HubHTTPServer(ThreadingHTTPServer):
     def __init__(self, address, handler, dashboard):
         self.dashboard = dashboard
         self._thread_limiter = threading.BoundedSemaphore(max(8, MAX_HTTP_THREADS))
+        # process_request below bypasses ThreadingMixIn's thread tracking, so count
+        # in-flight requests here; server_close() waits for them.
+        self._inflight = 0
+        self._inflight_changed = threading.Condition()
         super().__init__(address, handler)
 
     def process_request(self, request, client_address):
@@ -32,19 +38,32 @@ class HubHTTPServer(ThreadingHTTPServer):
         if not self._thread_limiter.acquire(blocking=False):
             self.close_request(request)
             return
+        with self._inflight_changed:
+            self._inflight += 1
         try:
             thread = threading.Thread(target=self._process_request_bounded,
                                       args=(request, client_address), daemon=True)
             thread.start()
         except BaseException:
-            self._thread_limiter.release()
+            self._request_done()
             raise
 
     def _process_request_bounded(self, request, client_address):
         try:
             self.process_request_thread(request, client_address)
         finally:
-            self._thread_limiter.release()
+            self._request_done()
+
+    def _request_done(self):
+        self._thread_limiter.release()
+        with self._inflight_changed:
+            self._inflight -= 1
+            self._inflight_changed.notify_all()
+
+    def wait_for_requests(self, timeout):
+        """Wait until no request is being handled; False if some are still running at timeout."""
+        with self._inflight_changed:
+            return self._inflight_changed.wait_for(lambda: self._inflight == 0, timeout)
 
     # On Windows SO_REUSEADDR lets another process bind the same port and receive
     # requests (and the management bearer); bind exclusively there instead.
@@ -62,6 +81,10 @@ class HubHTTPServer(ThreadingHTTPServer):
     def server_close(self):
         try:
             super().server_close()
+            # A request still running would reopen the database after Service.close()
+            # (and recreate files in a data directory being removed).
+            if not self.wait_for_requests(REQUEST_DRAIN_SECONDS):
+                logging.getLogger(__name__).warning('仍有请求未结束，按超时继续关闭')
         finally:
             self.dashboard.close()
 
@@ -311,6 +334,9 @@ def run(root):
         stop_on_sigterm(server)
         server.serve_forever()
     finally:
+        if service:
+            # Long polls return once stopping is set, so server_close() need not wait them out.
+            service.stopping.set(); service.store.notify_change()
         if server: server.server_close()
         if service: service.close()
         if descriptor.exists(): descriptor.unlink()

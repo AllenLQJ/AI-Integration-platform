@@ -575,6 +575,9 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         self.assertIn('EXECUTION_LOST', summary['review']['reason'])
 
     def _reviewing_pair(self, run, *, agent='fake', workspace=None):
+        # The pair must stay queued until the test dispatches it: a scheduler pass in
+        # between would fail the unavailable reviewer before the parent looks at it.
+        self._stop_scheduler()
         directory = workspace or (self.root / ('review-' + run))
         directory.mkdir(parents=True, exist_ok=True)
         parent = self.service.store.create('parent-' + run, dict(

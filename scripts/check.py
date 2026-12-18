@@ -1,11 +1,12 @@
 """Controller check run for one commit of this repository: pinned SHA, CI-equivalent suites.
 
-    .venv/bin/python scripts/check.py <SHA-or-ref> [--keep] [--tail N]
+    .venv/bin/python scripts/check.py <SHA-or-ref> [--keep] [--tail N] [--jobs N]
 
 Creates a detached worktree outside the repository, verifies `git rev-parse HEAD`
 equals the requested commit, then runs the same suites as CI:
   1. scripts/sync_skills.py --check
-  2. PYTHONPATH=src <python> -m unittest discover -s tests
+  2. PYTHONPATH=src <python> -m unittest discover -s tests, one process per test
+     module across --jobs workers (default: CPU count; --jobs 1 runs one discover)
   3. node --test tests/frontend/*.mjs   (skipped with a note if node is missing)
 Only the last lines of each step are printed, prefixed by the full SHA, so the
 result can be archived next to the review. The worktree is removed unless
@@ -14,10 +15,13 @@ Uses the interpreter running this script; run it with the project .venv.
 """
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,10 +32,7 @@ def git(*args, cwd=ROOT):
 
 
 def run_step(name, argv, cwd, env_extra, tail, summary_prefixes=()):
-    # Tests must never reach the developer's real Orca window.
-    env = {k: v for k, v in os.environ.items() if not k.startswith('ORCA_')}
-    env.update(env_extra)
-    completed = subprocess.run(argv, cwd=cwd, env=env, capture_output=True, text=True)
+    completed = subprocess.run(argv, cwd=cwd, env=_test_env(env_extra), capture_output=True, text=True)
     lines = (completed.stdout + completed.stderr).rstrip().splitlines()
     status = 'PASS' if completed.returncode == 0 else f'FAIL (exit {completed.returncode})'
     print(f'--- {name}: {status}')
@@ -41,11 +42,62 @@ def run_step(name, argv, cwd, env_extra, tail, summary_prefixes=()):
     return completed.returncode == 0
 
 
+def _test_env(extra):
+    # Tests must never reach the developer's real Orca window.
+    env = {k: v for k, v in os.environ.items() if not k.startswith('ORCA_')}
+    env.update(extra)
+    return env
+
+
+def run_unittest_parallel(cwd, jobs, tail):
+    """One `unittest discover -p <module>` process per test module, largest first.
+
+    Modules are independent processes, so tests keep the isolation of a serial
+    run; the largest files start first so the slowest modules do not finish last.
+    """
+    modules = sorted((cwd / 'tests').glob('test_*.py'), key=lambda path: (-path.stat().st_size, path.name))
+    env = _test_env({'PYTHONPATH': 'src'})
+
+    def run(path):
+        started = time.monotonic()
+        completed = subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', path.name],
+                                   cwd=cwd, env=env, capture_output=True, text=True)
+        return path.name, completed, time.monotonic() - started
+
+    started = time.monotonic()
+    with ThreadPoolExecutor(max(1, jobs)) as pool:
+        results = list(pool.map(run, modules))
+    wall = time.monotonic() - started
+    total = skipped = 0
+    failed = []
+    for name, completed, _ in results:
+        output = completed.stdout + completed.stderr
+        ran = re.search(r'^Ran (\d+) tests? in', output, re.M)
+        total += int(ran.group(1)) if ran else 0
+        skip = re.search(r'^(?:OK|FAILED) \(.*?skipped=(\d+)', output, re.M)
+        skipped += int(skip.group(1)) if skip else 0
+        if completed.returncode != 0 or not ran:
+            failed.append((name, output))
+    status = 'PASS' if not failed else f'FAIL ({len(failed)} module(s))'
+    print(f'--- python unittest ({jobs} jobs): {status}')
+    print(f'    Ran {total} tests in {len(modules)} modules, wall {wall:.1f}s')
+    print('    ' + ('OK' if not failed else 'FAILED') + (f' (skipped={skipped})' if skipped else ''))
+    for name, output in failed:
+        lines = output.rstrip().splitlines()
+        picked = [line for line in lines if line.startswith(('FAIL:', 'ERROR:'))]
+        print(f'    -- {name}')
+        for line in picked + lines[-tail:]:
+            print('       ' + line)
+    return not failed
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Run CI-equivalent checks on a pinned commit.')
     parser.add_argument('commit', help='SHA or ref to check')
     parser.add_argument('--keep', action='store_true', help='keep the detached worktree for inspection')
     parser.add_argument('--tail', type=int, default=4, help='lines of output to show per step')
+    parser.add_argument('--jobs', type=int, default=os.cpu_count() or 1,
+                        help='parallel test-module processes (default: CPU count; 1 = one serial discover)')
     args = parser.parse_args(argv)
     try:
         sha = git('rev-parse', '--verify', args.commit + '^{commit}')
@@ -61,17 +113,20 @@ def main(argv=None):
             print(f'checkout mismatch: wanted {sha}, got {actual}', file=sys.stderr)
             return 2
         print(f'check {sha}  python={sys.executable}')
-        steps = [
-            ('skill mirrors', [sys.executable, 'scripts/sync_skills.py', '--check'], {}, ()),
-            ('python unittest', [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'], {'PYTHONPATH': 'src'}, ()),
-        ]
+        steps = [('skill mirrors', [sys.executable, 'scripts/sync_skills.py', '--check'], {}, ())]
+        if args.jobs <= 1:
+            steps.append(('python unittest', [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'],
+                          {'PYTHONPATH': 'src'}, ()))
         frontend = sorted(str(p.relative_to(worktree)) for p in (worktree / 'tests' / 'frontend').glob('*.mjs'))
         node = shutil.which('node')
         if frontend and node:
             steps.append(('frontend node --test', [node, '--test', *frontend], {}, ('ℹ tests', 'ℹ pass', 'ℹ fail')))
         elif frontend:
             print('--- frontend node --test: SKIPPED (node not found)')
-        results = [run_step(name, cmd, worktree, env, args.tail, pick) for name, cmd, env, pick in steps]
+        results = [run_step(name, cmd, worktree, env, args.tail, pick) for name, cmd, env, pick in steps[:1]]
+        if args.jobs > 1:
+            results.append(run_unittest_parallel(worktree, args.jobs, args.tail))
+        results += [run_step(name, cmd, worktree, env, args.tail, pick) for name, cmd, env, pick in steps[1:]]
         ok = all(results)
         print(f'result {sha}: {"PASS" if ok else "FAIL"}')
         return 0 if ok else 1

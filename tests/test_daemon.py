@@ -115,6 +115,39 @@ class DaemonTests(unittest.TestCase):
                     process.kill(); process.wait()
 
 
+    def test_server_close_waits_for_in_flight_requests(self):
+        # The handler threads are started outside ThreadingMixIn's tracking; a request
+        # still running after close reopened tasks.db inside a directory being removed.
+        with tempfile.TemporaryDirectory() as td:
+            service = Service(td, {'fake': Fake()})
+            server = make_server(service, 'secret')
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            entered, finished = threading.Event(), threading.Event()
+            original = service.call
+
+            def slow_call(tool, arguments):
+                entered.set(); time.sleep(.6)
+                try:
+                    return original(tool, arguments)
+                finally:
+                    finished.set()
+            service.call = slow_call
+            request = urllib.request.Request(
+                'http://127.0.0.1:%d/rpc' % server.server_port,
+                data=json.dumps({'tool': 'list_agents', 'arguments': {}}).encode(),
+                headers={'Authorization': 'Bearer secret', 'Content-Type': 'application/json'})
+            client = threading.Thread(target=lambda: urllib.request.urlopen(request, timeout=10).read(), daemon=True)
+            try:
+                client.start()
+                self.assertTrue(entered.wait(5))
+                server.shutdown(); thread.join()
+                server.server_close()
+                self.assertTrue(finished.is_set(), 'server_close returned while a request was running')
+            finally:
+                client.join(5)
+                service.close()
+
+
 class DaemonPortTests(unittest.TestCase):
     def test_reuse_address_is_disabled_only_on_windows(self):
         from agent_hub.daemon import HubHTTPServer

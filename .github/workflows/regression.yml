@@ -48,7 +48,8 @@ jobs:
       - name: Check canonical skill mirrors
         run: python scripts/sync_skills.py --check
       - name: Full Python regression
-        run: python -m pytest tests -v
+        # One worker per CPU; loadfile keeps each module's tests in one process, as in a serial run.
+        run: python -m pytest tests -v -n auto --dist loadfile
       - name: Dashboard frontend regression
         run: node --test tests/frontend/*.mjs
       - name: Build wheel
