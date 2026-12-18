@@ -6,6 +6,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 from .models import DEFAULT_WORKSPACE_ISOLATION, WORKSPACE_ISOLATIONS, HubError
 
@@ -431,6 +432,25 @@ def git_common_dir(cwd):
     raw = git(base, 'rev-parse', '--git-common-dir').strip()
     path = Path(raw) if Path(raw).is_absolute() else (base / raw)
     return path.resolve()
+
+
+_worktree_locks = {}
+_worktree_locks_guard = threading.Lock()
+
+
+@contextmanager
+def worktree_admin_lock(common_dir):
+    """Serialize `git worktree add/remove` on one repository within this process.
+
+    Concurrent adds race on .git/worktrees: one add can read another's half-written
+    entry (`failed to read .git/worktrees/<x>/commondir`), 2 of 240 adds at 30-way.
+    Edit tasks and read-only Antigravity copies on the same repository run at once.
+    """
+    key = str(Path(common_dir).resolve())
+    with _worktree_locks_guard:
+        lock = _worktree_locks.setdefault(key, threading.Lock())
+    with lock:
+        yield
 
 
 def snapshot_refs(cwd):
@@ -875,7 +895,8 @@ class WorktreeBackend(IsolationBackend):
         self.root.mkdir(parents=True, exist_ok=True)
         target = self.root / task['id']
         branch = 'hub/' + task['id']
-        git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
+        with worktree_admin_lock(expected_commondir):
+            git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
         actual_gitdir, actual_common = verify_worktree_git_pointers(
             target, expected_commondir=expected_commondir)
         ref_snapshot = snapshot_refs(cwd)
@@ -911,7 +932,8 @@ class WorktreeBackend(IsolationBackend):
                 expected_gitdir=expected_gitdir,
                 expected_commondir=expected_commondir,
             )
-            removed = run_safe_git(item['cwd'], 'worktree', 'remove', str(path), timeout=60)
+            with worktree_admin_lock(expected_commondir or git_common_dir(item['cwd'])):
+                removed = run_safe_git(item['cwd'], 'worktree', 'remove', str(path), timeout=60)
             if removed.returncode:
                 return '移除 worktree 失败：' + removed.stderr.strip()[:200]
         branch_name = item.get('workspace_branch') or ('hub/' + item['task_id'])

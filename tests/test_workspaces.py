@@ -23,6 +23,39 @@ class WorkspaceArtifactTests(unittest.TestCase):
         git(self.repo, 'add', 'tracked.txt')
         git(self.repo, 'commit', '-m', 'init')
 
+    def test_worktree_adds_and_removes_on_one_repository_are_serialized(self):
+        # Concurrent `git worktree add` races on .git/worktrees (2 of 240 failed at 30-way).
+        from concurrent.futures import ThreadPoolExecutor
+        from agent_hub import workspaces as module
+        active, peak, guard = [0], [0], threading.Lock()
+        real = module.run_safe_git
+
+        def tracking(cwd, *args, **kwargs):
+            admin = args[:1] == ('worktree',) and args[1:2] in {('add',), ('remove',)}
+            if admin:
+                with guard:
+                    active[0] += 1
+                    peak[0] = max(peak[0], active[0])
+                time.sleep(.05)
+            try:
+                return real(cwd, *args, **kwargs)
+            finally:
+                if admin:
+                    with guard:
+                        active[0] -= 1
+        ws = Workspaces(self.root / 'data')
+        with patch.object(module, 'run_safe_git', tracking):
+            with ThreadPoolExecutor(6) as pool:
+                prepared = list(pool.map(lambda i: ws.prepare(dict(id='c%d' % i, cwd=str(self.repo), mode='edit_worktree')),
+                                         range(6)))
+            self.assertEqual(len({p['workspace'] for p in prepared}), 6)
+            items = [dict(path=p['workspace'], cwd=str(self.repo), task_id='c%d' % i, isolation='worktree',
+                          expected_gitdir=p['workspace_gitdir'], expected_commondir=p['workspace_commondir'],
+                          workspace_branch=p['workspace_branch']) for i, p in enumerate(prepared)]
+            with ThreadPoolExecutor(6) as pool:
+                self.assertEqual(list(pool.map(ws.cleanup, items)), [None] * 6)
+        self.assertEqual(peak[0], 1)
+
     def test_small_untracked_remains_compatible(self):
         ws = Workspaces(self.root / 'data')
         prepared = ws.prepare(dict(id='t1', cwd=str(self.repo), mode='edit_worktree'))

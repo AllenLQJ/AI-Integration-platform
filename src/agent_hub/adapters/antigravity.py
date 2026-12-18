@@ -22,7 +22,7 @@ from ..seatbelt import (
     validated_lexical_allow_path,
     wrap_command,
 )
-from ..workspaces import run_safe_git
+from ..workspaces import git_common_dir, run_safe_git, worktree_admin_lock
 
 
 def _load_agy_env(path):
@@ -355,17 +355,20 @@ class Antigravity(CLI):
         git_dir = original / '.git'
         if git_dir.exists():
             try:
-                run_safe_git(
-                    original, 'worktree', 'add', '--detach', str(tmp), 'HEAD',
-                    timeout=60, check=True,
-                )
+                common_dir = git_common_dir(original)
+                with worktree_admin_lock(common_dir):
+                    run_safe_git(
+                        original, 'worktree', 'add', '--detach', str(tmp), 'HEAD',
+                        timeout=60, check=True,
+                    )
             except (HubError, OSError, subprocess.SubprocessError) as error:
                 shutil.rmtree(tmp, ignore_errors=True)
                 raise HubError('INVALID_WORKSPACE', 'Antigravity read_only worktree failed: ' + str(error)) from None
 
             def cleanup():
                 try:
-                    run_safe_git(original, 'worktree', 'remove', '--force', str(tmp), timeout=60)
+                    with worktree_admin_lock(common_dir):
+                        run_safe_git(original, 'worktree', 'remove', '--force', str(tmp), timeout=60)
                 except (HubError, OSError, subprocess.SubprocessError):
                     pass
                 shutil.rmtree(tmp, ignore_errors=True)
