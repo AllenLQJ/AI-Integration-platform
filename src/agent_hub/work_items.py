@@ -34,6 +34,9 @@ class WorkItems:
     def _request(self, request_id, content, operation):
         if not isinstance(request_id, str) or not 0 < len(request_id) <= 200:
             raise HubError('INVALID_ARGUMENT', 'request_id 需要非空字符串，最多 200 字符')
+        return self._record_request(request_id, content, operation)
+
+    def _record_request(self, request_id, content, operation):
         digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
         with self.store.connection(write=True) as db:
             db.execute('BEGIN IMMEDIATE')
@@ -195,23 +198,14 @@ class WorkItems:
         """Explicit historical association — metadata only; fully atomic with receipt."""
         if relation not in RELATIONS:
             raise HubError('INVALID_ARGUMENT', 'relation 无效')
-        if not isinstance(request_id, str) or not 0 < len(request_id) <= 200:
-            raise HubError('INVALID_ARGUMENT', 'request_id 需要非空字符串，最多 200 字符')
         content = dict(tool='link_task', work_item_id=work_item_id, task_id=task_id,
                        relation=relation, related_task_id=related_task_id)
-        digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        with self.store.connection(write=True) as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM work_item_requests WHERE request_id=?', (request_id,)).fetchone()
-            if row:
-                if row['digest'] != digest:
-                    raise HubError('REQUEST_CONFLICT', 'request_id 已用于不同工作项内容')
-                return json.loads(row['response'])
-            response = self._attach_db(
+
+        def apply(db):
+            return self._attach_db(
                 db, work_item_id, task_id, relation, related_task_id, request_id, audit=True)
-            db.execute('INSERT INTO work_item_requests(request_id,digest,response) VALUES (?,?,?)',
-                       (request_id, digest, json.dumps(response, ensure_ascii=False)))
-            return response
+
+        return self._request(request_id, content, apply)
 
     def inherit_from_parent(self, parent_task):
         member = self.membership(parent_task['id'])
@@ -242,7 +236,7 @@ class WorkItems:
     def project_declared_review_pair(self, request_id, developer_task_id, review_task_id,
                                      title=DEFAULT_TITLE):
         """Explicit migration for a declared independent_reviewer pair — metadata only."""
-        developer = self.store.get(developer_task_id)
+        self.store.get(developer_task_id)  # Check existence before validating the review.
         review = self.store.get(review_task_id)
         target = self.explicit_review_target(review)
         if target != developer_task_id:
@@ -250,27 +244,20 @@ class WorkItems:
                            '仅支持 context.payload.role=independent_reviewer 且 developer_task_id 已声明的审核任务')
         content = dict(tool='project_declared_review_pair', developer_task_id=developer_task_id,
                        review_task_id=review_task_id, title=title)
-        digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
-        with self.store.connection(write=True) as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM work_item_requests WHERE request_id=?', (request_id,)).fetchone()
-            if row:
-                if row['digest'] != digest:
-                    raise HubError('REQUEST_CONFLICT', 'request_id 已用于不同工作项内容')
-                return json.loads(row['response'])
+
+        def apply(db):
             now = time.time()
             wid = uuid.uuid4().hex
             db.execute('INSERT INTO work_items(id,title,created,updated,data) VALUES (?,?,?,?,?)',
                        (wid, title, now, now, '{}'))
             self._attach_db(db, wid, developer_task_id, 'development', None, request_id + ':dev')
             self._attach_db(db, wid, review_task_id, 'review', developer_task_id, request_id + ':rev')
-            response = dict(work_item_id=wid, title=title, members=[
+            return dict(work_item_id=wid, title=title, members=[
                 dict(task_id=developer_task_id, relation='development'),
                 dict(task_id=review_task_id, relation='review', related_task_id=developer_task_id),
             ])
-            db.execute('INSERT INTO work_item_requests(request_id,digest,response) VALUES (?,?,?)',
-                       (request_id, digest, json.dumps(response, ensure_ascii=False)))
-            return response
+
+        return self._record_request(request_id, content, apply)
 
 
 def software_dashboard_acceptance():

@@ -682,8 +682,11 @@ class WorkspaceQuarantineTests(PausedServiceTestCase):
         task['acceptance'] = {'criteria': [{'id': 'review', 'kind': 'content_review', 'required': True}]}
         self.service.adapters['fake'].cancel_scope = 'remote_session'
         cancel = threading.Event()
-        with patch.object(self.service.verification, 'snapshot', side_effect=lambda *_: cancel.set()):
+        with patch.object(self.service.verification, 'snapshot', side_effect=lambda *_: cancel.set()), \
+                patch.object(self.service, '_release_execution_slot',
+                             wraps=self.service._release_execution_slot) as release:
             self.service.execute(task, cancel)
+        release.assert_called_once_with(task)
         result = self.service.call('get_result', {'task_id': task['id']})
         self.assertEqual(self.service.adapters['fake'].calls, 0)
         self.assertEqual(result['state'], 'cancelled')

@@ -1109,7 +1109,11 @@ class Service:
             except Exception:
                 logging.getLogger(__name__).exception('无法持久化任务失败状态：%s', task['id'])
         finally:
-            self._release_execution_slot(task)
+            # Normal completion already released the slot under the lock.
+            # Once removed, close() can stop waiting for us and close the store.
+            with self.lock:
+                if task['id'] in self.active:
+                    self._release_execution_slot(task)
 
     def _release_execution_slot(self, task):
         with self.lock:

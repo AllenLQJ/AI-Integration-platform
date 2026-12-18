@@ -145,6 +145,11 @@ class WorkItemProtocolTests(unittest.TestCase):
         projected = self.service.work_items.project_declared_review_pair(
             'proj-1', developer['id'], reviewer['id'])
         self.assertEqual(len(projected['members']), 2)
+        project = self.service.work_items.project_declared_review_pair
+        self.assertEqual(project('proj-1', developer['id'], reviewer['id']), projected)
+        with self.assertRaises(HubError) as conflict:
+            project('proj-1', developer['id'], reviewer['id'], title='changed')
+        self.assertEqual(conflict.exception.code, 'REQUEST_CONFLICT')
         self.assertIsNone(self.service.work_items.membership(stranger['id']))
         self.assertEqual(developer['state'], self.service.store.get(developer['id'])['state'])
         self.assertEqual(reviewer['request_id'], 'rev-hist')

@@ -297,6 +297,14 @@ class Store:
             return [self.decode(r) for r in rows]
 
     def update(self, task_id, **fields):
+        return self._update_task(task_id, fields, emit_event=False)
+
+    def finish(self, task_id, state, result):
+        if state not in TERMINAL:
+            raise ValueError('not terminal')
+        return self._update_task(task_id, dict(state=state, result=result), emit_event=True)
+
+    def _update_task(self, task_id, fields, *, emit_event):
         with self.connection(write=True) as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -307,31 +315,14 @@ class Store:
             data = json.loads(row['data'])
             state = fields.pop('state', row['state'])
             data.update(fields)
-            quarantined = 1 if data.get('workspace_quarantined') else 0
-            db.execute(
-                'UPDATE tasks SET state=?, data=?, updated=?, workspace_quarantined=? WHERE id=?',
-                (state, json.dumps(data, ensure_ascii=False), time.time(), quarantined, task_id))
-            return True
-
-    def finish(self, task_id, state, result):
-        if state not in TERMINAL:
-            raise ValueError('not terminal')
-        with self.connection(write=True) as db:
-            db.execute('BEGIN IMMEDIATE')
-            row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
-            if not row:
-                raise HubError('TASK_NOT_FOUND', '任务不存在')
-            if row['state'] in TERMINAL:
-                return False
-            data = json.loads(row['data'])
-            data['result'] = result
             now = time.time()
             quarantined = 1 if data.get('workspace_quarantined') else 0
             db.execute(
                 'UPDATE tasks SET state=?, data=?, updated=?, workspace_quarantined=? WHERE id=?',
                 (state, json.dumps(data, ensure_ascii=False), now, quarantined, task_id))
-            db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
-                       (task_id, 'state', json.dumps({'state': state}), now))
+            if emit_event:
+                db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
+                           (task_id, 'state', json.dumps({'state': state}), now))
             return True
 
     def wait_snapshot(self, task_id, after_seq):

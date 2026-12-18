@@ -665,6 +665,20 @@ def _clone_git_args(args):
     return args
 
 
+def _prepare_clone_git(workspace, expected_commondir, expected_gitdir, expected_dev, expected_ino,
+                       *, verify, overwrite_config):
+    if verify:
+        verify_clone_identity(
+            workspace,
+            expected_commondir=expected_commondir,
+            expected_gitdir=expected_gitdir,
+            expected_dev=expected_dev,
+            expected_ino=expected_ino,
+        )
+    if overwrite_config:
+        overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
+
+
 def run_clone_git(
     workspace,
     *args,
@@ -690,16 +704,8 @@ def run_clone_git(
         overwrite_config = True
     elif not allow_prepare_ops and args[0] not in CLONE_ALLOWED_HUB_COMMANDS:
         raise HubError('INVALID_WORKSPACE', f'Hub 禁止在克隆工作区执行 git {args[0]}')
-    if verify:
-        verify_clone_identity(
-            workspace,
-            expected_commondir=expected_commondir,
-            expected_gitdir=expected_gitdir,
-            expected_dev=expected_dev,
-            expected_ino=expected_ino,
-        )
-    if overwrite_config:
-        overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
+    _prepare_clone_git(workspace, expected_commondir, expected_gitdir, expected_dev, expected_ino,
+                       verify=verify, overwrite_config=overwrite_config)
     return _ws.run_safe_git(
         workspace,
         *_clone_git_args(args),
@@ -726,16 +732,8 @@ def popen_clone_git(
         raise HubError('INVALID_WORKSPACE', 'git 命令参数为空')
     if args[0] not in CLONE_ALLOWED_HUB_COMMANDS:
         raise HubError('INVALID_WORKSPACE', f'Hub 禁止在克隆工作区执行 git {args[0]}')
-    if verify:
-        verify_clone_identity(
-            workspace,
-            expected_commondir=expected_commondir,
-            expected_gitdir=expected_gitdir,
-            expected_dev=expected_dev,
-            expected_ino=expected_ino,
-        )
-    if overwrite_config:
-        overwrite_clone_git_config(workspace, expected_commondir=expected_commondir)
+    _prepare_clone_git(workspace, expected_commondir, expected_gitdir, expected_dev, expected_ino,
+                       verify=verify, overwrite_config=overwrite_config)
     return _ws.popen_safe_git(
         workspace,
         *_clone_git_args(args),

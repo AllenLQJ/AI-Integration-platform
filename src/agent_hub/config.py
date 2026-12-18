@@ -101,7 +101,7 @@ def _sandbox_agent_type(name, item):
     return kind
 
 
-def _validate_sandbox_keys(name, item, agent_type):
+def _sandbox_keys(item):
     for raw_key in item:
         if not isinstance(raw_key, str):
             continue
@@ -109,6 +109,11 @@ def _validate_sandbox_keys(name, item, agent_type):
         owner = _SANDBOX_KEY_OWNERS.get(canonical)
         if owner is None:
             continue
+        yield raw_key, canonical, owner
+
+
+def _validate_sandbox_keys(name, item, agent_type):
+    for raw_key, canonical, owner in _sandbox_keys(item):
         if raw_key != canonical:
             raise HubError('INVALID_CONFIG',
                            f'agents.{name} 不支持 {raw_key}；规范键名为 {canonical}，且只能写在 {owner} 类型的执行器配置里')
@@ -122,13 +127,7 @@ def adapters(root):
     config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
     if not isinstance(config, dict):
         raise HubError('INVALID_CONFIG', 'config must be an object')
-    for raw_key in config:
-        if not isinstance(raw_key, str):
-            continue
-        canonical = raw_key.casefold()
-        owner = _SANDBOX_KEY_OWNERS.get(canonical)
-        if owner is None:
-            continue
+    for raw_key, canonical, owner in _sandbox_keys(config):
         if raw_key != canonical:
             raise HubError('INVALID_CONFIG',
                            f'顶层配置不支持 {raw_key}；规范键名为 {canonical}，且只能写在 {owner} 类型的执行器配置里（agents.<name>.{canonical}）')
