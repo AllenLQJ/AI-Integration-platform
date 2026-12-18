@@ -55,9 +55,13 @@ class Executor:
                     scope='Plugin runs as the current OS user; Hub does not enforce tool permissions.')
 
 
+# Executors removed on 2026-12-17; names stay reserved so old configs get a clear error.
+RETIRED_EXECUTORS = frozenset({'cursor', 'cursor_cli', 'grok', 'grok_build', 'grokbot'})
+
+
 def validate_instance_name(name):
     if (not isinstance(name, str) or not re.fullmatch(r'[a-z][a-z0-9_-]{0,63}', name)
-            or name in _DEVICE_NAMES or name in BUILTIN_NAMES or name in {'cursor', 'cursor_cli', 'grok_build', 'grokbot'} or name.startswith('hub-')):
+            or name in _DEVICE_NAMES or name in BUILTIN_NAMES or name in RETIRED_EXECUTORS or name.startswith('hub-')):
         raise HubError('INVALID_CONFIG', 'Plugin/command instance name must be portable and not reserved')
 
 

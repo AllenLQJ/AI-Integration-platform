@@ -49,6 +49,19 @@ class AdapterTests(unittest.TestCase):
                 Codex('codex.exe', model=bad)
             self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
+    def test_retired_executor_config_has_clear_error_and_disabled_entry_is_ignored(self):
+        from agent_hub.config import adapters
+        for name in ('cursor_cli', 'grok_build', 'grokbot', 'grok'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'config.json').write_text(json.dumps({'agents': {name: {'enabled': True}}}), encoding='utf-8')
+                with self.assertRaises(HubError) as caught:
+                    adapters(root)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+                self.assertIn('已停用', str(caught.exception))
+                (root / 'config.json').write_text(json.dumps({'agents': {name: {'enabled': False}}}), encoding='utf-8')
+                self.assertNotIn(name, adapters(root))
+
     def test_codex_reasoning_effort_option_and_example_config(self):
         from agent_hub.config import DEFAULT_CODEX_MODEL, adapters as load_adapters
         adapter = Codex('codex.exe', model='test-model', reasoning_effort='medium')

@@ -133,7 +133,7 @@ def adapters(root):
                            f'顶层配置不支持 {raw_key}；规范键名为 {canonical}，且只能写在 {owner} 类型的执行器配置里（agents.<name>.{canonical}）')
         raise HubError('INVALID_CONFIG',
                        f'顶层配置不支持 {canonical}；{canonical} 只能写在 {owner} 类型的执行器配置里（agents.<name>.{canonical}）')
-    from .plugins import BUILTIN_NAMES, load_plugin, validate_instance_name
+    from .plugins import BUILTIN_NAMES, RETIRED_EXECUTORS, load_plugin, validate_instance_name
     items = config.get('agents', {})
     if not isinstance(items, dict):
         raise HubError('INVALID_CONFIG', 'agents must be an object')
@@ -148,6 +148,10 @@ def adapters(root):
         _validate_sandbox_keys(name, item, _sandbox_agent_type(name, item))
         if not item.get('enabled', True):
             continue
+        if name in RETIRED_EXECUTORS:
+            raise HubError('INVALID_CONFIG',
+                           f'执行器 {name} 已停用（Cursor / Grok 已于 2026-12-17 移除）；'
+                           f'请从 config.json 删除 agents.{name}，或设为 "enabled": false')
         kind = item.get('kind')
         if name == 'codex' and kind in (None, 'codex'):
             item.setdefault('model', DEFAULT_CODEX_MODEL)

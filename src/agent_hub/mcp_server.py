@@ -94,8 +94,8 @@ def continue_task(request_id: str, task_id: str, prompt: str, timeout_seconds: i
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def cancel_task(task_id: str, reason: str = '用户取消', controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
-    """请求取消；Grok Bot 尝试会话中断，get_result 确认 remote_cancelled。
-    Muse 同样尝试原会话中断；SSH 执行器取消原目标机任务。已发生操作不自动回滚。
+    """请求取消；get_result 确认 remote_cancelled。
+    Muse 尝试原会话中断；SSH 执行器取消原目标机任务。已发生操作不自动回滚。
     """
     return invoke('cancel_task', locals())
 
@@ -192,7 +192,7 @@ def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def reconcile_task(request_id: str, task_id: str, controller_id: str | None = None,
                    controller_epoch: int | None = None) -> dict:
-    """核对/回收已 accepted 但本地观测中断的远端任务（如 Grok REMOTE_STATE_UNKNOWN）。
+    """核对/回收已 accepted 但本地观测中断的远端任务（如 Muse/SSH 的 REMOTE_STATE_UNKNOWN）。
 
     仅使用已持久化 session/baseline/marker 做有界 GET；禁止 POST 新消息/新会话/interrupt/重复派发。
     远端仍忙则记录“远端仍在运行”；仅有归属正确、baseline 之后、匹配本任务结束标记且稳定 idle 才回收结果。

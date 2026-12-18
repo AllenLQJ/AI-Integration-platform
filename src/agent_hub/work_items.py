@@ -261,7 +261,7 @@ class WorkItems:
 
 
 def software_dashboard_acceptance():
-    """Template: tests + UI + independent Grok review as required content_review criteria."""
+    """Template: tests + UI + independent cross-family review as required content_review criteria."""
     return {
         'policy': 'software_dashboard',
         'criteria': [
@@ -270,7 +270,7 @@ def software_dashboard_acceptance():
             {'id': 'ui', 'kind': 'content_review', 'required': True,
              'description': '页面功能验证通过（总控登记产物证据）'},
             {'id': 'review', 'kind': 'content_review', 'required': True,
-             'description': 'Grok 独立审核通过（总控登记产物证据）'},
+             'description': '跨家族独立审核通过（总控登记产物证据）'},
         ],
     }
 
