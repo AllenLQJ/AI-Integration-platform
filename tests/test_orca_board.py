@@ -29,6 +29,10 @@ def value(flag):
     return args[args.index(flag) + 1]
 result = {}
 if args[:2] == ['tab', 'list']:
+    state['lists'] = state.get('lists', 0) + 1
+    if state.get('move_on_list') == state['lists']:
+        state['tabs'][0]['url'] = 'https://example.com/'   # the user navigated this tab away
+        state['pages'].pop(state['tabs'][0]['browserPageId'], None)
     result = {'tabs': state['tabs']}
 elif args[:2] == ['tab', 'create']:
     page = 'new-%d' % len(state['tabs'])
@@ -96,12 +100,30 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertFalse(any(c[0] in {'goto'} or c[:2] == ['tab', 'create'] for c in state['calls']))
         self.assertEqual(self.client.tickets, [])
 
-    def test_old_history_tab_on_a_stale_port_is_turned_into_the_live_view(self):
-        result, state = self.run_with([{'browserPageId': 'old', 'url': 'http://127.0.0.1:59932/dashboard/'}])
+    def test_older_hub_page_on_this_port_is_turned_into_the_live_view(self):
+        result, state = self.run_with([{'browserPageId': 'old', 'title': 'Agent Hub · 工作空间',
+                                        'url': 'http://127.0.0.1:47821/dashboard/'}])
         self.assertEqual(result, {'status': 'refreshed', 'page': 'old'})
         self.assertEqual(self.client.tickets, [{'view': 'live', 'controller': 'mini-03'}])
         self.assertTrue(state['tabs'][0]['url'].endswith('/dashboard/live.html?controller=mini-03'))
         self.assertFalse(any(c[:2] == ['tab', 'create'] for c in state['calls']))
+
+    def test_unproven_pages_are_never_navigated(self):
+        tabs = [{'browserPageId': 'stale', 'url': 'http://127.0.0.1:59932/dashboard/'},          # dead old port
+                {'browserPageId': 'other-app', 'title': 'My App', 'url': 'http://127.0.0.1:3000/dashboard/'}]
+        result, state = self.run_with(tabs)
+        self.assertEqual(result['status'], 'opened')
+        self.assertFalse(any(c[0] == 'goto' for c in state['calls']))
+        self.assertEqual([t['url'] for t in state['tabs'][:2]], [t['url'] for t in tabs])
+
+    def test_tab_moved_away_before_navigation_is_left_alone(self):
+        url = 'http://127.0.0.1:47821/dashboard/live.html?controller=mini-03'
+        result, state = self.run_with([{'browserPageId': 'p1', 'url': url}],
+                                      {'p1': {'hubView': 'live', 'hubState': 'error', 'hubController': 'mini-03'}},
+                                      move_on_list=2)
+        self.assertEqual(result['status'], 'opened')
+        self.assertEqual(state['tabs'][0]['url'], 'https://example.com/')
+        self.assertFalse(any(c[0] == 'goto' and 'p1' in c for c in state['calls']))
 
     def test_no_dashboard_tab_opens_one_split_right(self):
         result, state = self.run_with([{'browserPageId': 'docs', 'url': 'https://example.com/'}])
@@ -114,7 +136,9 @@ class OrcaBoardTests(unittest.TestCase):
         tabs = [{'browserPageId': 'history', 'url': 'http://127.0.0.1:47821/dashboard/'},
                 {'browserPageId': 'other', 'url': 'http://127.0.0.1:47821/dashboard/live.html?controller=mini-01'},
                 {'browserPageId': 'mine', 'url': 'http://127.0.0.1:47821/dashboard/live.html?controller=mini-03'}]
-        result, state = self.run_with(tabs)  # "mine" is not connected yet (e.g. after a long sleep)
+        pages = {'other': {'hubView': 'live', 'hubState': 'connected', 'hubController': 'mini-01'},
+                 'mine': {'hubView': 'live', 'hubState': 'error', 'hubController': 'mini-03'}}  # e.g. after a long sleep
+        result, state = self.run_with(tabs, pages)
         self.assertEqual(result, {'status': 'refreshed', 'page': 'mine'})
         self.assertEqual(len(state['tabs']), 3)
 

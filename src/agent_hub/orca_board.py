@@ -66,8 +66,20 @@ def _wait_connected(cli, page, cwd, controller):
     raise OrcaBoardError('dashboard did not report connected')
 
 
+def _is_hub_page(cli, tab, port, cwd):
+    """Only a page that proves it is an Agent Hub dashboard may be navigated: it exposes
+    data-hub-view, or it is an older Hub page on this Hub's port titled "Agent Hub".
+    Anything else (another local service on 127.0.0.1) is never touched."""
+    match = BOARD_RE.fullmatch(tab.get('url') or '')
+    if not match:
+        return False
+    if _hub_state(cli, tab['browserPageId'], cwd).get('hubView') in {'live', 'history'}:
+        return True
+    return int(match.group(1)) == port and str(tab.get('title') or '').startswith('Agent Hub')
+
+
 def _pick(tabs, port, controller):
-    """Best existing tab to reuse: same-controller live page, any live page, any old dashboard tab."""
+    """Candidate tabs to reuse, best first: same-controller live page, other live page, older dashboard page."""
     ranked = []
     for tab in tabs:
         match = BOARD_RE.fullmatch(tab.get('url') or '')
@@ -76,8 +88,8 @@ def _pick(tabs, port, controller):
         live = bool(match.group(2))
         label = (parse_qs((match.group(3) or '?')[1:]).get('controller') or [None])[0]
         rank = 0 if live and label == controller and int(match.group(1)) == port else 1 if live else 2
-        ranked.append((rank, tab['browserPageId']))
-    return min(ranked)[1] if ranked else None, (min(ranked)[0] if ranked else None)
+        ranked.append((rank, tab))
+    return [tab for _, tab in sorted(ranked, key=lambda item: item[0])], ranked
 
 
 def ensure_board(client, cwd=None, controller=None, cli=None, create=True):
@@ -89,10 +101,15 @@ def ensure_board(client, cwd=None, controller=None, cli=None, create=True):
     client.ensure()
     port = urlsplit(json.loads((client.root / 'connection.json').read_text(encoding='utf-8'))['url']).port
     tabs = _orca(cli, ['tab', 'list'], cwd).get('tabs') or []
-    page, rank = _pick(tabs, port, controller)
-    if page and rank == 0:
+    page = tab = None
+    for candidate in _pick(tabs, port, controller)[0]:
+        if _is_hub_page(cli, candidate, port, cwd):
+            page, tab = candidate['browserPageId'], candidate
+            break
+    if page:
         state = _hub_state(cli, page, cwd)
-        if state.get('hubState') == 'connected' and (state.get('hubController') or None) == controller:
+        if state.get('hubView') == 'live' and state.get('hubState') == 'connected' \
+                and (state.get('hubController') or None) == controller and str(port) in (tab.get('url') or ''):
             return {'status': 'reused', 'page': page}
     if not page and not create:
         return {'status': 'absent'}
@@ -102,6 +119,12 @@ def ensure_board(client, cwd=None, controller=None, cli=None, create=True):
     if parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or parsed.path != '/dashboard/live.html' \
             or not parsed.fragment.startswith('ticket='):
         raise OrcaBoardError('unexpected dashboard URL')
+    if page:
+        # Re-check right before navigating: the user may have moved this tab elsewhere meanwhile.
+        current = next((t for t in _orca(cli, ['tab', 'list'], cwd).get('tabs') or []
+                        if t.get('browserPageId') == page), None)
+        if not current or current.get('url') != tab.get('url') or not _is_hub_page(cli, current, port, cwd):
+            page = None
     if page:
         _orca(cli, ['goto', '--page', page, '--url', url], cwd)
         status = 'refreshed'

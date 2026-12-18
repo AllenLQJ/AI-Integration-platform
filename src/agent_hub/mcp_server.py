@@ -26,6 +26,8 @@ def default_controller():
 
 
 _board_started = threading.Event()
+_board_attempts = [0]
+BOARD_ATTEMPTS = 3
 
 
 def auto_board(controller):
@@ -35,9 +37,10 @@ def auto_board(controller):
     if os.environ.get('AGENT_HUB_ORCA_BOARD', '').lower() in {'0', 'off', 'false', 'no'}:
         return
     from .orca_board import ensure_board, orca_cli
-    if not orca_cli():
+    if not orca_cli() or _board_attempts[0] >= BOARD_ATTEMPTS:
         return
     _board_started.set()
+    _board_attempts[0] += 1
 
     def run():
         try:
@@ -47,6 +50,7 @@ def auto_board(controller):
             ensure_board(client, Path.cwd(), controller)
         except Exception as error:  # stdout is the MCP stream; report on stderr only
             print('agent-hub: 自动打开看板失败: %s' % type(error).__name__, file=sys.stderr)
+            _board_started.clear()  # the next dispatch tries again, up to BOARD_ATTEMPTS
     threading.Thread(target=run, name='agent-hub-orca-board', daemon=True).start()
 
 
