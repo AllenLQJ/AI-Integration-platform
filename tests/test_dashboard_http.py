@@ -95,7 +95,11 @@ class DashboardHTTPTests(unittest.TestCase):
             self.assertFalse(restarted.session_valid(value, port))
         # Another data dir (another Hub) has its own key.
         with tempfile.TemporaryDirectory() as other:
-            self.assertFalse(DashboardHTTP(Service(Path(other) / 'data', {})).session_valid(value, port))
+            other_service = Service(Path(other) / 'data', {})
+            try:
+                self.assertFalse(DashboardHTTP(other_service).session_valid(value, port))
+            finally:
+                other_service.close()  # Windows cannot delete an open tasks.db
 
     def test_ticket_can_target_the_live_view_and_sessions_renew_while_used(self):
         auth = {'Authorization': 'Bearer native-test-secret'}

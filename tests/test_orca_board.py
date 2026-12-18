@@ -92,6 +92,7 @@ class OrcaBoardTests(unittest.TestCase):
         with patch.dict(os.environ, {'ORCA_CLI_COMMAND': ''}):
             self.assertEqual(ensure_board(self.client, self.tmp.name, 'mini-03')['status'], 'skipped')
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_connected_same_controller_tab_is_reused_without_navigation(self):
         url = 'http://127.0.0.1:47821/dashboard/live.html?controller=mini-03'
         result, state = self.run_with([{'browserPageId': 'p1', 'url': url}],
@@ -100,6 +101,7 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertFalse(any(c[0] in {'goto'} or c[:2] == ['tab', 'create'] for c in state['calls']))
         self.assertEqual(self.client.tickets, [])
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_older_hub_page_on_this_port_is_turned_into_the_live_view(self):
         result, state = self.run_with([{'browserPageId': 'old', 'title': 'Agent Hub · 工作空间',
                                         'url': 'http://127.0.0.1:47821/dashboard/'}])
@@ -108,6 +110,7 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertTrue(state['tabs'][0]['url'].endswith('/dashboard/live.html?controller=mini-03'))
         self.assertFalse(any(c[:2] == ['tab', 'create'] for c in state['calls']))
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_unproven_pages_are_never_navigated(self):
         tabs = [{'browserPageId': 'stale', 'url': 'http://127.0.0.1:59932/dashboard/'},          # dead old port
                 {'browserPageId': 'other-app', 'title': 'My App', 'url': 'http://127.0.0.1:3000/dashboard/'}]
@@ -116,6 +119,7 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertFalse(any(c[0] == 'goto' for c in state['calls']))
         self.assertEqual([t['url'] for t in state['tabs'][:2]], [t['url'] for t in tabs])
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_tab_moved_away_before_navigation_is_left_alone(self):
         url = 'http://127.0.0.1:47821/dashboard/live.html?controller=mini-03'
         result, state = self.run_with([{'browserPageId': 'p1', 'url': url}],
@@ -125,6 +129,7 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertEqual(state['tabs'][0]['url'], 'https://example.com/')
         self.assertFalse(any(c[0] == 'goto' and 'p1' in c for c in state['calls']))
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_no_dashboard_tab_opens_one_split_right(self):
         result, state = self.run_with([{'browserPageId': 'docs', 'url': 'https://example.com/'}])
         self.assertEqual(result['status'], 'opened')
@@ -132,6 +137,7 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertEqual(create[create.index('--split') + 1], 'right')
         self.assertNotIn('--focus', create)
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_prefers_this_controllers_live_tab_and_never_duplicates(self):
         tabs = [{'browserPageId': 'history', 'url': 'http://127.0.0.1:47821/dashboard/'},
                 {'browserPageId': 'other', 'url': 'http://127.0.0.1:47821/dashboard/live.html?controller=mini-01'},
@@ -142,6 +148,7 @@ class OrcaBoardTests(unittest.TestCase):
         self.assertEqual(result, {'status': 'refreshed', 'page': 'mine'})
         self.assertEqual(len(state['tabs']), 3)
 
+    @unittest.skipIf(os.name == 'nt', '测试用 POSIX shell 脚本模拟 orca CLI')
     def test_page_that_never_connects_is_reported(self):
         with patch.object(orca_board, 'WAIT_SECONDS', 1.0):
             with self.assertRaises(OrcaBoardError):

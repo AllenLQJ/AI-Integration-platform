@@ -1,6 +1,9 @@
 import json
 import os
-import resource
+try:
+    import resource  # POSIX only; Windows has no RLIMIT_NOFILE to raise.
+except ImportError:
+    resource = None
 import tempfile
 import threading
 import unittest
@@ -60,6 +63,7 @@ class DaemonTests(unittest.TestCase):
             finally:
                 server.shutdown(); server.server_close(); thread.join(); service.close()
 
+    @unittest.skipIf(resource is None, 'resource 模块仅在 POSIX 上可用')
     def test_daemon_run_raises_nofile_limit(self):
         with tempfile.TemporaryDirectory() as td:
             with patch('agent_hub.daemon.os.name', 'posix'), \

@@ -1,5 +1,6 @@
 import os
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
@@ -29,6 +30,19 @@ def _wait_terminal(service, task_id, timeout=10.0):
             return task
         time.sleep(0.05)
     raise AssertionError(f'task {task_id} did not reach terminal state')
+
+
+def overwrite(path, data):
+    """Replace a file's content in place. Git for Windows hides `.git` (core.hideDotFiles),
+    and Windows refuses to open an existing hidden file for truncating writes ('w')."""
+    path = Path(path)
+    raw = data.encode('utf-8') if isinstance(data, str) else data
+    if not path.exists():
+        path.write_bytes(raw)
+        return
+    with open(path, 'r+b') as handle:
+        handle.write(raw)
+        handle.truncate()
 
 
 class _CallbackAdapter:
@@ -75,7 +89,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
 
         def tamper(task):
             ws = Path(task['workspace'])
-            (ws / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+            overwrite(ws / '.git', f'gitdir: {fake_git}\n')
 
         service = Service(self.root / 'data', {'fake': _CallbackAdapter(tamper)})
         self.addCleanup(service.close)
@@ -143,7 +157,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         with store.connection(write=True) as db:
             db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - 30 * 86400, ident))
         # Tamper .git pointer in the worktree
-        (Path(prepared['workspace']) / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+        overwrite(Path(prepared['workspace']) / '.git', f'gitdir: {fake_git}\n')
 
         report = prune.plan(store, data_root, 7)
         self.assertFalse(marker.exists(), 'prune must not invoke git on tampered worktree')
@@ -369,7 +383,13 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             self.assertNotIn('GIT_EXTERNAL_DIFF', env)
             self.assertNotIn('GIT_CONFIG_PARAMETERS', env)
             self.assertEqual(env['GIT_CONFIG_NOSYSTEM'], '1')
-            self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
+            # Global config is either devnull or Hub's own file with line-ending keys only.
+            global_config = env['GIT_CONFIG_GLOBAL']
+            if global_config != os.devnull:
+                text = Path(global_config).read_text(encoding='utf-8')
+                keys = {line.split('=')[0].strip() for line in text.splitlines()[1:] if line.strip()}
+                self.assertEqual(text.splitlines()[0], '[core]')
+                self.assertLessEqual(keys, {'autocrlf', 'eol'})
             self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
 
             ws = Workspaces(self.root / 'data')
@@ -399,7 +419,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         dot_git = target / '.git'
 
         # CRLF with exact prefix and no extra whitespace is accepted.
-        dot_git.write_bytes(f'gitdir: {gitdir}\r\n'.encode('utf-8'))
+        overwrite(dot_git, f'gitdir: {gitdir}\r\n'.encode('utf-8'))
         verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
 
         bad_dot_git_cases = [
@@ -414,13 +434,13 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         ]
         for payload in bad_dot_git_cases:
             with self.subTest(dot_git_payload=payload):
-                dot_git.write_bytes(payload)
+                overwrite(dot_git, payload)
                 with self.assertRaises(HubError) as ctx:
                     verify_worktree_git_pointers(target, expected_gitdir=gitdir, expected_commondir=commondir)
                 self.assertEqual(ctx.exception.code, 'WORKSPACE_GIT_TAMPERED')
 
         # Restore .git and test commondir ambiguity.
-        dot_git.write_bytes(f'gitdir: {gitdir}\n'.encode('utf-8'))
+        overwrite(dot_git, f'gitdir: {gitdir}\n'.encode('utf-8'))
         orig_common = (gitdir / 'commondir').read_bytes()
         for payload in (
             b'../..  \n',
@@ -573,7 +593,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertEqual(report2['groups'][0]['worktrees'][0]['expected_gitdir'], p2['workspace_gitdir'])
 
         # Tamper .git after plan() and before apply().
-        (Path(p2['workspace']) / '.git').write_text(f'gitdir: {fake_git}\n', encoding='utf-8')
+        overwrite(Path(p2['workspace']) / '.git', f'gitdir: {fake_git}\n')
         applied = prune.apply(store, data_root, report2)
         self.assertEqual(applied['pruned'], [])
         self.assertTrue(Path(p2['workspace']).is_dir(), 'tampered worktree must not be deleted')
@@ -745,6 +765,47 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             self.assertTrue(payload.get('merge_blocked'))
             self.assertEqual(payload.get('ref_integrity', {}).get('status'), 'changed')
             self.assertEqual(payload.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
+
+class EolConfigTests(unittest.TestCase):
+    def setUp(self):
+        from agent_hub import workspaces
+        self.workspaces = workspaces
+        self.addCleanup(workspaces._eol_global.clear)
+        workspaces._eol_global.clear()
+
+    def test_only_allowlisted_line_ending_values_are_written(self):
+        with patch.object(self.workspaces, '_read_user_eol_config',
+                          return_value={'core.autocrlf': 'true', 'core.eol': 'crlf'}):
+            path = self.workspaces._eol_global_config()
+        self.addCleanup(self.workspaces._remove_quietly, path)
+        self.assertEqual(Path(path).read_text(encoding='utf-8'), '[core]\n\tautocrlf = true\n\teol = crlf\n')
+        self.assertEqual(self.workspaces.safe_git_env()['GIT_CONFIG_GLOBAL'], path)
+
+    def test_nothing_set_keeps_devnull(self):
+        with patch.object(self.workspaces, '_read_user_eol_config', return_value={}):
+            self.assertEqual(self.workspaces._eol_global_config(), os.devnull)
+
+    def test_reader_rejects_values_outside_the_allowlist(self):
+        def fake_run(argv, **kwargs):
+            value = {'core.autocrlf': 'true; rm -rf /', 'core.eol': 'LF'}[argv[-1]]
+            return subprocess.CompletedProcess(argv, 0, stdout=value + '\n', stderr='')
+        with patch.object(self.workspaces.subprocess, 'run', side_effect=fake_run):
+            self.assertEqual(self.workspaces._read_user_eol_config(), {'core.eol': 'lf'})
+
+    def test_windows_autocrlf_checkout_is_clean_to_hub(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'; repo.mkdir()
+            run = lambda *a: subprocess.run(['git', '-c', 'core.autocrlf=true', *a], cwd=repo, check=True,
+                                            capture_output=True)
+            run('init', '-q'); run('config', 'user.email', 't@e'); run('config', 'user.name', 't')
+            (repo / 'a.txt').write_bytes(b'one\r\ntwo\r\n')
+            run('add', 'a.txt'); run('commit', '-qm', 'init')
+            with patch.object(self.workspaces, '_read_user_eol_config', return_value={'core.autocrlf': 'true'}):
+                ws = self.workspaces.Workspaces(Path(td) / 'data')
+                prepared = ws.prepare(dict(id='e' * 32, cwd=str(repo), mode='edit_worktree'))
+            self.addCleanup(self.workspaces._remove_quietly, self.workspaces._eol_global[0])
+            self.assertTrue(Path(prepared['workspace']).is_dir())
 
 
 if __name__ == '__main__':
