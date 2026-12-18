@@ -250,10 +250,15 @@ class SeatbeltProfileTests(unittest.TestCase):
 
             # If path is replaced by a different real directory (different inode),
             # cleanup must refuse to delete it.
+            # Build the replacement before removing the original: Linux reuses a freed
+            # inode at once, so rmtree-then-mkdir could recreate the same (dev, ino).
             managed3 = create_task_tmpdir('agent-hub-antigravity', base_dir=root)
+            replacement = root / 'replacement'
+            replacement.mkdir(mode=0o700)
+            (replacement / 'new.txt').write_text('keep\n', encoding='utf-8')
             shutil.rmtree(managed3.path)
-            managed3.path.mkdir(mode=0o700)
-            (managed3.path / 'new.txt').write_text('keep\n', encoding='utf-8')
+            os.rename(replacement, managed3.path)
+            self.assertNotEqual(os.lstat(managed3.path).st_ino, managed3.st_ino)
             self.assertFalse(managed3.cleanup())
             self.assertTrue((managed3.path / 'new.txt').is_file())
 

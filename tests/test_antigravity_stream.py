@@ -121,7 +121,9 @@ class AgyParseTests(unittest.TestCase):
         return '\n'.join(json.dumps(r) for r in records) + '\n'
 
     def test_command_requests_stream_json(self):
-        argv = self.adapter.command({'mode': 'edit_worktree', 'prompt': 'x', 'workspace': '/tmp'})
+        # Sandbox off: this checks argv only and must not need ~/.gemini/antigravity-cli on the runner.
+        adapter = Antigravity('/usr/bin/true', os_sandbox='off')
+        argv = adapter.command({'mode': 'edit_worktree', 'prompt': 'x', 'workspace': '/tmp'})
         self.assertEqual(argv[argv.index('--output-format') + 1], 'stream-json')
 
     def test_failed_status_missing_result_and_text_fallback(self):

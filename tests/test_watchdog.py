@@ -606,7 +606,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
             if phase['arm'] and task and task['id'] == reviewer['id'] and task['state'] == 'queued':
                 phase['arm'] = False
                 saw.set()
-                self.assertTrue(done.wait(5), 'dispatch did not finish while review was in flight')
+                self.assertTrue(done.wait(20), 'dispatch did not finish while review was in flight')
                 return task
             return task
 
@@ -622,7 +622,8 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         thread = threading.Thread(target=run_parent)
         thread.start()
         try:
-            self.assertTrue(saw.wait(5), 'parent review did not observe the queued subtask')
+            # Generous: a loaded CI runner has taken over 5 s to reach this point.
+            self.assertTrue(saw.wait(20), 'parent review did not observe the queued subtask')
             self.assertNotIn(parent['id'], self.service.review_pending)
             if arm is not None:
                 arm()
