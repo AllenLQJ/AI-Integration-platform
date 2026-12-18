@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 import tempfile
@@ -67,8 +68,11 @@ class BuildInfoTests(unittest.TestCase):
         code = ('import sys; from agent_hub import build_info; build_info.preload_runtime_modules();'
                 'print(" ".join(sorted(m for m in sys.modules if m.startswith("agent_hub"))))')
         src = str(Path(__file__).resolve().parents[1] / 'src')
-        out = subprocess.run([sys.executable, '-c', code], env={'PYTHONPATH': src, 'PATH': '/usr/bin:/bin'},
-                             capture_output=True, text=True, check=True).stdout.split()
+        # Inherit the environment: Windows needs SYSTEMROOT and friends to start Python.
+        completed = subprocess.run([sys.executable, '-c', code], env=dict(os.environ, PYTHONPATH=src),
+                                   capture_output=True, text=True)
+        self.assertEqual(completed.returncode, 0, completed.stderr[-2000:])
+        out = completed.stdout.split()
         for name in ('activity', 'dashboard_live', 'dashboard_timeline', 'prune', 'adapters.command', 'service'):
             self.assertIn('agent_hub.' + name, out)
         self.assertNotIn('agent_hub.mcp_server', out)
