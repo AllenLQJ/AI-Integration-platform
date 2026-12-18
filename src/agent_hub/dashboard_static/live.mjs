@@ -96,7 +96,8 @@ function attentionRow(card) {
 
 function recentRow(card) {
   const failing = FAILING_VERDICTS.has(card.verdict);
-  return h('div', {class: 'lv-done'}, h('span', {class: card.state === 'succeeded' ? 'ok' : 'warn'}, card.state === 'succeeded' ? '✓' : '•'),
+  const hint = [card.answer_head, card.error].filter(Boolean).join(' · ');
+  return h('div', {class: 'lv-done', title: hint || null}, h('span', {class: card.state === 'succeeded' ? 'ok' : 'warn'}, card.state === 'succeeded' ? '✓' : '•'),
     h('b', {}, card.agent), h('span', {class: 'lv-tag'}, relationLabel(card.relation) || MODES[card.mode] || card.mode),
     h('span', {class: 't'}, card.title),
     card.verdict ? h('span', {class: failing ? 'bad' : 'ok'}, card.verdict) : null,
@@ -152,8 +153,8 @@ export function start({api = createAPI(), win = window} = {}) {
     const c = counts(data);
     $('lv-dot').dataset.state = 'ok';
     $('lv-hub').replaceChildren(h('b', {}, 'Agent Hub'), ` ${data.hub?.commit || data.hub?.package || ''}`);
-    $('lv-counts').replaceChildren(h('span', {}, h('b', {}, c.running), ' 运行中'), h('span', {}, h('b', {}, c.queued), ' 排队'),
-      c.attention ? h('span', {class: 'warn'}, h('b', {}, c.attention), ' 需处理') : null);
+    $('lv-counts').replaceChildren(...[h('span', {}, h('b', {}, c.running), ' 运行中'), h('span', {}, h('b', {}, c.queued), ' 排队'),
+      c.attention ? h('span', {class: 'warn'}, h('b', {}, c.attention), ' 需处理') : null].filter(Boolean));
     $('lv-capacity-btn').textContent = `槽位 ${data.capacity.global.used}/${data.capacity.global.limit}`;
     $('lv-capacity').replaceChildren(...capacityPanel(data.capacity));
     controllerOptions(data.controllers);
