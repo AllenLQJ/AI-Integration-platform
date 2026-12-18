@@ -7,7 +7,7 @@ import urllib.request
 from urllib.parse import urlsplit
 from pathlib import Path
 from .config import data_dir, private_dir
-from .models import HubError
+from .models import TERMINAL, HubError
 
 
 class Client:
@@ -154,3 +154,34 @@ class WorkItemClient:
 
     def reconcile(self, request_id, task_id):
         return self.client.call('reconcile_task', self._lease(dict(request_id=request_id, task_id=task_id)))
+
+
+def wait_for_tasks(client, task_ids, timeout_seconds, clock=time.monotonic):
+    """Block until every task is terminal, any task needs the user, or the deadline passes.
+
+    For background shells: one process replaces a controller polling
+    wait_for_task (10 s per call). Only incremental events are fetched.
+    Returns (outcome, tasks) with outcome 'done' | 'needs_user' | 'timeout'.
+    """
+    deadline = clock() + timeout_seconds
+    cursors = {ident: 0 for ident in task_ids}
+    status = {ident: {'task_id': ident, 'state': None, 'needs_user': False} for ident in task_ids}
+    while True:
+        pending = [i for i in task_ids if status[i]['state'] not in TERMINAL]
+        if not pending:
+            return 'done', [status[i] for i in task_ids]
+        remaining = deadline - clock()
+        if remaining <= 0:
+            return 'timeout', [status[i] for i in task_ids]
+        # One task: long waits. Several: short slices so any waiting_for_user surfaces quickly.
+        slice_seconds = min(remaining, 10 if len(pending) == 1 else 2)
+        for ident in pending:
+            snapshot = client.call('wait_for_task', {'task_id': ident, 'after_seq': cursors[ident],
+                                                     'timeout_seconds': max(0, min(10, slice_seconds))})
+            if not isinstance(snapshot, dict):
+                raise HubError('INVALID_RESPONSE', 'wait_for_task 返回格式不正确')
+            if type(snapshot.get('next_seq')) is int:
+                cursors[ident] = snapshot['next_seq']
+            status[ident].update(state=snapshot.get('state'), needs_user=bool(snapshot.get('needs_user')))
+            if status[ident]['needs_user']:
+                return 'needs_user', [status[i] for i in task_ids]

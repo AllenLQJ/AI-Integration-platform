@@ -44,13 +44,15 @@ def open_dashboard(client):
 
 def main():
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine'])
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait'])
     parser.add_argument('tool', nargs='?')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')
     parser.add_argument('--data-dir')
     parser.add_argument('--older-than', type=int, metavar='DAYS', help='prune：只处理最后活动早于 DAYS 天的已结束任务组')
     parser.add_argument('--apply', action='store_true', help='prune / clear-quarantine：真正执行；默认只列出将处理的内容')
     parser.add_argument('--reason', default='operator verified', help='clear-quarantine：写入审计事件的原因')
+    parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
+                        help='wait：最长等待秒数（1–86400）；退出码 0=全部结束，3=需人工介入，2=超时')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
     parser.add_argument('--ssh-host', help='已有 SSH 主机别名；调用目标机 Hub')
     parser.add_argument('--remote-python', help='目标机虚拟环境 Python 绝对路径')
@@ -66,6 +68,10 @@ def main():
         parser.error('show 需要 task_id')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
+    if args.command == 'wait' and not args.tool:
+        parser.error('wait 需要 task_id（多个用逗号分隔）')
+    if not 1 <= args.timeout <= 86400:
+        parser.error('--timeout 须为 1–86400 秒')
     if args.command == 'clear-quarantine' and not args.tool:
         parser.error('clear-quarantine 需要 task_id 或工作区路径')
     if args.command != 'prune' and (args.older_than is not None or args.vacuum):
@@ -74,10 +80,10 @@ def main():
         parser.error('--apply 只用于 prune / clear-quarantine')
     if args.vacuum and not args.apply:
         parser.error('--vacuum 需要 --apply')
-    if args.command not in {'rpc', 'show', 'clear-quarantine'} and args.tool:
+    if args.command not in {'rpc', 'show', 'clear-quarantine', 'wait'} and args.tool:
         parser.error('只有 rpc 接受工具名称')
-    if args.ssh_host and (args.command not in {'mcp', 'status', 'rpc', 'show'} or not args.remote_python or not args.remote_data_dir):
-        parser.error('SSH 仅支持 mcp/status/rpc/show，需 remote-python 和 remote-data-dir')
+    if args.ssh_host and (args.command not in {'mcp', 'status', 'rpc', 'show', 'wait'} or not args.remote_python or not args.remote_data_dir):
+        parser.error('SSH 仅支持 mcp/status/rpc/show/wait，需 remote-python 和 remote-data-dir')
     if not args.ssh_host and (args.remote_python or args.remote_data_dir or args.remote_platform or args.remote_shell):
         parser.error('远端路径需要 ssh-host')
     try:
@@ -165,6 +171,12 @@ def main():
                                    platform=args.remote_platform or 'posix', shell=args.remote_shell)
             else:
                 client = Client()
+            if args.command == 'wait':
+                from .client import wait_for_tasks
+                ids = [i for i in args.tool.split(',') if i]
+                outcome, tasks = wait_for_tasks(client, ids, args.timeout)
+                print(json.dumps({'outcome': outcome, 'tasks': tasks}, ensure_ascii=False, indent=2))
+                raise SystemExit({'done': 0, 'needs_user': 3, 'timeout': 2}[outcome])
             result = (open_dashboard(client) if args.command == 'dashboard' else
                       client.stop() if args.command == 'stop' else
                       client.call(args.tool, arguments) if args.command == 'rpc' else

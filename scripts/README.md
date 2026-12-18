@@ -12,6 +12,8 @@
 
 自动测试在 `tests/`：`PYTHONPATH=src python -m unittest discover -s tests`。
 
+`check.py` 是总控的本机代跑检查：`.venv/bin/python scripts/check.py <SHA>` 在仓库外建 detached 检出，核对 `git rev-parse HEAD` 后依次跑 skill 同步检查、unittest 全量与前端 `node --test`，每步只打印结尾几行并带上完整 SHA，结束后删除检出（`--keep` 保留）。退出码 0 全部通过，1 有步骤失败，2 准备失败。
+
 ## 通用
 
 | 脚本 | 用途 |
