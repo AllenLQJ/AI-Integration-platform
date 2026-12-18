@@ -624,6 +624,25 @@ def _cursor_activity_from_tool_call(data, kind_name):
     }
 
 
+# Output excerpts live only on the paired activity event; repeating them on the
+# tool event doubled stored events and every wait_for_task page.
+TOOL_OUTPUT_FIELDS = frozenset({'stdout_excerpt', 'stderr_excerpt', 'truncated_fields'})
+
+
+def _tool_metadata(tool_payload):
+    """Tool events stay metadata-only (name/status/id/safe operation); never raw results."""
+    tool = {k: tool_payload[k] for k in (
+        'name', 'status', 'tool_use_id', 'operation', 'activity_kind', 'completeness')
+        if k in tool_payload and tool_payload[k] is not None}
+    if isinstance(tool.get('operation'), dict):
+        operation = {k: v for k, v in tool['operation'].items() if k not in TOOL_OUTPUT_FIELDS}
+        if operation:
+            tool['operation'] = operation
+        else:
+            tool.pop('operation')
+    return tool
+
+
 def stream_events(data):
     """Map observed structured records; extract safe fields before log redaction."""
     kind = data.get('type')
@@ -653,11 +672,7 @@ def stream_events(data):
             phase = 'started' if kind == 'item.started' else 'completed'
             activity, tool_payload = _operation_from_item(item, phase)
             if tool_payload:
-                # Tool events stay metadata-only (name/status/id/safe operation); never raw results.
-                safe_tool = {k: tool_payload[k] for k in (
-                    'name', 'status', 'tool_use_id', 'operation', 'activity_kind', 'completeness')
-                    if k in tool_payload and tool_payload[k] is not None}
-                yield 'tool', safe_tool
+                yield 'tool', _tool_metadata(tool_payload)
             if activity:
                 yield 'activity', activity
         else:
@@ -802,9 +817,7 @@ class AgyStream:
             item['error'] = str(state)[:100]
         activity, tool_payload = _operation_from_item(item, phase)
         if tool_payload:
-            yield 'tool', {k: tool_payload[k] for k in (
-                'name', 'status', 'tool_use_id', 'operation', 'activity_kind', 'completeness')
-                if k in tool_payload and tool_payload[k] is not None}
+            yield 'tool', _tool_metadata(tool_payload)
         if activity:
             yield 'activity', activity
 

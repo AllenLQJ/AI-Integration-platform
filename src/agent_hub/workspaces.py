@@ -704,6 +704,53 @@ class IsolationBackend:
         return result
 
 
+def diff_stat(diff):
+    """Per-file added/removed line counts for an artifact diff (git diff + untracked excerpts).
+
+    Untracked excerpts are written by _collect_artifacts_with as
+    `\n--- /dev/null\n+++ <path>\n<body>`; every body line counts as added.
+    """
+    text = diff if isinstance(diff, str) else ''
+    files, current, body, in_header = [], None, None, False
+
+    def close_untracked():
+        if current is not None and body is not None:
+            while body and body[-1] == '':
+                body.pop()
+            current['added'] = len(body)
+
+    lines = text.split('\n')
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        nxt = lines[index + 1] if index + 1 < len(lines) else None
+        if body is None and line.startswith('diff --git '):
+            name = line.split(' b/', 1)[1] if ' b/' in line else line[len('diff --git '):]
+            current = {'path': name, 'added': 0, 'removed': 0}
+            files.append(current)
+            in_header = True
+        elif (line == '--- /dev/null' and nxt is not None and nxt.startswith('+++ ')
+              and not nxt.startswith('+++ b/') and not in_header):
+            close_untracked()
+            current, body = {'path': nxt[4:], 'added': 0, 'removed': 0, 'untracked': True}, []
+            files.append(current)
+            index += 2
+            continue
+        elif body is not None:
+            body.append(line)
+        elif current is not None:
+            if line.startswith('@@'):
+                in_header = False
+            elif not in_header and line.startswith('+'):
+                current['added'] += 1
+            elif not in_header and line.startswith('-'):
+                current['removed'] += 1
+        index += 1
+    close_untracked()
+    return {'files': files, 'added': sum(f['added'] for f in files),
+            'removed': sum(f['removed'] for f in files), 'diff_bytes': _utf8_len(text)}
+
+
 class WorktreeBackend(IsolationBackend):
     name = 'worktree'
 

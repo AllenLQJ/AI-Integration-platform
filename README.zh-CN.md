@@ -2,11 +2,11 @@
 
 [English](README.md) | **简体中文**
 
-本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse、Grok Build、Grok Bot 和 Antigravity CLI。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
+本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse 和 Antigravity CLI。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
 
 Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/AllenLQJ/AI-Integration-platform/commit/9fdd68f31001c246d061a869e1042facfbfb8db6)，并于 [10 月 10 日完成 Windows 第一版验收](https://github.com/AllenLQJ/AI-Integration-platform/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d)。
 
-**Python 3.10+ · Windows / macOS · 服务版本 0.3.0 · 20 个 MCP 工具**
+**Python 3.10+ · Windows / macOS · 服务版本 0.3.1 · 20 个 MCP 工具**
 
 **通用接入：**[执行器插件与命令桥接](docs/executor-plugins.md) 支持不修改 Hub 核心接入新 AI 工具。插件安装在 Hub 环境中；账号、机器配置、任务和日志保存在各设备独立的数据目录。提供可独立安装的示例包及 Windows/macOS/Linux 契约测试 CI；配置了 CI 不等于已完成跨平台实测。
 
@@ -26,7 +26,7 @@ Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/Al
 - [SSH 与 Tailscale](#额外说明) · [总控接入](#总控接入)
 - [提交任务](#提交任务) · [执行器限制](#执行器限制)
 - [诊断与验证](#诊断与验证) · [任务模式与权限](#任务模式与权限)
-- [HubGateway](#hubgateway-v1服务版本-030) · [Muse 人工处理](#muse-等待人工处理)
+- [HubGateway](#hubgateway-v1服务版本-031) · [Muse 人工处理](#muse-等待人工处理)
 - [任务验收](#独立任务验收第一阶段) · [工作台与总控](#第二阶段工作台与总控)
 - [节点与产物传输](#第三阶段节点与产物传输) · [历史验证记录](#历史验证记录)
 
@@ -156,7 +156,7 @@ python scripts/init_pcr_handoff.py --feature "<功能或重构名称>"
 
 ### 连接 Hub MCP
 
-Codex、Claude Code 和 Grok Build 可连接 Hub 作为总控。作为执行器时，Grok Build 使用 `grok_build`，配置实际可执行路径即可。升级时仍兼容原 `cursor_cli` 配置。
+Codex 和 Claude Code 可连接 Hub 作为总控。已下线的执行器名称（`cursor`、`cursor_cli`、`grok_build`、`grokbot`）会以明确的配置错误拒绝。
 
 在 Codex 的 MCP 设置中登记 `agent_hub`，command 使用本机项目虚拟环境 Python 的绝对路径，args 为 `["-m", "agent_hub", "mcp"]`。重新加载 MCP 或打开新聊天后应看到工具（含 `create_work_item`、要求 `work_item_id` 的 `submit_task`、`link_task`、`reconcile_task`、`record_activity`；工具数量见文首）。移动源码或环境后需同步修改 MCP 注册路径；各设备使用各自的项目路径。
 
@@ -186,7 +186,11 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 `wait_for_task` 是只读等待工具，单次最多等待 10 秒，默认 10 秒，0 秒立即返回快照。检测到 succeeded、failed、timed_out、cancelled、interrupted、delivery_unknown 任一终态就提前返回。MCP 与带令牌的回环 HTTP `/rpc` 使用相同契约。
 
-返回 `state`、`events`、`next_seq`、`has_more`、`timed_out`。`timed_out=true` 只表示本次等待到期，不会取消或重发任务；任务自身期限到期则是 `state="timed_out"`，这时等待返回 `timed_out=false`。
+返回 `state`、`events`、`next_seq`、`has_more`、`timed_out`。MCP 工具默认返回精简页：用 `event_count` 和 `last_message`（≤500 字符）代替 `events`，轮询不会把执行器的工具输出复制进总控上下文；需要完整事件页时传 `include_events=true`。HTTP `/rpc` 始终返回完整页。
+
+长任务请在后台 shell 运行 `python -m agent_hub wait <task_id>[,<task_id>...] --timeout 秒数` 代替轮询：等待期间不消耗总控上下文；全部终态退出码 0，需人工介入 3，超时 2。
+
+MCP `get_result` 同样默认用 `artifacts.diff_stat`（每个文件的增删行数与 `diff_bytes`）代替 `artifacts.diff`；需要全文时传 `include_diff=true`，或在 `artifacts.workspace` 中执行 `git diff <baseline>`。`timed_out=true` 只表示本次等待到期，不会取消或重发任务；任务自身期限到期则是 `state="timed_out"`，这时等待返回 `timed_out=false`。
 
 总控应保存最后实际收到的 next_seq：若未终态，立刻用该游标再次等待；若终态但 has_more=true，继续读取至 has_more=false，再调用 get_result 获取完整答案。每页最多 200 条事件，游标只前进到已返回的最后一条。断线后使用最后收到的游标续接；响应丢失可能重复读取，按事件 seq 去重，不重新提交任务。
 
@@ -231,14 +235,12 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 | Codex | read_only | Codex 只读沙箱 |
 | Codex | edit_worktree | Codex workspace-write 沙箱与独立 worktree |
 | Muse | delegate | Hub 不强制只读；实际操作由 Muse 和客户端权限决定 |
-| Grok Build | read_only / edit_worktree | read_only：ask，无写入/Shell/MCP/WebFetch；edit_worktree（sandbox=enabled）：仅工作区可写与 Seatbelt 沙箱内 Shell 与 git commit（不可写 .git 的 config/hooks/info），禁止 MCP/WebFetch/--force；sandbox=disabled 禁止 Shell |
-| Grok Bot | delegate | 云端专用 Bot，Hub 不强制只读；取消尝试远端中断，停止状态以 remote_cancelled 为准 |
 
 list_agents 的 permissions 按模式说明 enforced_by、enforced、allows_write、allows_commands、os_sandbox 及作用范围；submit_task、get_task、get_result 也返回 permissions。enforced 表示声明的模式限制由执行器强制，而非所有执行器拥有同等隔离保障。Muse 的 allows_write/commands 表示可能发生，不能据此认为已获客户端授权。
 
 旧任务保留原始记录和 request_id 幂等性。历史 Claude read_only 续接按 text_only 执行；历史 Muse read_only 禁止续接，需按明确操作范围新建 delegate 任务。仅 get_result 成功不代表实际操作正确，仍需核对文件或外部结果。更新步骤见[持续等待任务](#持续等待任务)。
 
-## HubGateway v1（服务版本 0.3.0）
+## HubGateway v1（服务版本 0.3.1）
 
 提供 `get_capabilities()`、`get_artifact(artifact_id)`。公开 `submit_task` 必须带 `work_item_id`（先 `create_work_item`，默认标题「工作项」，可选 `acceptance`）；缺失返回 `WORK_ITEM_REQUIRED`，不会静默建根。软件看板模板见 `Client.software_dashboard_acceptance()`（tests/ui/review），对话见 `conversation_acceptance()`；开发/返修继承、审核不继承；`continue_task.acceptance` 仅作用于新子任务。历史任务用 `link_task` 补关联；`reconcile_task` 仅 GET 核对已 accepted 但本地观测中断的远端任务。`interrupted`/`delivery_unknown` 的 `gateway_state` 为 `unknown`，不得当成确定失败。
 `submit_task` 新增可选 `context`，省略或 null 保持旧请求哈希兼容；对象内容全部参与幂等哈希。
@@ -276,7 +278,7 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 
 ## 第二阶段：工作台与总控
 
-三个 CLI（Codex、Claude、Grok Build）使用结构化输出映射实际过程事件；进度自述不算验收证据。本机工作台地址为 `http://127.0.0.1:PORT/work/TASK_ID`（Bearer 签发会话 cookie，再访问 `/events` 与 `/snapshot`）。`hub_work_<端口>` cookie 有效期为 8 小时，工作台仍接受旧名称 `hub_work`。`/snapshot` 返回 `Cache-Control: no-store`，并省略会话数据、工作区路径与总控租约。不要把管理令牌放入命令行参数。
+三个 CLI（Codex、Claude、Antigravity）使用结构化输出映射实际过程事件；进度自述不算验收证据。本机工作台地址为 `http://127.0.0.1:PORT/work/TASK_ID`（Bearer 签发会话 cookie，再访问 `/events` 与 `/snapshot`）。`hub_work_<端口>` cookie 有效期为 8 小时，工作台仍接受旧名称 `hub_work`。`/snapshot` 返回 `Cache-Control: no-store`，并省略会话数据、工作区路径与总控租约。不要把管理令牌放入命令行参数。
 
 总控通过 `claim_controller` 接管，并在后续变更调用中带 `controller_id`/`controller_epoch`；`switch_executor` 从已终止尝试交接，不复用原生会话。有界自动返工配置为 `{"verification":{"max_auto_rework":2}}`（0–5）。显式开启内容审核时在 `acceptance.review` 指定支持 `text_only` 的执行器，见 [内容审核设计](docs/2026-10-12-claude-content-review-design.md)。
 

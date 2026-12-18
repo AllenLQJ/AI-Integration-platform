@@ -1,11 +1,9 @@
 import asyncio
-import json
 import os
 import sys
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from agent_hub.client import Client
 from agent_hub.daemon import InstanceLock
 from agent_hub.models import HubError

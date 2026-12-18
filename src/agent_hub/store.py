@@ -386,9 +386,12 @@ class Store:
                     'has_more': len(rows) > 200}
 
     def event(self, task_id, kind, data):
+        # Redact and serialize before taking the write lock: redaction runs regexes over
+        # output excerpts and must not serialize every other writer behind it.
+        payload = json.dumps(self.safe(data), ensure_ascii=False)
         with self.connection(write=True) as db:
             db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
-                       (task_id, kind, json.dumps(self.safe(data), ensure_ascii=False), time.time()))
+                       (task_id, kind, payload, time.time()))
 
     def record_activity(self, request_id, task_id, event_id, activity):
         """Atomically append kind=activity with an independent idempotent receipt.
@@ -403,6 +406,7 @@ class Store:
         if not isinstance(activity, dict):
             raise HubError('INVALID_ARGUMENT', 'activity 需要对象')
         digest = activity_digest(event_id, activity)
+        payload = json.dumps(self.safe(dict(activity, event_id=event_id)), ensure_ascii=False)
         with self.connection(write=True) as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM tasks WHERE id=?', (task_id,)).fetchone()
@@ -414,10 +418,9 @@ class Store:
                     raise HubError('REQUEST_CONFLICT', 'request_id 已用于不同活动内容')
                 return json.loads(receipt['response'])
             now = time.time()
-            payload = dict(activity, event_id=event_id)
             cursor = db.execute(
                 'INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
-                (task_id, 'activity', json.dumps(self.safe(payload), ensure_ascii=False), now))
+                (task_id, 'activity', payload, now))
             seq = cursor.lastrowid
             response = dict(ok=True, task_id=task_id, event_id=event_id, seq=seq,
                             request_id=request_id, kind='activity')
@@ -597,7 +600,6 @@ class Store:
     @staticmethod
     def safe(value):
         if isinstance(value, dict):
-            import re
             return {k: '[REDACTED]' if re.fullmatch(
                 r'(?i)(authorization|cookie|api[_-]?key|access_token|auth_token|token|password|secret)', k)
                 else Store.safe(v) for k, v in value.items()}

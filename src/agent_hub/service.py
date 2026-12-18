@@ -20,10 +20,6 @@ from .workspaces import (Workspaces, commit_reachable_from_branches, is_fast_for
 from .verification import Verification, validate
 
 
-def executor_id(agent):
-    return 'grok_build' if agent == 'cursor_cli' else agent
-
-
 # 执行线程尚未登记进 active 时的误判宽限。active 先于 state=running 写入。
 EXECUTION_LOST_GRACE_SECONDS = 5.0
 DEFAULT_STALL_WARN_SECONDS = 600.0
@@ -339,7 +335,7 @@ class Service:
             raise HubError('INVALID_STATE', '仅终态任务可核对；运行中任务请继续 wait/get_result')
         if task.get('delivery') != 'accepted' or type(task.get('baseline')) is not int or not task.get('session_id'):
             raise HubError('INVALID_STATE', '缺少已持久化的 accepted/baseline/session，无法安全核对')
-        adapter = self.adapters.get(executor_id(task['agent']))
+        adapter = self.adapters.get(task['agent'])
         if adapter is None or not hasattr(adapter, 'reconcile'):
             raise HubError('UNSUPPORTED_MODE', '该执行器不支持 reconcile_task')
         # Newer acceptance attempt must not be overwritten by recycling an old task.
@@ -389,7 +385,7 @@ class Service:
         """Network I/O outside Service.lock; re-check lease/attempt before persisting."""
         import os
         task = prepared['task']
-        adapter = self.adapters[executor_id(prepared['agent'])]
+        adapter = self.adapters[prepared['agent']]
         # Bounded probe longer than a single slow GET round-trip; client timeout must exceed this.
         observation = adapter.reconcile(task, timeout_seconds=24)
         root = self.verification.root_id(prepared['task_id'])
@@ -507,7 +503,7 @@ class Service:
     def permissions(self, task):
         if 'permissions' in task:
             return task['permissions']
-        adapter = self.adapters.get(executor_id(task['agent']))
+        adapter = self.adapters.get(task['agent'])
         if hasattr(adapter, 'permission_policy'):
             mode = task['mode']
             if task['agent'] == 'claude' and mode == 'read_only':
@@ -542,9 +538,7 @@ class Service:
         work_relation = internal.pop('work_relation', None)
         work_related_task_id = internal.pop('work_related_task_id', None)
         existing = self.store.by_request(request_id)
-        agent = executor_id(agent)
-        stored_agent = existing['agent'] if existing and executor_id(existing['agent']) == agent else agent
-        spec = dict(agent=stored_agent, prompt=prompt, cwd=str(Path(cwd).resolve()), mode=mode,
+        spec = dict(agent=agent, prompt=prompt, cwd=str(Path(cwd).resolve()), mode=mode,
                     timeout_seconds=timeout_seconds, **internal)
         if isinstance(work_item_id, str) and work_item_id:
             spec['work_item_id'] = work_item_id
@@ -557,7 +551,7 @@ class Service:
             spec['node_id'] = node_id
         validate(acceptance)
         if acceptance is not None:
-            if acceptance.get('review') and executor_id(acceptance['review']['agent']) == agent:
+            if acceptance.get('review') and acceptance['review']['agent'] == agent:
                 raise HubError('INVALID_ARGUMENT', '执行器不能审核自己的产物；请选择不同的审核端')
             spec['acceptance'] = acceptance
         self.gateway.context(context)
@@ -638,7 +632,7 @@ class Service:
             if wid:
                 self.work_items.attach(wid, child['id'], work_relation, related, request_id)
             return child
-        adapter = self.adapters.get(executor_id(parent['agent']))
+        adapter = self.adapters.get(parent['agent'])
         if adapter is None:
             raise HubError('AGENT_UNAVAILABLE', '原任务的执行器未配置')
         if getattr(adapter, 'api_version', None) == 1 and 'continue' not in adapter.capabilities:
@@ -689,7 +683,7 @@ class Service:
                 raise HubError('ATTEMPT_SUPERSEDED', '只能更换当前尝试的执行器')
             if parent['state'] not in TERMINAL:
                 raise HubError('WORKSPACE_BUSY', '当前尝试仍在执行，请先取消并确认终止')
-            adapter = self.adapters.get(executor_id(parent['agent']))
+            adapter = self.adapters.get(parent['agent'])
             if adapter is None:
                 raise HubError('AGENT_UNAVAILABLE', '原任务的执行器未配置')
             remote_scope = getattr(adapter, 'cancel_scope', None)
@@ -815,7 +809,7 @@ class Service:
             self.store.update(task_id, resume_receipts=receipts)
             return dict(task_id=task_id, intervention_id=intervention_id, acknowledged=True)
         intervention = task.get('intervention') or {}
-        adapter = self.adapters.get(executor_id(task['agent']))
+        adapter = self.adapters.get(task['agent'])
         if (task['state'] != 'waiting_for_user' or intervention.get('intervention_id') != intervention_id
                 or task_id not in self.active
                 or not (task['agent'] == 'muse' or getattr(adapter, 'supports_user_resume', False))):
@@ -836,7 +830,7 @@ class Service:
 
     def cancel(self, task_id, reason='用户取消'):
         task = self.store.get(task_id)
-        adapter = self.adapters.get(executor_id(task['agent']))
+        adapter = self.adapters.get(task['agent'])
         remote = getattr(adapter, 'remote_cancel', False)
         if task['state'] == 'queued':
             self.store.finish(task_id, 'cancelled', {'error': reason, 'remote_cancelled': False,
@@ -944,10 +938,10 @@ class Service:
         support its recorded isolation after a restart or config change.
         """
         isolation = task_isolation(task)
-        adapter = self.adapters[executor_id(task['agent'])]
+        adapter = self.adapters[task['agent']]
         if isolation not in self._adapter_supported_isolation(adapter):
             raise HubError('UNSUPPORTED_ISOLATION',
-                           f'执行器 {executor_id(task["agent"])} 不支持任务记录的工作区隔离方式 {isolation}，已拒绝准备工作区',
+                           f'执行器 {task["agent"]} 不支持任务记录的工作区隔离方式 {isolation}，已拒绝准备工作区',
                            {'workspace_isolation': isolation})
 
     def _load_stall_warn_seconds(self):
@@ -965,7 +959,7 @@ class Service:
             for name, value in raw.items():
                 if not isinstance(name, str) or not name:
                     raise HubError('INVALID_CONFIG', 'stall_warn_seconds 的执行器名不正确')
-                per_agent[executor_id(name)] = _positive_seconds(value, f'stall_warn_seconds.{name}')
+                per_agent[name] = _positive_seconds(value, f'stall_warn_seconds.{name}')
         elif raw is not None:
             default = _positive_seconds(raw, 'stall_warn_seconds')
         agents = config.get('agents') or {}
@@ -973,16 +967,12 @@ class Service:
             for name, item in agents.items():
                 if not isinstance(item, dict) or 'stall_warn_seconds' not in item:
                     continue
-                per_agent[executor_id(name)] = _positive_seconds(
+                per_agent[name] = _positive_seconds(
                     item['stall_warn_seconds'], f'agents.{name}.stall_warn_seconds')
         return default, per_agent
 
     def _stall_threshold(self, task):
-        agent = task.get('agent')
-        if agent in self.stall_warn_seconds:
-            return self.stall_warn_seconds[agent]
-        mapped = executor_id(agent) if isinstance(agent, str) else agent
-        return self.stall_warn_seconds.get(mapped, self.stall_warn_default)
+        return self.stall_warn_seconds.get(task.get('agent'), self.stall_warn_default)
 
     def _dispatch_tasks(self):
         """Start queued tasks within global, per-agent and per-workspace limits."""
@@ -1009,7 +999,7 @@ class Service:
             for task in queued:
                 if len(self.active) >= self.concurrency:
                     break
-                agent = executor_id(task['agent'])
+                agent = task['agent']
                 try:
                     actual_workspace = self._isolation_workspace(task)
                 except HubError as err:
@@ -1433,7 +1423,7 @@ class Service:
             return True
         if state in {'interrupted', 'delivery_unknown'}:
             return True
-        adapter = self.adapters[executor_id(task['agent'])]
+        adapter = self.adapters[task['agent']]
         remote = (not adapter.remote_cancel or
                   getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'})
         if state in {'cancelled', 'timed_out'} and remote and result.get('remote_cancelled') is not True:
@@ -1459,7 +1449,7 @@ class Service:
             return
         if str(info.get('source') or '').startswith('remote:'):
             return
-        adapter = self.adapters.get(executor_id(task['agent']))
+        adapter = self.adapters.get(task['agent'])
         if getattr(adapter, 'cancel_scope', None) == 'remote_hub_task':
             return
         if info.get('status') == 'changed' and info.get('changed'):
@@ -1590,7 +1580,7 @@ class Service:
             self.store.update(ident, **prepared)
             self.store.event(ident, 'state', {'state': 'running'})
             from .adapters.base import CLI
-            cli = isinstance(self.adapters[executor_id(task['agent'])], CLI)
+            cli = isinstance(self.adapters[task['agent']], CLI)
             cli_session = None
             def event(kind, data):
                 nonlocal cli_session
@@ -1634,7 +1624,7 @@ class Service:
             if cancel.is_set():
                 raise HubError('CANCELLED', '任务已取消')
             executor_started = True
-            result = self.adapters[executor_id(task['agent'])].run(task, cancel, event)
+            result = self.adapters[task['agent']].run(task, cancel, event)
             if cli:
                 result['session_id'] = cli_session
             elif result.get('session_id'):
@@ -1654,7 +1644,7 @@ class Service:
             if timed_out.is_set() and state == 'cancelled':
                 state = 'timed_out'
             result = dict(error.details, error=str(error), error_code=error.code)
-            adapter = self.adapters[executor_id(task['agent'])]
+            adapter = self.adapters[task['agent']]
             remote = not adapter.remote_cancel or getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'}
             if (error.code in {'PROCESS_STREAM_ERROR', 'OUTPUT_TOO_LARGE'}
                     and (result.get('local_process_stopped') is False
@@ -1747,9 +1737,9 @@ class Service:
                         })
         if result.get('cancel_scope') == 'not_started':
             pass
-        elif not self.adapters[executor_id(task['agent'])].remote_cancel and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:
+        elif not self.adapters[task['agent']].remote_cancel and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:
             result.update(remote_cancelled=False, warning='仅停止本地等待；远端可能继续执行')
-        elif getattr(self.adapters[executor_id(task['agent'])], 'cancel_scope', None) in {'remote_session', 'remote_hub_task'} and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:
+        elif getattr(self.adapters[task['agent']], 'cancel_scope', None) in {'remote_session', 'remote_hub_task'} and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:
             result.setdefault('remote_cancelled', False)
             if not result['remote_cancelled']:
                 result.setdefault('warning', '远端停止未确认；须核对专用 Bot 和私有状态文件')
@@ -1811,7 +1801,7 @@ class Service:
             for active in workers:
                 active['cancel'].set()
         for active in workers:
-            adapter = self.adapters[executor_id(active['agent'])]
+            adapter = self.adapters[active['agent']]
             active['thread'].join(30 if getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'} else 20)
         with self.lock:
             verifiers = list(self.verification_active.values())

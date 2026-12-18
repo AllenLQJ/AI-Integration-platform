@@ -2,11 +2,11 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-A local Agent Hub for coordinating Codex, Claude Code, Muse, Grok Build, Grok Bot, and Antigravity CLI through one MCP interface. An independent daemon runs tasks, while SQLite stores their state, events, and results. Coding tasks can use isolated Git worktrees and return diffs for review. Collected edit_worktree diffs and untracked text excerpts share a 1 MiB UTF-8 budget (Workspaces.MAX_ARTIFACT_BYTES); over-budget payloads set artifact_truncated with artifact_omitted file reasons instead of returning a partial diff as complete. Path lists such as artifact_omitted and changed_files are metadata outside that byte budget; the whole result JSON is not capped.
+A local Agent Hub for coordinating Codex, Claude Code, Muse, and Antigravity CLI through one MCP interface. An independent daemon runs tasks, while SQLite stores their state, events, and results. Coding tasks can use isolated Git worktrees and return diffs for review. Collected edit_worktree diffs and untracked text excerpts share a 1 MiB UTF-8 budget (Workspaces.MAX_ARTIFACT_BYTES); over-budget payloads set artifact_truncated with artifact_omitted file reasons instead of returning a partial diff as complete. Path lists such as artifact_omitted and changed_files are metadata outside that byte budget; the whole result JSON is not capped.
 
 Agent Hub development began with the [initial design on October 9, 2026](https://github.com/AllenLQJ/AI-Integration-platform/commit/9fdd68f31001c246d061a869e1042facfbfb8db6). The first Windows version was [validated on October 10, 2026](https://github.com/AllenLQJ/AI-Integration-platform/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d).
 
-**Python 3.10+ · Windows / macOS · Service version 0.3.0 · 20 MCP tools**
+**Python 3.10+ · Windows / macOS · Service version 0.3.1 · 20 MCP tools**
 
 **Portable extensions:** [Executor plugins and command bridges](docs/executor-plugins.md) connect new AI tools without editing Hub core. Install plugins into the Hub environment; keep credentials, machine configuration and task state in each device's private data directory. Includes an independently installable example and Windows/macOS/Linux contract CI; platform CI configuration is not a claim of completed multi-platform validation.
 
@@ -26,7 +26,7 @@ Implementation, historical live validation, and unverified behavior are document
 - [SSH and Tailscale](#ssh-and-tailscale) · [Connect an orchestrator](#connect-an-orchestrator)
 - [Submit tasks](#submit-tasks) · [Executor limitations](#executor-limitations)
 - [Diagnostics and validation](#diagnostics-and-validation) · [Task modes and permissions](#task-modes-and-permissions)
-- [HubGateway](#hubgateway-v1-service-version-030) · [Muse human intervention](#muse-human-intervention)
+- [HubGateway](#hubgateway-v1-service-version-031) · [Muse human intervention](#muse-human-intervention)
 - [Task verification](#independent-task-verification-phase-1) · [Workbench and controllers](#workbench-and-controllers-phase-2)
 - [Nodes and artifact transfer](#nodes-and-artifact-transfer-phase-3) · [Historical validation](#historical-validation)
 
@@ -155,7 +155,7 @@ These project directories allow discovery in supported local clients working in 
 
 ### Connect Hub MCP
 
-Codex, Claude Code, and Grok Build can connect to Hub as orchestrators. To dispatch to Grok Build, configure `grok_build` with its executable path. Existing `cursor_cli` configurations are accepted for upgrades.
+Codex and Claude Code can connect to Hub as orchestrators. Retired executor names (`cursor`, `cursor_cli`, `grok_build`, `grokbot`) are rejected with a clear configuration error.
 
 Register `agent_hub` in MCP settings with the absolute environment Python path and `["-m", "agent_hub", "mcp"]`. Reload MCP or open a new chat to discover tools such as `create_work_item`, `submit_task` requiring `work_item_id`, `link_task`, `reconcile_task`, and `record_activity` (see the header for the current tool count). Update registered paths when moving source or environments; each device uses its own paths.
 
@@ -183,7 +183,11 @@ Use a stable, unique `request_id`. The same key/content executes once; changed c
 
 `wait_for_task` is read-only, with a maximum/default per-call wait of 10 seconds; zero returns immediately. It returns early for `succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, or `delivery_unknown`, and for Muse human intervention. MCP and authenticated loopback HTTP `/rpc` share its contract.
 
-Responses include `state`, `events`, `next_seq`, `has_more`, and `timed_out`. `timed_out=true` means this wait expired; it does not cancel/resend the task. A task deadline instead produces `state="timed_out"` with the wait's `timed_out=false`.
+Responses include `state`, `events`, `next_seq`, `has_more`, and `timed_out`. The MCP tool returns a compact page by default: `events` is replaced by `event_count` and `last_message` (≤500 characters), so polling does not copy executor tool output into the controller context; pass `include_events=true` for the full page. HTTP `/rpc` always returns the full page.
+
+For long tasks, run `python -m agent_hub wait <task_id>[,<task_id>...] --timeout SECONDS` in a background shell instead of polling: it blocks without consuming controller context and exits 0 when every task is terminal, 3 when one needs the user, and 2 on timeout.
+
+MCP `get_result` likewise replaces `artifacts.diff` with `artifacts.diff_stat` (per-file added/removed lines, `diff_bytes`) by default; pass `include_diff=true`, or run `git diff <baseline>` in `artifacts.workspace`, for the full text. `timed_out=true` means this wait expired; it does not cancel/resend the task. A task deadline instead produces `state="timed_out"` with the wait's `timed_out=false`.
 
 Persist the last received `next_seq`. Continue with that cursor until terminal, draining remaining events while `has_more=true` before reading the final result. Pages contain at most 200 events and advance only through returned events. Resume from the last received cursor after disconnection and deduplicate by `seq`; do not resubmit a task because a wait response was lost.
 
@@ -228,14 +232,12 @@ Designs, plans, and retained records live in [docs](docs). Authentication/runtim
 | Codex | `read_only` | Codex read-only sandbox |
 | Codex | `edit_worktree` | Codex workspace-write sandbox and isolated worktree |
 | Muse | `delegate` | Muse/client permissions; no Hub-enforced read-only guarantee |
-| Grok Build | `read_only` / `edit_worktree` | `read_only`: ask mode, no write/Shell/MCP/WebFetch; `edit_worktree` (`sandbox=enabled`): workspace writable and Seatbelt-sandboxed Shell and `git commit` (no `.git` config/hooks/info writes), no MCP/WebFetch/`--force`; `sandbox=disabled`: no Shell |
-| Grok Bot | `delegate` | Dedicated cloud Bot; remote interruption attempted and independently checked; no Hub-enforced read-only guarantee |
 
 `list_agents` describes `enforced_by`, `enforced`, `allows_write`, `allows_commands`, and `os_sandbox` per mode; the long per-mode `scope_note` is included only with `list_agents(verbose=true)` (CLI `agent-hub status` always shows it). `submit_task`, `get_task`, and `get_result` also return `permissions` with the same flags but without `scope_note`; the stored task record keeps the full policy. `enforced` refers to the stated executor restriction, not equivalent isolation across executors. Muse write/command flags describe possible actions, not client authorization.
 
 Historical records and request idempotency are retained. Old Claude `read_only` tasks continue as `text_only`; old Muse `read_only` tasks cannot continue and require a newly scoped `delegate` task. Successful execution still requires checking files or external results. For updates, see [Waiting for tasks](#waiting-for-tasks).
 
-## HubGateway v1 (service version 0.3.0)
+## HubGateway v1 (service version 0.3.1)
 
 `get_capabilities()` and `get_artifact(artifact_id)` expose capabilities and registered artifacts. Public `submit_task` requires `work_item_id` from `create_work_item` (default title “工作项”; optional `acceptance`). Templates: `Client.software_dashboard_acceptance()` (tests/ui/review content_review) and `Client.conversation_acceptance()` (`policy=no_extra`); development/rework inherit, review does not; `continue_task.acceptance` overrides only the new child. Missing work_item_id → `WORK_ITEM_REQUIRED`, never a silent root. Review/rework also need `related_task_id` in the same work item. Use `link_task` for explicit historical association (metadata only). After accepted delivery with local `REMOTE_STATE_UNKNOWN`, controllers may call `reconcile_task` (GET-only recovery). Optional `submit_task.context` participates in the idempotency hash in full. Original task `state` is retained alongside `gateway_state`, `execution_uncertain`, `errors`, and `media_artifacts`; interrupted/delivery_unknown map to gateway_state `unknown`, not definitive failure. See the [Gateway handoff](docs/HubGateway-v1-实现交接.md) and [server contract](docs/HubGateway-v1-服务端实施约定.md).
 
@@ -268,7 +270,7 @@ Configure verification scan/shutdown budgets in the data directory's `config.jso
 
 ## Workbench and controllers (phase 2)
 
-Codex, Claude, and Grok Build map structured output to execution events; narrated progress is not verification evidence. The local workbench is `http://127.0.0.1:PORT/work/TASK_ID` (Bearer session cookie, then `/events` and `/snapshot`). The `hub_work_<port>` cookie is valid for 8 hours, and the workbench still accepts the legacy name `hub_work`. The `/snapshot` response sets `Cache-Control: no-store` and omits session data, workspace paths, and controller leases. Keep the management token out of command-line arguments.
+Codex, Claude, and Antigravity map structured output to execution events; narrated progress is not verification evidence. The local workbench is `http://127.0.0.1:PORT/work/TASK_ID` (Bearer session cookie, then `/events` and `/snapshot`). The `hub_work_<port>` cookie is valid for 8 hours, and the workbench still accepts the legacy name `hub_work`. The `/snapshot` response sets `Cache-Control: no-store` and omits session data, workspace paths, and controller leases. Keep the management token out of command-line arguments.
 
 Controllers claim with `claim_controller` and pass `controller_id`/`controller_epoch` on subsequent mutation calls; `switch_executor` hands off a terminal attempt without reusing the native session. Bounded automatic rework uses `{"verification":{"max_auto_rework":2}}` (0–5). Opt-in content review adds `acceptance.review` for a configured `text_only` executor; see the [content-review design](docs/2026-10-12-claude-content-review-design.md).
 

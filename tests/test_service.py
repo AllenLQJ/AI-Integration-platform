@@ -3,6 +3,7 @@ import os
 import tempfile
 import threading
 import time
+import types
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -36,6 +37,14 @@ class ServiceTests(unittest.TestCase):
                 return task
             time.sleep(.03)
         self.fail('task did not finish')
+    @staticmethod
+    def _wait_for(check, timeout=3):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if check():
+                return True
+            time.sleep(.03)
+        return False
     def test_duplicate_and_continue(self):
         task = self.submit()
         self.assertEqual(task['id'], self.submit()['id'])
@@ -96,11 +105,17 @@ class ServiceTests(unittest.TestCase):
             self.submit(agent='missing')
     def test_timeout_and_parallel_followup_rejection(self):
         task = self.submit(prompt='wait', timeout_seconds=10)
-        deadline = time.time() + 13
-        while time.time() < deadline:
-            if self.service.call('get_task', {'task_id': task['id']})['state'] == 'timed_out': break
-            time.sleep(.1)
-        self.assertEqual(self.service.call('get_task', {'task_id': task['id']})['state'], 'timed_out')
+        # The execution deadline is fixed once the runner emits its running event; then advance
+        # the service clock past it instead of sleeping through the 10 s minimum timeout.
+        self.assertTrue(self._wait_for(lambda: any(
+            e['kind'] == 'state' and e['data'].get('state') == 'running'
+            for e in self.service.store.events(task['id'], 0, 200)['events'])))
+        real_time = time.time
+        clock = types.SimpleNamespace(**{k: getattr(time, k) for k in ('monotonic', 'sleep', 'perf_counter')},
+                                      time=lambda: real_time() + 10.5)
+        with patch('agent_hub.service.time', clock):
+            self.assertTrue(self._wait_for(lambda: self.service.call(
+                'get_task', {'task_id': task['id']})['state'] == 'timed_out', 5))
         parent = self.submit(request_id='parent')
         self.wait(parent['id'])
         child = self.service.call('continue_task', dict(request_id='child', task_id=parent['id'], prompt='wait'))
@@ -115,7 +130,9 @@ class ServiceTests(unittest.TestCase):
         entered, release = threading.Event(), threading.Event()
         original = self.service.store.safe
         def blocked(value):
-            entered.set(); release.wait(5)
+            # Block only the final result serialization, not the events written before it.
+            if isinstance(value, dict) and 'permissions' in value:
+                entered.set(); release.wait(5)
             return original(value)
         self.service.store.safe = blocked
         task = self.submit()
