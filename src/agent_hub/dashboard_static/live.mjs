@@ -50,13 +50,15 @@ function header(card, models) {
 
 function branchLine(branch) {
   if (!branch) return null;
-  const parts = [`⎇ ${branch.name}`];
+  const name = String(branch.name).replace(/^(hub\/)([0-9a-f]{8})[0-9a-f]{24}$/, '$1$2');
+  const parts = [`⎇ ${name}`];
   if (branch.baseline) parts.push(`← ${branch.baseline}`);
   if (Number.isInteger(branch.commits)) parts.push(`${branch.commits} commit`);
   const line = h('div', {class: 'lv-branch'}, parts.join(' · '));
   if (Number.isInteger(branch.files)) {
     line.append(' · ', h('span', {class: 'add'}, `+${branch.insertions}`), ' ', h('span', {class: 'del'}, `−${branch.deletions}`),
-      ` · ${branch.files} files`, branch.file_names?.length ? ` (${branch.file_names.join(', ')})` : '');
+      ` · ${branch.files} files${branch.new_files ? `（${branch.new_files} 个新文件）` : ''}`,
+      branch.file_names?.length ? ` (${branch.file_names.join(', ')})` : '');
   }
   return line;
 }

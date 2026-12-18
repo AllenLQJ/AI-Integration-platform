@@ -133,5 +133,24 @@ class LiveEndpointTests(unittest.TestCase):
             self.wait_state(mine['id'], {'cancelled'})
 
 
+    def test_running_edit_task_diffstat_counts_changes_and_new_files(self):
+        from agent_hub.dashboard_live import LiveView
+        from hub_fixtures import git
+        repo = self.root / 'repo'
+        repo.mkdir()
+        git(repo, 'init', '-q', '-b', 'main')
+        git(repo, 'config', 'user.email', 't@example.com'); git(repo, 'config', 'user.name', 't')
+        (repo / 'a.txt').write_text('one\n', encoding='utf-8')
+        git(repo, 'add', 'a.txt'); git(repo, 'commit', '-qm', 'init')
+        task = dict(id='d' * 32, cwd=str(repo), mode='edit_worktree')
+        task.update(self.service.workspaces.prepare(task))
+        workspace = Path(task['workspace'])
+        (workspace / 'a.txt').write_text('one\ntwo\n', encoding='utf-8')
+        (workspace / 'new.txt').write_text('fresh\n', encoding='utf-8')
+        stats = LiveView(self.service)._diffstat(task)
+        self.assertEqual((stats['files'], stats['new_files'], stats['insertions'], stats['deletions'], stats['commits']),
+                         (2, 1, 1, 0, 0))
+        self.assertEqual(sorted(stats['file_names']), ['a.txt', 'new.txt'])
+
 if __name__ == '__main__':
     unittest.main()

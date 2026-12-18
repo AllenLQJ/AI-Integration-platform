@@ -155,7 +155,12 @@ class LiveView:
                     files.append(_clip(parts[2].rsplit('/', 1)[-1], 120))
                     added += int(parts[0]) if parts[0].isdigit() else 0
                     deleted += int(parts[1]) if parts[1].isdigit() else 0
-                stats = dict(files=len(files), file_names=files[:5], insertions=added, deletions=deleted)
+                untracked = run_safe_git(task['workspace'], 'ls-files', '--others', '--exclude-standard', '-z',
+                                         timeout=GIT_TIMEOUT, **pointers)
+                new_files = [name for name in untracked.stdout.split('\0') if name] if untracked.returncode == 0 else []
+                files += [_clip(name.rsplit('/', 1)[-1], 120) for name in new_files]
+                stats = dict(files=len(files), file_names=files[:5], insertions=added, deletions=deleted,
+                             new_files=len(new_files))
                 if commits.returncode == 0 and commits.stdout.strip().isdigit():
                     stats['commits'] = int(commits.stdout.strip())
         except Exception:
