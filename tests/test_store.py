@@ -66,6 +66,35 @@ class StoreTests(unittest.TestCase):
         # After close the store keeps working with per-call connections.
         self.assertEqual(self.store.get(task['id'])['id'], task['id'])
 
+    def test_pooled_connections_of_finished_threads_are_reaped(self):
+        # The daemon serves each request on a new thread. Pooled connections of
+        # finished threads must be closed, not kept until close(); otherwise
+        # tasks.db/-wal fds grow until EMFILE (dashboard assets then 503).
+        import os
+        import threading
+        if not os.path.isdir('/dev/fd'):
+            self.skipTest('needs /dev/fd')
+        self.store.reuse_connections()
+        try:
+            task = self.store.create('reap', self.spec)
+            def read():
+                self.store.get(task['id'])
+            def burst(count):
+                for _ in range(count):
+                    worker = threading.Thread(target=read)
+                    worker.start()
+                    worker.join()
+            burst(5)
+            fds_before = len(os.listdir('/dev/fd'))
+            burst(300)
+            read()  # opening/reusing from a live thread triggers reaping
+            with self.store._pooled_lock:
+                owners = [owner for owner, _ in self.store._pooled.values()]
+            self.assertLessEqual(sum(not o.is_alive() for o in owners), 1)
+            self.assertLessEqual(len(os.listdir('/dev/fd')) - fds_before, 4)
+        finally:
+            self.store.close()
+
     def test_close_releases_pooled_connections_from_finished_threads(self):
         # A finished thread's pooled connection is kept alive by the sqlite
         # statement-cache cycle, so it outlives the thread until cyclic GC.

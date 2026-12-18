@@ -69,16 +69,32 @@ class Store:
         until cyclic GC. close() holds those connections and closes them
         itself, so a data directory can be removed without waiting for GC
         (Windows refuses to delete an open tasks.db).
+
+        Each pooled connection records its owning thread. The daemon starts a
+        thread per request, so opening a new pooled connection first closes
+        those whose owner has exited; otherwise fds grow without bound.
         """
         self._local = threading.local()
-        self._pooled = []
+        self._pooled = {}  # id(db) -> (owner thread, db)
         self._pooled_lock = threading.Lock()
+
+    def _reap_finished_threads(self):
+        # A finished thread can no longer use its connection, so closing it
+        # from here is safe (pooled connections use check_same_thread=False).
+        with self._pooled_lock:
+            dead = [key for key, (owner, _) in self._pooled.items() if not owner.is_alive()]
+            stale = [self._pooled.pop(key)[1] for key in dead]
+        for db in stale:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
 
     def close(self):
         if getattr(self, '_local', None) is None and not getattr(self, '_pooled', None):
             return
         with self._pooled_lock:
-            pooled = list(self._pooled)
+            pooled = [db for _, db in self._pooled.values()]
             self._pooled.clear()
         self._local = None
         for db in pooled:
@@ -117,6 +133,8 @@ class Store:
         cached = local is not None and not getattr(local, 'busy', False)
         db = getattr(local, 'holder', None) if cached else None
         if db is None:
+            if cached:
+                self._reap_finished_threads()
             # Cached connections are only used by their owning thread; close()
             # may run elsewhere, hence check_same_thread=False.
             timeout_sec = max(30.0, DEFAULT_BUSY_TIMEOUT_MS / 1000.0)
@@ -132,7 +150,7 @@ class Store:
             if cached:
                 local.holder = db
                 with self._pooled_lock:
-                    self._pooled.append(db)
+                    self._pooled[id(db)] = (threading.current_thread(), db)
         if cached:
             local.busy = True
         broken = False
@@ -176,10 +194,7 @@ class Store:
                     # Never hand a connection with an unknown transaction state to the next caller.
                     local.holder = None
                     with self._pooled_lock:
-                        try:
-                            self._pooled.remove(db)
-                        except ValueError:
-                            pass
+                        self._pooled.pop(id(db), None)
                     try:
                         db.close()
                     except sqlite3.Error:
