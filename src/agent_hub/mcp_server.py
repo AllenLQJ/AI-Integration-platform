@@ -1,4 +1,7 @@
 import asyncio
+import os
+import re
+from pathlib import Path
 from pydantic import StrictFloat, StrictInt
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
@@ -12,6 +15,14 @@ client = Client()
 def invoke(name, arguments):
     try: return client.call(name, arguments)
     except HubError as error: return {'error': error.payload()}
+
+
+def default_controller():
+    """Label for tasks this MCP session submits: AGENT_HUB_CONTROLLER, else the session's
+    working-directory name (an Orca worktree such as mini-03). Dashboards filter by it."""
+    raw = os.environ.get('AGENT_HUB_CONTROLLER') or Path.cwd().name
+    label = re.sub(r'[^A-Za-z0-9._-]', '-', raw).strip('-.')[:64]
+    return label or None
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -36,7 +47,8 @@ def create_work_item(request_id: str, title: str = '工作项', acceptance: dict
 def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 mode: str, timeout_seconds: int = 1800, context: dict | None = None, acceptance: dict | None = None,
                 node_id: str | None = None, work_item_id: str | None = None,
-                relation: str | None = None, related_task_id: str | None = None) -> dict:
+                relation: str | None = None, related_task_id: str | None = None,
+                controller: str | None = None) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
@@ -46,8 +58,22 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
     permissions 返回限制执行方及允许写入等信息。
     acceptance.review={agent:执行器名称, timeout_seconds?} 显式开启 content_review 自动审核，审核端须支持 text_only 且不能自审核。
-    迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。"""
-    return invoke('submit_task', locals())
+    迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。
+    controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。"""
+    arguments = dict(locals())
+    automatic = controller is None
+    if automatic:
+        arguments['controller'] = default_controller()
+    if arguments['controller'] is None:
+        arguments.pop('controller')
+    result = invoke('submit_task', arguments)
+    error = result.get('error') if isinstance(result, dict) else None
+    if (automatic and 'controller' in arguments and isinstance(error, dict)
+            and error.get('code') == 'INVALID_ARGUMENT' and '内部任务字段' in str(error.get('message'))):
+        # An older Hub rejects the unknown field before creating anything; resend unlabeled.
+        arguments.pop('controller')
+        result = invoke('submit_task', arguments)
+    return result
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

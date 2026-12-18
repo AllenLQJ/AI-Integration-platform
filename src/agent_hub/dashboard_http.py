@@ -27,7 +27,8 @@ STATIC_ROOT = Path(__file__).with_name('dashboard_static')
 ASSETS = {'index.html': 'text/html', 'app.mjs': 'text/javascript',
           'graph.mjs': 'text/javascript', 'timeline.mjs': 'text/javascript', 'overview.mjs': 'text/javascript', 'viz.mjs': 'text/javascript', 'chainviz.mjs': 'text/javascript', 'motion.mjs': 'text/javascript', 'command.mjs': 'text/javascript', 'theme.mjs': 'text/javascript',
           'status_labels.mjs': 'text/javascript',
-          'api.mjs': 'text/javascript', 'state.mjs': 'text/javascript', 'style.css': 'text/css'}
+          'api.mjs': 'text/javascript', 'state.mjs': 'text/javascript', 'style.css': 'text/css',
+          'live.html': 'text/html', 'live.mjs': 'text/javascript', 'live.css': 'text/css'}
 COOKIE_PREFIX = 'hub_dashboard_'
 # Dashboard sessions are signed with a key kept in the data directory, so an
 # embedded dashboard (e.g. an Orca side pane) survives daemon restarts.
@@ -50,6 +51,8 @@ class DashboardHTTP:
         self.asset_cache = {}
         self.monitor = None
         self.cache_epoch = secrets.token_hex(12)
+        self.live_diffs = {}
+        self.code_version = self._code_version()
         from .dashboard_chains import SnapshotCache
         self.snapshots = SnapshotCache(self.data_version)
 
@@ -223,6 +226,22 @@ class DashboardHTTP:
         except OSError as error:
             logging.getLogger(__name__).warning('看板会话密钥不可用，重启后需重新打开看板: %s', error)
             return secrets.token_bytes(32)
+
+    @staticmethod
+    def _code_version():
+        """Commit the daemon is running from (source checkout), so a stale daemon is visible."""
+        from . import __version__
+        version = {'package': str(__version__)}
+        repo = Path(__file__).resolve().parents[2]
+        if (repo / '.git').exists():
+            try:
+                from .workspaces import run_safe_git
+                head = run_safe_git(repo, 'rev-parse', '--short', 'HEAD', timeout=5)
+                if head.returncode == 0 and re.fullmatch(r'[0-9a-f]{7,40}', head.stdout.strip()):
+                    version['commit'] = head.stdout.strip()
+            except Exception:
+                pass
+        return version
 
     def _sign(self, payload):
         digest = hmac.new(self.session_key, payload.encode('ascii'), hashlib.sha256).digest()
@@ -411,6 +430,15 @@ class DashboardHTTP:
             elif path == '/dashboard/api/v1/overview':
                 self.query(query, set())
                 result = chains.overview()
+            elif path == '/dashboard/api/v1/live':
+                from .dashboard_live import LiveView
+                args = self.query(query, {'controller', 'hours'})
+                controller = args.get('controller', '')
+                if controller and not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', controller):
+                    raise ValueError()
+                hours = self.integer(args.get('hours', '2'), 1, 48)
+                result = LiveView(self.service, self.live_diffs, self.lock).snapshot(controller or None, hours)
+                result['hub'] = dict(self.code_version, port=handler.server.server_port, pid=os.getpid())
             elif re.fullmatch(r'/dashboard/api/v1/chains/([A-Za-z0-9_-]{1,128})', path):
                 self.query(query, set())
                 result = chains.detail(path.rsplit('/', 1)[1])
@@ -449,7 +477,8 @@ class DashboardHTTP:
             if requested == etag:
                 return self.send(handler, 304, b'', etag=etag)
             return self.send(handler, 200, content, etag=etag)
-        name = 'index.html' if path in {'/dashboard', '/dashboard/'} else path.removeprefix('/dashboard/')
+        name = ('index.html' if path in {'/dashboard', '/dashboard/'} else
+                'live.html' if path == '/dashboard/live' else path.removeprefix('/dashboard/'))
         if name not in ASSETS:
             return self.error(handler, 404, 'NOT_FOUND')
         try:

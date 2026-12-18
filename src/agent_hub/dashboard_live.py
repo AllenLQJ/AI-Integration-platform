@@ -1,0 +1,278 @@
+"""Read-only "live" projection for a dashboard kept open beside the controller chat.
+
+One request returns everything a side pane needs: what needs attention, what is
+running (current step, recent steps, latest message, branch and diff stats),
+what is queued and why, what finished recently, and Hub capacity. Tasks can be
+filtered by the controller label set at submit time (e.g. an Orca worktree).
+No adapters are probed and no controller state is written.
+"""
+import json
+import re
+import threading
+import time
+from collections import Counter
+
+from .dashboard import _text
+from .models import DEFAULT_PER_AGENT_CONCURRENCY, TERMINAL
+from .workspaces import run_safe_git, workspace_key
+
+ACTIVE = ('queued', 'running', 'cancelling', 'waiting_for_user')
+ATTENTION_STATES = frozenset({'failed', 'timed_out', 'interrupted', 'delivery_unknown', 'waiting_for_user'})
+MAX_ROWS = 300
+RECENT_LIMIT = 20
+STEP_LIMIT = 6
+DIFF_TTL = 10.0
+_VERDICT = re.compile(r'\b(PASS|REVISION_REQUIRED|REJECT(?:ED)?|FAIL(?:ED)?)\b')
+_PRIORITY = re.compile(r'\bP([01])\b')
+
+
+def _clip(value, limit):
+    return _text(value if value is not None else '')[:limit]
+
+
+class LiveView:
+    def __init__(self, service, diff_cache=None, lock=None):
+        self.service = service
+        self.store = service.store
+        self.diff_cache = diff_cache if diff_cache is not None else {}
+        self.lock = lock or threading.Lock()
+
+    # ---- capacity ---------------------------------------------------------
+    def capacity(self):
+        service = self.service
+        with service.lock:
+            active = [dict(agent=a.get('agent'), workspace=a.get('workspace')) for a in service.active.values()]
+            adapters = sorted(service.adapters.items())
+        used = Counter(a['agent'] for a in active)
+        with self.store.connection() as db:
+            queued = Counter(row['agent'] for row in db.execute(
+                "SELECT json_extract(data, '$.agent') AS agent FROM tasks WHERE state='queued'"))
+        agents = []
+        for name, adapter in adapters:
+            item = dict(name=_text(name), used=used.get(name, 0), queued=queued.get(name, 0),
+                        limit=service.per_agent_concurrency.get(name, DEFAULT_PER_AGENT_CONCURRENCY),
+                        modes=[_text(m) for m in getattr(adapter, 'capabilities', []) if m != 'continue'])
+            model = getattr(adapter, 'model', None)
+            if isinstance(model, str) and model:
+                item['model'] = _clip(model, 120)
+            policy = None
+            for mode in ('edit_worktree', 'read_only', 'delegate'):
+                if mode in item['modes'] and hasattr(adapter, 'permission_policy'):
+                    try:
+                        policy = adapter.permission_policy(mode)
+                    except Exception:
+                        policy = None
+                    break
+            if isinstance(policy, dict) and isinstance(policy.get('os_sandbox'), bool):
+                item['os_sandbox'] = policy['os_sandbox']
+            agents.append(item)
+        return {'global': {'limit': service.concurrency, 'used': len(active), 'queued': sum(queued.values())},
+                'agents': agents, 'active_workspaces': [a['workspace'] for a in active if a['workspace']]}
+
+    # ---- per-task details ---------------------------------------------------
+    def _recent_events(self, task_id, limit=60):
+        with self.store.connection() as db:
+            rows = db.execute("SELECT kind, data, timestamp FROM events WHERE task_id=? AND kind IN "
+                              "('activity', 'message', 'stalled') ORDER BY seq DESC LIMIT ?", (task_id, limit)).fetchall()
+        events = []
+        for row in rows:
+            try:
+                data = json.loads(row['data'])
+            except ValueError:
+                continue
+            events.append((row['kind'], data if isinstance(data, dict) else {}, row['timestamp']))
+        return events
+
+    @staticmethod
+    def _step(data, at):
+        operation = data.get('operation') if isinstance(data.get('operation'), dict) else {}
+        target = (operation.get('command_display') or operation.get('path_display')
+                  or operation.get('tool_name') or data.get('title') or data.get('kind'))
+        step = dict(kind=_clip(data.get('kind'), 40), tool=_clip(operation.get('tool_name') or data.get('title'), 80),
+                    target=_clip(target, 240), status=_clip(data.get('status'), 20), at=at)
+        if type(operation.get('exit_code')) is int:
+            step['exit_code'] = operation['exit_code']
+        return step
+
+    def _activity(self, task):
+        steps, seen, message, stalled_at, last_event = [], set(), None, None, None
+        for kind, data, at in self._recent_events(task['id']):
+            last_event = last_event or at
+            if kind == 'message' and message is None and data.get('role', 'assistant') == 'assistant':
+                text = _clip(data.get('message'), 400).strip()
+                if text:
+                    message = {'text': text, 'at': at}
+            elif kind == 'stalled' and stalled_at is None:
+                stalled_at = at
+            elif kind == 'activity':
+                ident = data.get('operation_id') or id(data)
+                if ident in seen:
+                    continue
+                seen.add(ident)
+                if len(steps) < STEP_LIMIT:
+                    steps.append(self._step(data, at))
+        steps.reverse()
+        current = steps[-1] if steps and steps[-1]['status'] == 'started' else None
+        return dict(steps=steps, current=current, message=message, stalled_at=stalled_at, last_event_at=last_event)
+
+    def _branch(self, task, live):
+        branch = task.get('workspace_branch')
+        if task.get('mode') != 'edit_worktree' or not isinstance(branch, str):
+            return None
+        info = {'name': _clip(branch, 120)}
+        baseline = task.get('baseline')
+        if isinstance(baseline, str) and re.fullmatch(r'[0-9a-f]{40}', baseline):
+            info['baseline'] = baseline[:7]
+        if live and isinstance(baseline, str) and task.get('workspace') and not task.get('workspace_quarantined'):
+            stats = self._diffstat(task)
+            if stats:
+                info.update(stats)
+        return info
+
+    def _diffstat(self, task):
+        key = task['id']
+        now = time.monotonic()
+        with self.lock:
+            cached = self.diff_cache.get(key)
+            if cached and now - cached[0] < DIFF_TTL:
+                return cached[1]
+        stats = None
+        try:
+            pointers = dict(expected_gitdir=task.get('workspace_gitdir'), expected_commondir=task.get('workspace_commondir'))
+            numstat = run_safe_git(task['workspace'], 'diff', '--numstat', task['baseline'], timeout=10, **pointers)
+            commits = run_safe_git(task['workspace'], 'rev-list', '--count', task['baseline'] + '..HEAD', timeout=10, **pointers)
+            if numstat.returncode == 0:
+                files, added, deleted = [], 0, 0
+                for line in numstat.stdout.splitlines():
+                    parts = line.split('\t', 2)
+                    if len(parts) != 3:
+                        continue
+                    files.append(_clip(parts[2].rsplit('/', 1)[-1], 120))
+                    added += int(parts[0]) if parts[0].isdigit() else 0
+                    deleted += int(parts[1]) if parts[1].isdigit() else 0
+                stats = dict(files=len(files), file_names=files[:5], insertions=added, deletions=deleted)
+                if commits.returncode == 0 and commits.stdout.strip().isdigit():
+                    stats['commits'] = int(commits.stdout.strip())
+        except Exception:
+            stats = None
+        with self.lock:
+            self.diff_cache[key] = (now, stats)
+            for stale in [k for k, (t, _) in self.diff_cache.items() if now - t > 10 * DIFF_TTL]:
+                del self.diff_cache[stale]
+        return stats
+
+    def _outcome(self, task):
+        """First line of the answer and, for reviews, the verdict and P0/P1 count."""
+        try:
+            result = self.store.read_result(task)
+        except Exception:
+            result = None
+        if not isinstance(result, dict):
+            return {}
+        outcome = {}
+        answer = result.get('answer') if isinstance(result.get('answer'), str) else ''
+        head = next((line.strip(' #*>-') for line in answer.splitlines() if line.strip(' #*>-')), '')
+        if head:
+            outcome['answer_head'] = _clip(head, 200)
+        if task.get('work_relation') == 'review' and answer:
+            match = _VERDICT.search(answer[:600])
+            if match:
+                outcome['verdict'] = match.group(1)
+            outcome['blocking_findings'] = len(_PRIORITY.findall(answer))
+        if isinstance(result.get('error'), str):
+            outcome['error'] = _clip(result['error'], 300)
+        if isinstance(result.get('error_code'), str):
+            outcome['error_code'] = _clip(result['error_code'], 64)
+        return outcome
+
+    def _card(self, task, live, now):
+        prompt = _text(task.get('prompt', '')).strip()
+        card = dict(id=task['id'], agent=_text(task.get('agent', '')), mode=_text(task.get('mode', '')),
+                    state=_text(task['state']), relation=_clip(task.get('work_relation'), 32),
+                    related_task_id=_clip(task.get('work_related_task_id'), 64) or None,
+                    work_item_id=_clip(task.get('work_item_id'), 64) or None,
+                    controller=_clip(task.get('controller'), 64) or None,
+                    title=prompt.splitlines()[0][:160] if prompt else task['id'],
+                    created=task['created'], updated=task['updated'],
+                    timeout_seconds=task.get('timeout_seconds'))
+        if task.get('merge_blocked') or (task.get('ref_integrity') or {}).get('merge_blocked'):
+            card['merge_blocked'] = True
+        if task.get('workspace_quarantined'):
+            card['quarantined'] = True
+        if live:
+            card.update(self._activity(task))
+            card['elapsed'] = max(0, int(now - task['created']))
+        else:
+            card.update(self._outcome(task))
+            card['duration'] = max(0, int(task['updated'] - task['created']))
+        branch = self._branch(task, live)
+        if branch:
+            card['branch'] = branch
+        return card
+
+    def _queue_reason(self, task, capacity):
+        service = self.service
+        agent = task.get('agent')
+        used = next((a['used'] for a in capacity['agents'] if a['name'] == agent), 0)
+        limit = service.per_agent_concurrency.get(agent, DEFAULT_PER_AGENT_CONCURRENCY)
+        if capacity['global']['used'] >= capacity['global']['limit']:
+            return '全局并发已满（%d/%d）' % (capacity['global']['used'], capacity['global']['limit'])
+        if used >= limit:
+            return '%s 并发已满（%d/%d）' % (agent, used, limit)
+        try:
+            from .quarantine import isolation_workspace
+            key = workspace_key(isolation_workspace(service.workspaces, task))
+            if key in {workspace_key(w) for w in capacity['active_workspaces']}:
+                return '等待同目录的任务释放'
+        except Exception:
+            pass
+        return '等待调度'
+
+    # ---- snapshot -----------------------------------------------------------
+    def snapshot(self, controller=None, hours=2):
+        now = time.time()
+        since = now - hours * 3600
+        with self.store.connection() as db:
+            rows = db.execute('SELECT * FROM tasks WHERE state IN (%s) OR updated >= ? ORDER BY updated DESC LIMIT ?'
+                              % ','.join('?' * len(ACTIVE)), (*ACTIVE, since, MAX_ROWS)).fetchall()
+        tasks = [self.store.decode(row) for row in rows]
+        controllers = sorted({t['controller'] for t in tasks if isinstance(t.get('controller'), str)})
+        if controller:
+            tasks = [t for t in tasks if t.get('controller') == controller]
+        capacity = self.capacity()
+        running, queued, attention, recent = [], [], [], []
+        for task in tasks:
+            state = task['state']
+            if state in {'running', 'cancelling'}:
+                running.append(self._card(task, True, now))
+            elif state == 'queued':
+                card = self._card(task, False, now)
+                card['queue_reason'] = self._queue_reason(task, capacity)
+                card['waiting'] = max(0, int(now - task['created']))
+                queued.append(card)
+            elif state == 'waiting_for_user':
+                card = self._card(task, True, now)
+                card['attention'] = '需要人工介入'
+                attention.append(card)
+            elif state in TERMINAL:
+                if len(recent) + len(attention) >= RECENT_LIMIT + 10:
+                    continue
+                card = self._card(task, False, now)
+                reason = None
+                if state in ATTENTION_STATES:
+                    reason = {'failed': '执行失败', 'timed_out': '执行超时', 'interrupted': '执行中断',
+                              'delivery_unknown': '投递状态不确定'}.get(state, state)
+                elif card.get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
+                    reason = '审核未通过'
+                elif card.get('merge_blocked'):
+                    reason = '合并被阻断'
+                if reason:
+                    card['attention'] = reason
+                    attention.append(card)
+                elif len(recent) < RECENT_LIMIT:
+                    recent.append(card)
+        running.sort(key=lambda c: c['created'])
+        queued.sort(key=lambda c: c['created'])
+        capacity.pop('active_workspaces', None)
+        return dict(generated_at=now, controller=controller, hours=hours, controllers=controllers,
+                    capacity=capacity, attention=attention, running=running, queued=queued, recent=recent)

@@ -563,13 +563,36 @@ class DashboardCLITests(unittest.TestCase):
         from agent_hub.__main__ import main
         result = {'ticket': 'launch-secret', 'url': 'http://127.0.0.1:1234/dashboard/#ticket=launch-secret'}
         output = io.StringIO()
-        with patch('sys.argv', ['agent-hub', 'dashboard']), patch('agent_hub.client.Client.ensure'), \
+        with patch('sys.argv', ['agent-hub', 'dashboard', '--history']), patch('agent_hub.client.Client.ensure'), \
              patch('agent_hub.client.Client.request', return_value=result), \
              patch('webbrowser.open', return_value=True) as browser, patch('sys.stdout', output):
             main()
         self.assertEqual(browser.call_args.args[0], result['url'])
         self.assertNotIn('launch-secret', output.getvalue())
         self.assertTrue(json.loads(output.getvalue())['opened'])
+
+    def test_default_command_opens_live_view_for_a_controller_and_print_url_is_opt_in(self):
+        from agent_hub.__main__ import main
+        result = {'ticket': 'launch-secret', 'url': 'http://127.0.0.1:1234/dashboard/#ticket=launch-secret'}
+        output = io.StringIO()
+        with patch('sys.argv', ['agent-hub', 'dashboard', '--controller', 'mini-03']), patch('agent_hub.client.Client.ensure'), \
+             patch('agent_hub.client.Client.request', return_value=result), \
+             patch('webbrowser.open', return_value=True) as browser, patch('sys.stdout', output):
+            main()
+        self.assertEqual(browser.call_args.args[0],
+                         'http://127.0.0.1:1234/dashboard/live.html?controller=mini-03#ticket=launch-secret')
+        self.assertNotIn('launch-secret', output.getvalue())
+        printed = io.StringIO()
+        with patch('sys.argv', ['agent-hub', 'dashboard', '--controller', 'mini-03', '--print-url']), \
+             patch('agent_hub.client.Client.ensure'), patch('agent_hub.client.Client.request', return_value=result), \
+             patch('webbrowser.open') as browser, patch('sys.stdout', printed):
+            main()
+        browser.assert_not_called()
+        self.assertTrue(json.loads(printed.getvalue())['url'].endswith('#ticket=launch-secret'))
+        for argv in (['agent-hub', 'dashboard', '--controller', 'bad name'], ['agent-hub', 'status', '--history']):
+            with self.subTest(argv=argv), patch('sys.argv', argv), patch('sys.stderr', io.StringIO()), \
+                 self.assertRaises(SystemExit):
+                main()
 
     def test_browser_failure_is_reported_without_exposing_url(self):
         from agent_hub.__main__ import main

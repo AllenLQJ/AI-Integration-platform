@@ -82,6 +82,12 @@ export function createAPI(fetcher = globalThis.fetch.bind(globalThis)) {
       return valid(data, typeof data?.totals === 'object' && data.totals !== null
         && ['daily','agents','attention'].every(key=>Array.isArray(data[key])) && typeof data.work_status === 'object');
     },
+    async live({controller = '', hours = '2'} = {}, signal) {
+      const params = new URLSearchParams(Object.entries({controller, hours}).filter(([,v])=>v !== '' && v != null));
+      const data = await request(`api/v1/live?${params}`, {signal});
+      return valid(data, ['attention','running','queued','recent','controllers'].every(key=>Array.isArray(data?.[key]))
+        && Array.isArray(data?.capacity?.agents) && Number.isInteger(data?.capacity?.global?.limit));
+    },
     async agents(signal) {
       const data = await request('api/v1/agents', {signal}); return valid(data, Array.isArray(data?.items));
     },

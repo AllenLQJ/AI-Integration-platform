@@ -5,14 +5,25 @@
 ## 打开
 
 ```sh
-agent-hub dashboard
+agent-hub dashboard                       # 实时视图，按当前目录名（如 Orca 工作区 mini-03）筛选主控
+agent-hub dashboard --controller mini-03  # 指定主控标签；--controller "" 查看全部
+agent-hub dashboard --history             # 原任务链视图
+agent-hub dashboard --print-url           # 只输出一次性登录地址（60 秒内有效），用于在 Orca 等内嵌浏览器打开
 ```
+
+### 实时视图（默认）
+
+`/dashboard/live.html` 面向「左边主控聊天、右边看板」的固定用法：一页显示该主控派发的全部任务，不按工作项分页。顺序为：需处理（失败、超时、中断、审核未通过、合并被阻断、需人工介入）、运行中（当前步骤、最近 6 步、最新发言、分支与改动统计、无事件超过 5 分钟提示）、排队中（附排队原因）、最近完成。顶栏「槽位 已用/上限」展开配置与容量：全局并行上限与占用、每个执行器的并行上限/占用/排队、模型、模式与是否开沙箱。页面每 3 秒刷新，标签页隐藏时暂停。
+
+主控标签：MCP `submit_task` 未传 `controller` 时自动使用环境变量 `AGENT_HUB_CONTROLLER`，否则取 MCP 会话的工作目录名；续接与换执行器继承父任务标签。标签只用于展示筛选，不参与请求幂等。更早派发的任务没有标签，需切到「全部主控」查看。
+
+运行中编辑任务的改动统计由 Hub 在其工作区以加固的只读 git（`diff --numstat <baseline>`、`rev-list --count`）计算，每任务缓存 10 秒；已隔离的工作区不读取。Antigravity 以 `--output-format stream-json` 运行，因此也有逐步的工具、命令与发言事件。
 
 可通过已有 `--data-dir` 参数或 `AGENT_HUB_DATA_DIR` 环境变量选择数据目录。命令连接该目录的后台服务并打开默认浏览器。代码升级后，旧后台进程仍运行旧代码；请在已有任务结束后按正常维护流程重启 Hub，再打开看板。
 
-命令为本机浏览器签发一次性、60 秒有效的票据，交换为最长 8 小时的只读会话。票据使用 URL fragment 传递，页面立即清除它；浏览器不会接收 Hub 的管理令牌。链接过期后重新运行打开命令。不要分享登录链接或将真实数据放入源码。
+命令为本机浏览器签发一次性、60 秒有效的票据，交换为最长 7 天的只读会话。会话是带过期时间的 HMAC 签名 cookie，密钥保存在数据目录 `dashboard_session.key`（权限 0600），因此同一 Hub 重启后会话仍然有效，不同数据目录的 Hub 互不认可。票据使用 URL fragment 传递，页面立即清除它；浏览器不会接收 Hub 的管理令牌。不要分享登录链接或将真实数据放入源码。
 
-可以用不同 `--data-dir` 分别打开多个本机 Hub 看板；只读会话按服务端口区分。后台服务重启后需要重新运行打开命令。
+可以用不同 `--data-dir` 分别打开多个本机 Hub 看板；只读会话按服务端口区分。若希望内嵌看板在 Hub 重启后自动恢复，在 `config.json` 设置固定端口 `{"daemon": {"port": 47821}}`（0 表示随机，默认）；端口被占用时 Hub 记录警告并改用随机端口，此时需重新运行打开命令。
 
 ## 阅读任务链
 
@@ -61,6 +72,7 @@ agent-hub dashboard
 - `chains?limit=30&offset=0&q=&state=&agent=`：分页任务链列表。
 - `chains/{member_id}`：链概要、执行节点、类型化连线、`messages`（兼容）、`timeline`、`capture_coverage` 和截断/异常提示；可用链内任一任务编号查询。
 - `tasks`、`agents`、`tasks/{id}`、`tasks/{id}/events`：保留原有单次执行接口；单任务详情同样含 `timeline`。
+- `live?controller=&hours=2`：实时视图的一次性快照（`attention`、`running`、`queued`、`recent`、`controllers`、`capacity`、`hub`）；`controller` 为空表示全部，`hours` 为 1–48。不做条件缓存。
 - `tasks/{id}/events?before_seq=…`：读取严格早于游标的最近 200 条事件，按时间顺序返回，并带 `has_more`；首次读取最新页使用 `before_seq=9223372036854775807`。与 `after_seq` 互斥。
 
 接口使用独立只读会话，不接受该会话调用管理 RPC。服务仅监听回环地址。

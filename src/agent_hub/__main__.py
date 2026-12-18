@@ -1,7 +1,9 @@
 import argparse
 import json
 import os
+import re
 import sys
+from pathlib import Path
 
 TOOLS = ('list_nodes', 'transfer_artifact', 'list_agents', 'create_work_item', 'submit_task', 'get_task',
          'get_events', 'wait_for_task', 'get_result', 'continue_task', 'resume_task', 'cancel_task',
@@ -10,7 +12,7 @@ TOOLS = ('list_nodes', 'transfer_artifact', 'list_agents', 'create_work_item', '
          'record_activity', 'link_task', 'reconcile_task')
 
 
-def open_dashboard(client):
+def open_dashboard(client, controller=None, history=False, print_url=False):
     import webbrowser
     from urllib.error import HTTPError
     from urllib.parse import urlsplit
@@ -33,6 +35,13 @@ def open_dashboard(client):
             raise ValueError()
     except (ValueError, TypeError, KeyError):
         raise HubError('DASHBOARD_UNAVAILABLE', '看板启动响应无效') from None
+    if not history:
+        # Default view: the live page, optionally scoped to one controller label.
+        from urllib.parse import urlencode
+        query = urlencode({'controller': controller}) if controller else ''
+        url = url.replace('/dashboard/#', '/dashboard/live.html' + ('?' + query if query else '') + '#', 1)
+    if print_url:
+        return {'url': url, 'expires_in_seconds': 60}
     try:
         opened = webbrowser.open(url, new=2)
     except (OSError, webbrowser.Error):
@@ -51,6 +60,9 @@ def main():
     parser.add_argument('--older-than', type=int, metavar='DAYS', help='prune：只处理最后活动早于 DAYS 天的已结束任务组')
     parser.add_argument('--apply', action='store_true', help='prune / clear-quarantine：真正执行；默认只列出将处理的内容')
     parser.add_argument('--reason', default='operator verified', help='clear-quarantine：写入审计事件的原因')
+    parser.add_argument('--controller', help='dashboard：只看此主控标签派发的任务（默认取当前目录名）')
+    parser.add_argument('--history', action='store_true', help='dashboard：打开历史任务链视图而不是实时视图')
+    parser.add_argument('--print-url', action='store_true', help='dashboard：只输出一次性登录地址（60 秒内有效），不打开浏览器')
     parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
                         help='wait：最长等待秒数（1–86400）；退出码 0=全部结束，3=需人工介入，2=超时')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
@@ -68,6 +80,8 @@ def main():
         parser.error('show 需要 task_id')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
+    if args.command != 'dashboard' and (args.controller is not None or args.history or args.print_url):
+        parser.error('--controller/--history/--print-url 只用于 dashboard')
     if args.command == 'wait' and not args.tool:
         parser.error('wait 需要 task_id（多个用逗号分隔）')
     if not 1 <= args.timeout <= 86400:
@@ -179,7 +193,11 @@ def main():
                 outcome, tasks = wait_for_tasks(client, ids, args.timeout)
                 print(json.dumps({'outcome': outcome, 'tasks': tasks}, ensure_ascii=False, indent=2))
                 raise SystemExit({'done': 0, 'needs_user': 3, 'timeout': 2}[outcome])
-            result = (open_dashboard(client) if args.command == 'dashboard' else
+            if args.command == 'dashboard':
+                label = args.controller if args.controller is not None else re.sub(r'[^A-Za-z0-9._-]', '-', Path.cwd().name).strip('-.')[:64]
+                if label and not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', label):
+                    parser.error('--controller 须为 1–64 位字母、数字、点、下划线或连字符')
+            result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop() if args.command == 'stop' else
                       client.call(args.tool, arguments) if args.command == 'rpc' else
                       client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else client.call('list_agents', {'verbose': True}))

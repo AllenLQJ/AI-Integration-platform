@@ -272,7 +272,7 @@ class Service:
 
     def _tool_submit_task(self, arguments):
         allowed = {'request_id', 'agent', 'prompt', 'cwd', 'mode', 'timeout_seconds', 'context',
-                   'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id'}
+                   'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id', 'controller'}
         if set(arguments) - allowed:
             raise HubError('INVALID_ARGUMENT', '不允许设置内部任务字段')
         args = dict(arguments)
@@ -527,13 +527,17 @@ class Service:
         result_fields(task['state'], {})
         return result
 
-    def submit(self, request_id, agent, prompt, cwd, mode, timeout_seconds=1800, context=None, acceptance=None, node_id=None, **internal):
+    def submit(self, request_id, agent, prompt, cwd, mode, timeout_seconds=1800, context=None, acceptance=None, node_id=None,
+               controller=None, **internal):
         if not isinstance(request_id, str) or not request_id or len(request_id) > 200:
             raise HubError('INVALID_ARGUMENT', 'request_id 需要非空字符串，最多 200 字符')
         if not isinstance(prompt, str) or not prompt or len(prompt) > 100000:
             raise HubError('INVALID_ARGUMENT', 'prompt 需要非空字符串，最多 100000 字符')
         if type(timeout_seconds) not in (int, float) or not 10 <= timeout_seconds <= 7200:
             raise HubError('INVALID_ARGUMENT', '期限须在 10–7200 秒内')
+        if controller is not None and (not isinstance(controller, str)
+                                       or not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', controller)):
+            raise HubError('INVALID_ARGUMENT', 'controller 须为 1–64 位字母、数字、点、下划线或连字符')
         work_item_id = internal.pop('work_item_id', None)
         work_relation = internal.pop('work_relation', None)
         work_related_task_id = internal.pop('work_related_task_id', None)
@@ -582,7 +586,11 @@ class Service:
             raise HubError('WORKSPACE_UNCERTAIN', '此工作区存在未核对的旧执行状态',
                            {'workspace': resolved, 'quarantined_tasks': [quarantine.summary(t) for t in blocking[:20]],
                             'quarantined_count': len(blocking), 'hint': quarantine.CLEAR_HINT})
-        task = self.store.create(request_id, spec, initial=self._initial_isolation(spec, adapter))
+        initial = self._initial_isolation(spec, adapter)
+        if controller is not None:
+            # Display label for dashboards; kept out of the idempotency digest.
+            initial = dict(initial or {}, controller=controller)
+        task = self.store.create(request_id, spec, initial=initial)
         policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(task)
         updates = {'permissions': policy}
         self.store.update(task['id'], **updates)
@@ -626,7 +634,7 @@ class Service:
                                timeout_seconds, parent_id=task_id, workspace=parent.get('workspace'),
                                baseline=parent.get('baseline'), resume_session=parent.get('session_id'),
                                work_relation=work_relation, work_related_task_id=related,
-                               **workspace_metadata)
+                               controller=parent.get('controller'), **workspace_metadata)
             if wid:
                 self.work_items.attach(wid, child['id'], work_relation, related, request_id)
             return child
@@ -663,7 +671,7 @@ class Service:
                            timeout_seconds, parent_id=task_id, workspace=parent.get('workspace'),
                            baseline=parent.get('baseline'), resume_session=parent['session_id'],
                            work_relation=work_relation, work_related_task_id=related,
-                           **workspace_metadata)
+                           controller=parent.get('controller'), **workspace_metadata)
         if wid:
             self.work_items.attach(wid, child['id'], work_relation, related, request_id)
         return child
@@ -714,7 +722,7 @@ class Service:
                 workspace_metadata['work_item_id'] = wid
             child = self.submit(request_id, agent, handoff + '\n用户本轮指令：\n' + prompt,
                                parent['cwd'], mode, parent['timeout_seconds'], acceptance=parent.get('acceptance'),
-                               parent_id=task_id, **workspace_metadata)
+                               parent_id=task_id, controller=parent.get('controller'), **workspace_metadata)
             if wid:
                 self.work_items.attach(wid, child['id'], work_relation or 'switch', related, request_id)
             return child

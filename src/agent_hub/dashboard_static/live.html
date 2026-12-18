@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <title>Agent Hub · 实时</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/dashboard/live.css">
+  <script type="module" src="/dashboard/live.mjs"></script>
+</head>
+<body>
+  <header class="lv-bar">
+    <span class="lv-dot" id="lv-dot" data-state="connecting" aria-hidden="true"></span>
+    <span class="lv-hub" id="lv-hub" role="status">正在连接</span>
+    <span class="lv-count" id="lv-counts"></span>
+    <span class="lv-spacer"></span>
+    <button class="lv-pill" id="lv-capacity-btn" aria-expanded="false" aria-controls="lv-capacity">槽位 –</button>
+    <label class="lv-select"><span class="sr-only">主控</span><select id="lv-controller"></select></label>
+    <label class="lv-select"><span class="sr-only">时间范围</span><select id="lv-hours">
+      <option value="1">近 1 小时</option><option value="2" selected>近 2 小时</option>
+      <option value="6">近 6 小时</option><option value="24">近 24 小时</option></select></label>
+  </header>
+  <div class="lv-notice" id="lv-notice" role="alert" hidden></div>
+  <section class="lv-capacity" id="lv-capacity" hidden aria-label="配置与容量"></section>
+  <main id="lv-main" aria-live="polite"></main>
+  <footer class="lv-foot"><span id="lv-updated"></span><a href="/dashboard/">历史任务链 ›</a></footer>
+</body>
+</html>

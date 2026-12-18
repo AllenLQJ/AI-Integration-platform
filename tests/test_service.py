@@ -195,6 +195,21 @@ class ServiceTests(unittest.TestCase):
         with self.assertRaises(HubError):
             quarantine.isolation_workspace(self.service.workspaces, dict(legacy, workspace_isolation='bogus'))
 
+    def test_controller_label_is_stored_outside_digest_and_inherited(self):
+        task = self.submit(request_id='labeled', controller='mini-03')
+        self.assertEqual(self.service.store.get(task['id'])['controller'], 'mini-03')
+        # Replaying the same request from another session is not a digest conflict.
+        self.assertEqual(self.submit(request_id='labeled', controller='mini-01')['id'], task['id'])
+        self.assertEqual(self.submit(request_id='labeled')['id'], task['id'])
+        self.wait(task['id'])
+        child = self.service.call('continue_task', {'request_id': 'labeled-next', 'task_id': task['id'], 'prompt': 'next'})
+        self.assertEqual(self.service.store.get(child['id'])['controller'], 'mini-03')
+        self.wait(child['id'])
+        for bad in ('', 'bad name', 'x' * 65, 7, 'a/b'):
+            with self.subTest(bad=bad), self.assertRaises(HubError) as error:
+                self.submit(request_id='bad-label', controller=bad)
+            self.assertEqual(error.exception.code, 'INVALID_ARGUMENT')
+
     def test_clear_quarantine_refuses_unfinished_tasks(self):
         with self.service.lock:
             task = self.service.store.create('live', dict(agent='fake', prompt='x', cwd=str(self.root),
