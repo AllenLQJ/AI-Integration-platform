@@ -154,9 +154,13 @@ class Service:
         if tool == 'claim_controller' or tool in self.CONTROLLED_TOOLS:
             return self._call_controlled(tool, arguments)
         if tool == 'list_agents':
+            verbose = (arguments or {}).get('verbose', False)
+            if type(verbose) is not bool or set(arguments or {}) - {'verbose'}:
+                raise HubError('INVALID_ARGUMENT', 'list_agents 仅接受布尔参数 verbose')
             with self.lock:
                 adapters = list(self.adapters.items())
-            return {name: adapter.diagnose() for name, adapter in adapters}
+            agents = {name: adapter.diagnose() for name, adapter in adapters}
+            return agents if verbose else {name: self._compact_diagnosis(info) for name, info in agents.items()}
         # Pure SQLite snapshot reads: they do not need the scheduler/submit lock.
         if tool == 'get_work_item':
             return self.verification.work_item(**arguments)
@@ -293,7 +297,7 @@ class Service:
     def _tool_get_result(self, arguments):
         task = self.store.get(arguments['task_id'])
         if task['state'] not in TERMINAL:
-            return dict(ready=False, state=task['state'], intervention=task.get('intervention'), permissions=self.permissions(task), **self.verification.fields(task),
+            return dict(ready=False, state=task['state'], intervention=task.get('intervention'), permissions=self.response_permissions(task), **self.verification.fields(task),
                         **result_fields(task['state'], {}))
         result = self.store.read_result(task)
         if task.get('remote_observation') and 'remote_observation' not in result:
@@ -305,7 +309,7 @@ class Service:
         if task.get('ref_integrity') and 'ref_integrity' not in result:
             result['ref_integrity'] = task['ref_integrity']
         result.update(result_fields(task['state'], result, task))
-        return dict(result, ready=True, state=task['state'], permissions=self.permissions(task), **self.verification.fields(task))
+        return dict(result, ready=True, state=task['state'], permissions=self.response_permissions(task), **self.verification.fields(task))
 
     def record_activity(self, request_id, task_id, event_id, activity):
         """Append a controller-reported activity without mutating task lifecycle."""
@@ -481,6 +485,23 @@ class Service:
             # Neither the global service lock nor a DB transaction is held here.
             self.store.wait_for_change(token, min(1.0, remaining))
 
+    @staticmethod
+    def _compact_diagnosis(info):
+        if not isinstance(info, dict) or not isinstance(info.get('permissions'), dict):
+            return info
+        permissions = {mode: ({k: v for k, v in policy.items() if k != 'scope_note'} if isinstance(policy, dict) else policy)
+                       for mode, policy in info['permissions'].items()}
+        return dict(info, permissions=permissions)
+
+    def response_permissions(self, task):
+        """Permissions for task responses: the flags without the long per-mode scope_note.
+
+        The note repeats on every submit/get_task/get_result and costs controller
+        context; list_agents(verbose=true) still returns it per executor and mode.
+        """
+        policy = self.permissions(task)
+        return {k: v for k, v in policy.items() if k != 'scope_note'} if isinstance(policy, dict) else policy
+
     def permissions(self, task):
         if 'permissions' in task:
             return task['permissions']
@@ -494,7 +515,7 @@ class Service:
 
     def public(self, task):
         result = {k: v for k, v in task.items() if k not in {'prompt', 'resume_session'}}
-        result['permissions'] = self.permissions(task)
+        result['permissions'] = self.response_permissions(task)
         result['contract_version'] = '1.0'
         result.update(self.verification.fields(task))
         result_fields(task['state'], {})

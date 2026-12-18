@@ -180,7 +180,7 @@ def main():
             result = (open_dashboard(client) if args.command == 'dashboard' else
                       client.stop() if args.command == 'stop' else
                       client.call(args.tool, arguments) if args.command == 'rpc' else
-                      client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else client.call('list_agents'))
+                      client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else client.call('list_agents', {'verbose': True}))
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
             raise SystemExit(1)

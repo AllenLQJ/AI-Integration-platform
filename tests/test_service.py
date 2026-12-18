@@ -134,6 +134,29 @@ class ServiceTests(unittest.TestCase):
             self.service.call('continue_task', dict(request_id='b', task_id=parent['id'], prompt='next'))
         self.assertEqual(error.exception.code, 'WORKSPACE_UNCERTAIN')
 
+    def test_responses_omit_scope_note_unless_list_agents_verbose(self):
+        policy = {'enforced': False, 'allows_write': True, 'os_sandbox': False, 'scope_note': 'long ' * 50}
+        self.fake.permission_policy = lambda mode: dict(policy)
+        self.fake.diagnose = lambda: {'available': True, 'capabilities': ['read_only'],
+                                      'permissions': {'read_only': dict(policy)}}
+        compact = self.service.call('list_agents', {})['fake']
+        self.assertNotIn('scope_note', compact['permissions']['read_only'])
+        self.assertIs(compact['permissions']['read_only']['enforced'], False)
+        verbose = self.service.call('list_agents', {'verbose': True})['fake']
+        self.assertIn('scope_note', verbose['permissions']['read_only'])
+        for bad in ({'verbose': 'yes'}, {'other': 1}):
+            with self.subTest(bad=bad), self.assertRaises(HubError):
+                self.service.call('list_agents', bad)
+        task = self.submit()
+        self.assertNotIn('scope_note', task['permissions'])
+        self.assertIs(task['permissions']['enforced'], False)
+        self.wait(task['id'])
+        self.assertNotIn('scope_note', self.service.call('get_task', {'task_id': task['id']})['permissions'])
+        result = self.service.call('get_result', {'task_id': task['id']})
+        self.assertNotIn('scope_note', result['permissions'])
+        # Stored record keeps the full policy for audit.
+        self.assertIn('scope_note', self.service.store.get(task['id'])['permissions'])
+
     def test_quarantine_error_names_blockers_and_explicit_clear_releases_workspace(self):
         from agent_hub import quarantine
         with self.service.lock:

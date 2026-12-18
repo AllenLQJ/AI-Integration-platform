@@ -1,9 +1,15 @@
 [
   {
     "name": "list_agents",
-    "description": "列出本机执行器、版本和能力；不发送模型任务。",
+    "description": "列出本机执行器、版本和能力；不发送模型任务。verbose=true 时附带各模式的权限说明 scope_note。",
     "inputSchema": {
-      "properties": {},
+      "properties": {
+        "verbose": {
+          "default": false,
+          "title": "Verbose",
+          "type": "boolean"
+        }
+      },
       "title": "list_agentsArguments",
       "type": "object"
     },

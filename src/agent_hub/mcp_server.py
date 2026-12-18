@@ -15,9 +15,9 @@ def invoke(name, arguments):
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-def list_agents() -> dict:
-    """列出本机执行器、版本和能力；不发送模型任务。"""
-    return invoke('list_agents', {})
+def list_agents(verbose: bool = False) -> dict:
+    """列出本机执行器、版本和能力；不发送模型任务。verbose=true 时附带各模式的权限说明 scope_note。"""
+    return invoke('list_agents', {'verbose': verbose})
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
