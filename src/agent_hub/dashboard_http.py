@@ -265,6 +265,18 @@ class DashboardHTTP:
         # later (e.g. after a fallback to a random port) is useless on any other port.
         return payload + '.' + self._sign(payload + '.' + str(port))
 
+    def renewal_cookie(self, handler):
+        """Re-issue a session used more than a day after issue, so an open pane never expires."""
+        try:
+            cookie = SimpleCookie(handler.headers.get('Cookie', '')).get(self.cookie_name(handler))
+            expiry = int(cookie.value.split('.', 1)[0]) if cookie else None
+        except (CookieError, ValueError):
+            return None
+        if expiry is None or expiry - time.time() > DASHBOARD_SESSION_TTL - 24 * 60 * 60:
+            return None
+        return (self.cookie_name(handler) + '=' + self.issue_session(handler.server.server_port)
+                + '; HttpOnly; Path=/dashboard; SameSite=Strict; Max-Age=' + str(DASHBOARD_SESSION_TTL))
+
     def session_valid(self, value, port):
         parts = value.split('.') if isinstance(value, str) else []
         if len(parts) != 3 or not re.fullmatch(r'[0-9]{1,12}', parts[0]):
@@ -370,7 +382,13 @@ class DashboardHTTP:
                 return self.error(handler, 403, 'FORBIDDEN_ORIGIN')
             if not handler.authorized():
                 return self.error(handler, 401, 'UNAUTHORIZED')
-            self.json_body(handler)
+            body = self.json_body(handler)
+            if set(body) - {'view', 'controller'} or body.get('view', 'history') not in {'history', 'live'}:
+                raise ValueError()
+            controller = body.get('controller')
+            if controller is not None and (not isinstance(controller, str)
+                                           or not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', controller)):
+                raise ValueError()
             for name in ASSETS:
                 try:
                     self.read_asset(name)
@@ -382,7 +400,12 @@ class DashboardHTTP:
                 if len(self.tickets) >= 1024:
                     return self.error(handler, 429, 'TOO_MANY_TICKETS')
                 self.tickets[ticket] = time.monotonic() + TICKET_TTL
-            return self.send(handler, 200, {'ticket': ticket, 'url': self.origin(handler) + '/dashboard/#ticket=' + ticket})
+            if body.get('view') == 'live':
+                from urllib.parse import urlencode
+                page = '/dashboard/live.html' + ('?' + urlencode({'controller': controller}) if controller else '')
+            else:
+                page = '/dashboard/'
+            return self.send(handler, 200, {'ticket': ticket, 'url': self.origin(handler) + page + '#ticket=' + ticket})
         if path == '/dashboard/session':
             if not self.provenance(handler, require_origin=True):
                 return self.error(handler, 403, 'FORBIDDEN_ORIGIN')
@@ -420,11 +443,12 @@ class DashboardHTTP:
         if path.startswith('/dashboard/api/'):
             if not self.authenticated(handler):
                 return self.error(handler, 401, 'UNAUTHORIZED')
+            renew = self.renewal_cookie(handler)
             conditional = bool(re.fullmatch(r'/dashboard/api/v1/(?:(?:chains|tasks)(?:/[A-Za-z0-9_-]{1,128})?|overview)', path))
             requested = handler.headers.get('If-None-Match')
             version, fresh = self.fresh_etag(handler.path) if conditional else (None, None)
             if fresh and requested == fresh:
-                return self.send(handler, 304, b'', etag=fresh)
+                return self.send(handler, 304, b'', etag=fresh, cookie=renew)
             from .dashboard import Dashboard
             from .dashboard_chains import DashboardChains
             dashboard = Dashboard(self.service)
@@ -478,7 +502,7 @@ class DashboardHTTP:
                         after = self.integer(args['after_seq'], 0, 9223372036854775807)
                         result['live_events'] = dashboard.events(match[1], after_seq=after)
             if not conditional:
-                return self.send(handler, 200, result)
+                return self.send(handler, 200, result, cookie=renew)
             content = json.dumps(result, ensure_ascii=False).encode('utf-8')
             etag = self.content_etag(handler.path, content)
             # Only skip future projections at this version when no writer committed
@@ -489,8 +513,8 @@ class DashboardHTTP:
                     and path != '/dashboard/api/v1/overview'):
                 self.remember(handler.path, version, etag, dashboard.result_files)
             if requested == etag:
-                return self.send(handler, 304, b'', etag=etag)
-            return self.send(handler, 200, content, etag=etag)
+                return self.send(handler, 304, b'', etag=etag, cookie=renew)
+            return self.send(handler, 200, content, etag=etag, cookie=renew)
         name = ('index.html' if path in {'/dashboard', '/dashboard/'} else
                 'live.html' if path == '/dashboard/live' else path.removeprefix('/dashboard/'))
         if name not in ASSETS:

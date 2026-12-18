@@ -275,6 +275,16 @@ def remote_node_declaration(name, item, host):
             item.get('host_id', 'ssh-host-' + hashlib.sha256(host.encode()).hexdigest()[:32]))
 
 
+def orca_options(root):
+    """orca.auto_board: open the live dashboard in the Orca pane on a session's first dispatch (default on)."""
+    path = Path(root) / 'config.json'
+    config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    values = config.get('orca', {})
+    if not isinstance(values, dict) or set(values) - {'auto_board'} or type(values.get('auto_board', True)) is not bool:
+        raise HubError('INVALID_CONFIG', 'orca 必须为对象，且仅含布尔值 auto_board')
+    return {'auto_board': values.get('auto_board', True)}
+
+
 def daemon_options(root):
     """daemon.port: fixed 127.0.0.1 port (1024–65535), or 0 for a random free port."""
     path = Path(root) / 'config.json'

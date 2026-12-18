@@ -81,7 +81,13 @@ const stateFilter = $('state-filter');
 stateFilter.replaceChildren(new Option('全部状态',''));
 for (const value of ['queued','running','waiting_for_user','succeeded','failed','timed_out','cancelled','interrupted','delivery_unknown']) stateFilter.append(new Option(names[value],value));
 /** The top bar's status pill: its dot pulses while live and turns red on failure. */
-function connection(text, state) { $('connection').textContent = text; $('connection').dataset.state = state; }
+// Machine-readable state for embedders (e.g. Orca side panes): never parse the UI text.
+const HUB_STATES = {live: 'connected', error: 'error', stopped: 'expired'};
+function connection(text, state) {
+  $('connection').textContent = text; $('connection').dataset.state = state;
+  const root = document.documentElement?.dataset;
+  if (root) { root.hubView = 'history'; root.hubState = HUB_STATES[state] || 'connecting'; }
+}
 function notice(message = '') { $('notice').textContent = message; $('notice').hidden = !message; }
 function failure(error) {
   if (error.status === 401 || error.status === 403) {
@@ -692,6 +698,7 @@ async function loadAgents() {
     for (const agent of agents.items) $('agent-filter').append(new Option(agent.id,agent.id));
     $('agent-filter').value = selected;
     $('agent-count').textContent = `${agents.items.length} 个已配置执行器`;
+    if (document.documentElement?.dataset) document.documentElement.dataset.hubAgents = String(agents.items.length);
     configuredAgents = agents.items.map(agent => agent.id);
   } catch (error) { failure(error); notice(error.message); $('agent-count').textContent = '执行器列表不可用 · 可刷新重试'; }
   finally { agentsPending = false; }

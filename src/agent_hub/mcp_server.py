@@ -1,6 +1,7 @@
 import asyncio
 import os
-import re
+import sys
+import threading
 from pathlib import Path
 from pydantic import StrictFloat, StrictInt
 from mcp.server.fastmcp import FastMCP
@@ -20,9 +21,33 @@ def invoke(name, arguments):
 def default_controller():
     """Label for tasks this MCP session submits: AGENT_HUB_CONTROLLER, else the session's
     working-directory name (an Orca worktree such as mini-03). Dashboards filter by it."""
-    raw = os.environ.get('AGENT_HUB_CONTROLLER') or Path.cwd().name
-    label = re.sub(r'[^A-Za-z0-9._-]', '-', raw).strip('-.')[:64]
-    return label or None
+    from .orca_board import default_controller as label
+    return label(Path.cwd())
+
+
+_board_started = threading.Event()
+
+
+def auto_board(controller):
+    """Once per MCP session, open this controller's live dashboard in the Orca pane (background)."""
+    if _board_started.is_set() or not isinstance(client, Client):
+        return
+    if os.environ.get('AGENT_HUB_ORCA_BOARD', '').lower() in {'0', 'off', 'false', 'no'}:
+        return
+    from .orca_board import ensure_board, orca_cli
+    if not orca_cli():
+        return
+    _board_started.set()
+
+    def run():
+        try:
+            from .config import data_dir, orca_options
+            if not orca_options(data_dir())['auto_board']:
+                return
+            ensure_board(client, Path.cwd(), controller)
+        except Exception as error:  # stdout is the MCP stream; report on stderr only
+            print('agent-hub: 自动打开看板失败: %s' % type(error).__name__, file=sys.stderr)
+    threading.Thread(target=run, name='agent-hub-orca-board', daemon=True).start()
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
@@ -73,6 +98,8 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
         # An older Hub rejects the unknown field before creating anything; resend unlabeled.
         arguments.pop('controller')
         result = invoke('submit_task', arguments)
+    if isinstance(result, dict) and isinstance(result.get('id'), str):
+        auto_board(arguments.get('controller'))
     return result
 
 

@@ -9,7 +9,14 @@ agent-hub dashboard                       # 实时视图，按当前目录名（
 agent-hub dashboard --controller mini-03  # 指定主控标签；--controller "" 查看全部
 agent-hub dashboard --history             # 原任务链视图
 agent-hub dashboard --print-url           # 只输出一次性登录地址（60 秒内有效），用于在 Orca 等内嵌浏览器打开
+agent-hub dashboard --orca                # 在当前 Orca 工作区的浏览器面板打开或复用本主控的实时看板
 ```
+
+### 在 Orca 中自动打开
+
+在 Orca 会话中（Orca 会导出 `ORCA_CLI_COMMAND`），MCP 会话**第一次成功派发任务**时，Hub 会在该工作区右侧分屏打开本主控的实时看板（不抢焦点）。已有看板标签会被复用：同一主控且已连接时不做任何操作；其他实时页、旧任务链页（含旧随机端口）会被切换为本主控实时页；没有看板时才新建，不会重复开窗。`agent-hub dashboard --orca` 可随时手动执行同一操作。关闭方式：`config.json` 中 `{"orca": {"auto_board": false}}`，或环境变量 `AGENT_HUB_ORCA_BOARD=0`。通过 `--ssh-host` 连接远端 Hub 的 MCP 会话不会自动开窗（远端回环地址在本机浏览器不可达）。
+
+嵌入方判断页面状态时读取根元素的 `data-hub-*` 属性，不要解析界面文字：`data-hub-view`（`live` / `history`）、`data-hub-state`（`connecting` / `connected` / `error` / `expired`）、`data-hub-agents`（执行器数量），实时页另有 `data-hub-controller`。管理端 `POST /dashboard/ticket` 可传 `{"view": "live", "controller": "<标签>"}` 直接取得实时页一次性地址；不传时仍返回任务链页地址。
 
 ### 实时视图（默认）
 
@@ -21,7 +28,7 @@ agent-hub dashboard --print-url           # 只输出一次性登录地址（60 
 
 可通过已有 `--data-dir` 参数或 `AGENT_HUB_DATA_DIR` 环境变量选择数据目录。命令连接该目录的后台服务并打开默认浏览器。代码升级后，旧后台进程仍运行旧代码；请在已有任务结束后按正常维护流程重启 Hub，再打开看板。
 
-命令为本机浏览器签发一次性、60 秒有效的票据，交换为最长 7 天的只读会话。会话是带过期时间的 HMAC 签名 cookie，密钥保存在数据目录 `dashboard_session.key`（权限 0600），因此同一 Hub 重启后会话仍然有效，不同数据目录的 Hub 互不认可。票据使用 URL fragment 传递，页面立即清除它；浏览器不会接收 Hub 的管理令牌。不要分享登录链接或将真实数据放入源码。
+命令为本机浏览器签发一次性、60 秒有效的票据，交换为 7 天有效的只读会话；页面持续使用时，签发超过一天的会话会在接口响应中自动续期，因此常开的面板不会过期。会话是带过期时间的 HMAC 签名 cookie，密钥保存在数据目录 `dashboard_session.key`（权限 0600），因此同一 Hub 重启后会话仍然有效，不同数据目录的 Hub 互不认可。票据使用 URL fragment 传递，页面立即清除它；浏览器不会接收 Hub 的管理令牌。不要分享登录链接或将真实数据放入源码。
 
 可以用不同 `--data-dir` 分别打开多个本机 Hub 看板；只读会话按服务端口区分。若希望内嵌看板在 Hub 重启后自动恢复，在 `config.json` 设置固定端口 `{"daemon": {"port": 47821}}`（0 表示随机，默认）；端口被占用时 Hub 记录警告并改用随机端口，此时需重新运行打开命令。
 

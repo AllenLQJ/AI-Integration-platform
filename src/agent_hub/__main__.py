@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -63,6 +64,7 @@ def main():
     parser.add_argument('--controller', help='dashboard：只看此主控标签派发的任务（默认取当前目录名）')
     parser.add_argument('--history', action='store_true', help='dashboard：打开历史任务链视图而不是实时视图')
     parser.add_argument('--print-url', action='store_true', help='dashboard：只输出一次性登录地址（60 秒内有效），不打开浏览器')
+    parser.add_argument('--orca', action='store_true', help='dashboard：在当前 Orca 工作区的浏览器面板打开或复用实时看板')
     parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
                         help='wait：最长等待秒数（1–86400）；退出码 0=全部结束，3=需人工介入，2=超时')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
@@ -80,8 +82,10 @@ def main():
         parser.error('show 需要 task_id')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
-    if args.command != 'dashboard' and (args.controller is not None or args.history or args.print_url):
-        parser.error('--controller/--history/--print-url 只用于 dashboard')
+    if args.command != 'dashboard' and (args.controller is not None or args.history or args.print_url or args.orca):
+        parser.error('--controller/--history/--print-url/--orca 只用于 dashboard')
+    if args.orca and (args.history or args.print_url or args.ssh_host):
+        parser.error('--orca 不能与 --history/--print-url/--ssh-host 同用')
     if args.command == 'wait' and not args.tool:
         parser.error('wait 需要 task_id（多个用逗号分隔）')
     if not 1 <= args.timeout <= 86400:
@@ -136,13 +140,13 @@ def main():
     if args.command in {'plugins', 'check-config'}:
         from .models import HubError
         from .plugins import installed_plugins
-        from .config import adapters, scheduler_options, verification_options, artifact_transfer_options, ref_integrity_options, daemon_options
+        from .config import adapters, scheduler_options, verification_options, artifact_transfer_options, ref_integrity_options, daemon_options, orca_options
         try:
             if args.command == 'plugins':
                 result = {'plugins': installed_plugins()}
             else:
                 root = data_dir()
-                scheduler_options(root); verification_options(root); artifact_transfer_options(root); ref_integrity_options(root); daemon_options(root)
+                scheduler_options(root); verification_options(root); artifact_transfer_options(root); ref_integrity_options(root); daemon_options(root); orca_options(root)
                 result = {'agents': {name: adapter.diagnose() for name, adapter in adapters(root).items()}}
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
@@ -194,9 +198,19 @@ def main():
                 print(json.dumps({'outcome': outcome, 'tasks': tasks}, ensure_ascii=False, indent=2))
                 raise SystemExit({'done': 0, 'needs_user': 3, 'timeout': 2}[outcome])
             if args.command == 'dashboard':
-                label = args.controller if args.controller is not None else re.sub(r'[^A-Za-z0-9._-]', '-', Path.cwd().name).strip('-.')[:64]
+                from .orca_board import default_controller
+                label = args.controller if args.controller is not None else default_controller(Path.cwd())
                 if label and not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', label):
                     parser.error('--controller 须为 1–64 位字母、数字、点、下划线或连字符')
+                if args.orca:
+                    from .orca_board import OrcaBoardError, ensure_board
+                    try:
+                        print(json.dumps(ensure_board(client, Path.cwd(), label or None), ensure_ascii=False))
+                    except (OrcaBoardError, OSError, subprocess.SubprocessError, ValueError, KeyError) as error:
+                        print(json.dumps({'error': {'code': 'ORCA_BOARD_FAILED', 'message': str(error)[:300]}},
+                                         ensure_ascii=False))
+                        raise SystemExit(1) from None
+                    return
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop() if args.command == 'stop' else
                       client.call(args.tool, arguments) if args.command == 'rpc' else

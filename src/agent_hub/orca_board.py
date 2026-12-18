@@ -1,0 +1,114 @@
+"""Open or reuse the live Agent Hub dashboard in the current Orca worktree's browser pane.
+
+Runs only inside an Orca session (ORCA_CLI_COMMAND is exported by Orca). The
+MCP server calls it once per session on the first successful submit_task, and
+`agent-hub dashboard --orca` calls it on demand. Liveness is read from the
+page's data-hub-* attributes, never from UI text.
+"""
+import json
+import os
+import re
+import subprocess
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+BOARD_RE = re.compile(r'http://127\.0\.0\.1:(\d{1,5})/dashboard/(live\.html|live)?(\?[^#]*)?(#.*)?')
+WAIT_SECONDS = 12.0
+
+
+class OrcaBoardError(Exception):
+    pass
+
+
+def default_controller(cwd=None):
+    """Controller label: AGENT_HUB_CONTROLLER, else the working-directory name (e.g. Orca worktree mini-03)."""
+    raw = os.environ.get('AGENT_HUB_CONTROLLER') or Path(cwd or Path.cwd()).name
+    label = re.sub(r'[^A-Za-z0-9._-]', '-', raw).strip('-.')[:64]
+    return label or None
+
+
+def orca_cli():
+    cli = os.environ.get('ORCA_CLI_COMMAND')
+    return cli if cli and Path(cli).is_file() else None
+
+
+def _orca(cli, args, cwd, timeout=20):
+    completed = subprocess.run([cli, *args, '--json'], cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    try:
+        data = json.loads(completed.stdout or completed.stderr)
+    except ValueError:
+        raise OrcaBoardError('orca %s returned no JSON' % args[0]) from None
+    if not data.get('ok', False):
+        raise OrcaBoardError('orca %s failed: %s' % (args[0], (data.get('error') or {}).get('code', 'unknown')))
+    return data.get('result') or {}
+
+
+def _hub_state(cli, page, cwd):
+    try:
+        result = _orca(cli, ['eval', '--page', page, '--expression',
+                             'JSON.stringify(Object.assign({}, document.documentElement.dataset))'], cwd, timeout=10)
+        return json.loads(result.get('result') or '{}')
+    except (OrcaBoardError, ValueError, subprocess.SubprocessError, OSError):
+        return {}
+
+
+def _wait_connected(cli, page, cwd, controller):
+    deadline = time.monotonic() + WAIT_SECONDS
+    while time.monotonic() < deadline:
+        state = _hub_state(cli, page, cwd)
+        if state.get('hubView') == 'live' and state.get('hubState') == 'connected' \
+                and (state.get('hubController') or None) == controller:
+            return state
+        if state.get('hubState') == 'expired':
+            break
+        time.sleep(0.5)
+    raise OrcaBoardError('dashboard did not report connected')
+
+
+def _pick(tabs, port, controller):
+    """Best existing tab to reuse: same-controller live page, any live page, any old dashboard tab."""
+    ranked = []
+    for tab in tabs:
+        match = BOARD_RE.fullmatch(tab.get('url') or '')
+        if not match or not tab.get('browserPageId'):
+            continue
+        live = bool(match.group(2))
+        label = (parse_qs((match.group(3) or '?')[1:]).get('controller') or [None])[0]
+        rank = 0 if live and label == controller and int(match.group(1)) == port else 1 if live else 2
+        ranked.append((rank, tab['browserPageId']))
+    return min(ranked)[1] if ranked else None, (min(ranked)[0] if ranked else None)
+
+
+def ensure_board(client, cwd=None, controller=None, cli=None, create=True):
+    """Make the worktree's browser pane show this controller's live dashboard. Returns a status dict."""
+    cli = cli or orca_cli()
+    if not cli:
+        return {'status': 'skipped', 'reason': 'not running inside Orca'}
+    cwd = str(Path(cwd or Path.cwd()).resolve())
+    client.ensure()
+    port = urlsplit(json.loads((client.root / 'connection.json').read_text(encoding='utf-8'))['url']).port
+    tabs = _orca(cli, ['tab', 'list'], cwd).get('tabs') or []
+    page, rank = _pick(tabs, port, controller)
+    if page and rank == 0:
+        state = _hub_state(cli, page, cwd)
+        if state.get('hubState') == 'connected' and (state.get('hubController') or None) == controller:
+            return {'status': 'reused', 'page': page}
+    if not page and not create:
+        return {'status': 'absent'}
+    body = {'view': 'live', **({'controller': controller} if controller else {})}
+    url = client.request('/dashboard/ticket', body)['url']
+    parsed = urlsplit(url)
+    if parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or parsed.path != '/dashboard/live.html' \
+            or not parsed.fragment.startswith('ticket='):
+        raise OrcaBoardError('unexpected dashboard URL')
+    if page:
+        _orca(cli, ['goto', '--page', page, '--url', url], cwd)
+        status = 'refreshed'
+    else:
+        page = _orca(cli, ['tab', 'create', '--url', url, '--split', 'right'], cwd).get('browserPageId')
+        if not page:
+            raise OrcaBoardError('orca tab create returned no page')
+        status = 'opened'
+    _wait_connected(cli, page, cwd, controller)
+    return {'status': status, 'page': page}

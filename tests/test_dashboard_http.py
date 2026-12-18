@@ -97,6 +97,25 @@ class DashboardHTTPTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as other:
             self.assertFalse(DashboardHTTP(Service(Path(other) / 'data', {})).session_valid(value, port))
 
+    def test_ticket_can_target_the_live_view_and_sessions_renew_while_used(self):
+        auth = {'Authorization': 'Bearer native-test-secret'}
+        status, _, body = self.request('/dashboard/ticket', 'POST', {'view': 'live', 'controller': 'mini-03'}, auth)
+        self.assertEqual(status, 200, body)
+        self.assertTrue(json.loads(body)['url'].startswith(self.origin + '/dashboard/live.html?controller=mini-03#ticket='))
+        self.assertIn('/dashboard/#ticket=', json.loads(self.request('/dashboard/ticket', 'POST', {'view': 'history'}, auth)[2])['url'])
+        for bad in ({'view': 'other'}, {'controller': 'bad name'}, {'extra': 1}, {'view': 'live', 'controller': 3}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.request('/dashboard/ticket', 'POST', bad, auth)[0], 400)
+        cookie = self.session()
+        headers = {'Cookie': cookie, 'Origin': self.origin}
+        self.assertNotIn('Set-Cookie', self.request('/dashboard/api/v1/agents', headers=headers)[1])
+        from agent_hub.dashboard_http import DASHBOARD_SESSION_TTL
+        with patch('agent_hub.dashboard_http.time.time', return_value=time.time() + 2 * 24 * 3600):
+            status, renewed, _ = self.request('/dashboard/api/v1/agents', headers=headers)
+        self.assertEqual(status, 200)
+        self.assertIn('Max-Age=' + str(DASHBOARD_SESSION_TTL), renewed['Set-Cookie'])
+        self.assertNotEqual(renewed['Set-Cookie'].split(';')[0], cookie)
+
     def test_ticket_is_native_only_and_cookie_cannot_authorize_rpc(self):
         self.assertEqual(self.request('/dashboard/ticket', 'POST', {})[0], 401)
         self.assertEqual(self.request('/dashboard/ticket', 'POST', {},

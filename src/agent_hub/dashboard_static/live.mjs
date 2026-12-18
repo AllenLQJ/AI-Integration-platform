@@ -148,8 +148,17 @@ export function start({api = createAPI(), win = window} = {}) {
     select.replaceChildren(h('option', {value: ''}, '全部主控'), ...options.map(c => h('option', {value: c}, `主控：${c}`)));
     select.value = wanted;
   }
+  function hubState(value, extra = {}) {
+    // Machine-readable state for embedders (e.g. Orca side panes): never parse the UI text.
+    const root = doc.documentElement?.dataset;
+    if (!root) return;
+    root.hubView = 'live'; root.hubState = value; root.hubController = state.controller;
+    for (const [key, item] of Object.entries(extra)) root[key] = String(item);
+  }
+  hubState('connecting');
   function render(data) {
     const now = Date.now() / 1000;
+    hubState('connected', {hubAgents: data.capacity?.agents?.length ?? 0});
     models.clear();
     for (const agent of data.capacity?.agents || []) if (agent.model) models.set(agent.name, agent.model);
     const c = counts(data);
@@ -188,6 +197,7 @@ export function start({api = createAPI(), win = window} = {}) {
       delay = POLL_ERROR_MS;
       $('lv-dot').dataset.state = 'error';
       const expired = error instanceof APIError && (error.status === 401 || error.status === 403);
+      hubState(expired ? 'expired' : 'error');
       $('lv-notice').textContent = expired
         ? `会话已失效：在本机运行 agent-hub dashboard${state.controller ? ` --controller ${state.controller}` : ''} 重新打开。`
         : `${error.message || '无法连接 Hub'}（${POLL_ERROR_MS / 1000} 秒后自动重试）`;
@@ -200,7 +210,7 @@ export function start({api = createAPI(), win = window} = {}) {
     const panel = $('lv-capacity'), open = panel.hidden;
     panel.hidden = !open; $('lv-capacity-btn').setAttribute('aria-expanded', String(open));
   });
-  $('lv-controller').addEventListener('change', event => { state.controller = event.target.value; syncURL(); tick(); });
+  $('lv-controller').addEventListener('change', event => { state.controller = event.target.value; hubState('connecting'); syncURL(); tick(); });
   $('lv-hours').addEventListener('change', event => { state.hours = event.target.value; syncURL(); tick(); });
   doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') tick(); });
   return consumeTicket(api, win.location, win.history).catch(() => {}).then(tick);

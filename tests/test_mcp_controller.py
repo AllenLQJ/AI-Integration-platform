@@ -43,5 +43,37 @@ class McpControllerLabelTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
 
 
+    def test_auto_board_runs_once_per_session_and_respects_switches(self):
+        started = []
+        class Thread:
+            def __init__(self, target, name, daemon):
+                self.target = target
+            def start(self):
+                started.append(self.target)
+        mcp_server._board_started.clear()
+        with patch.object(mcp_server.threading, 'Thread', Thread), \
+             patch('agent_hub.orca_board.orca_cli', return_value='/bin/orca'), \
+             patch.dict(os.environ, {'AGENT_HUB_ORCA_BOARD': ''}):
+            mcp_server.auto_board('mini-03'); mcp_server.auto_board('mini-03')
+            self.assertEqual(len(started), 1)
+            mcp_server._board_started.clear()
+            with patch.dict(os.environ, {'AGENT_HUB_ORCA_BOARD': 'off'}):
+                mcp_server.auto_board('mini-03')
+            with patch('agent_hub.orca_board.orca_cli', return_value=None):
+                mcp_server.auto_board('mini-03')
+            with patch.object(mcp_server, 'client', object()):
+                mcp_server.auto_board('mini-03')
+        self.assertEqual(len(started), 1)
+        mcp_server._board_started.clear()
+
+    def test_failed_submit_does_not_open_the_board(self):
+        with patch.object(mcp_server, 'invoke', return_value={'error': {'code': 'X', 'message': 'no'}}), \
+             patch.object(mcp_server, 'auto_board') as board:
+            mcp_server.submit_task(request_id='r', agent='codex', prompt='p', cwd='/tmp', mode='read_only', controller='m')
+        board.assert_not_called()
+        with patch.object(mcp_server, 'invoke', return_value={'id': 't'}), patch.object(mcp_server, 'auto_board') as board:
+            mcp_server.submit_task(request_id='r', agent='codex', prompt='p', cwd='/tmp', mode='read_only', controller='m')
+        board.assert_called_once_with('m')
+
 if __name__ == '__main__':
     unittest.main()
