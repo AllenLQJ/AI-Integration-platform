@@ -79,20 +79,23 @@ class DashboardHTTPTests(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(key_file.stat().st_mode), 0o600)
         # A new dashboard over the same data dir (daemon restart) accepts the same cookie.
         restarted = DashboardHTTP(self.service)
-        self.assertTrue(restarted.session_valid(value))
+        port = self.server.server_port
+        self.assertTrue(restarted.session_valid(value, port))
+        # Bound to the port it was issued on: useless if replayed against a Hub on another port.
+        self.assertFalse(restarted.session_valid(value, port + 1))
         expiry, nonce, sig = value.split('.')
         for forged in (str(int(expiry) + 1) + '.' + nonce + '.' + sig, expiry + '.' + nonce + 'x.' + sig,
                        expiry + '.' + nonce + '.' + sig[:-1] + ('A' if sig[-1] != 'A' else 'B'), 'garbage', ''):
             with self.subTest(forged=forged):
-                self.assertFalse(restarted.session_valid(forged))
+                self.assertFalse(restarted.session_valid(forged, port))
                 self.assertEqual(self.request('/dashboard/api/v1/agents',
                                               headers={'Cookie': name + '=' + forged, 'Origin': self.origin})[0], 401)
         with patch('agent_hub.dashboard_http.time') as clock:
             clock.time.return_value = int(expiry) + 1
-            self.assertFalse(restarted.session_valid(value))
+            self.assertFalse(restarted.session_valid(value, port))
         # Another data dir (another Hub) has its own key.
         with tempfile.TemporaryDirectory() as other:
-            self.assertFalse(DashboardHTTP(Service(Path(other) / 'data', {})).session_valid(value))
+            self.assertFalse(DashboardHTTP(Service(Path(other) / 'data', {})).session_valid(value, port))
 
     def test_ticket_is_native_only_and_cookie_cannot_authorize_rpc(self):
         self.assertEqual(self.request('/dashboard/ticket', 'POST', {})[0], 401)

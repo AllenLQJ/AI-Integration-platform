@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import secrets
+import socket
 import socketserver
 import threading
 import time
@@ -44,10 +45,16 @@ class HubHTTPServer(ThreadingHTTPServer):
         finally:
             self._thread_limiter.release()
 
+    # On Windows SO_REUSEADDR lets another process bind the same port and receive
+    # requests (and the management bearer); bind exclusively there instead.
+    allow_reuse_address = os.name != 'nt'
+
     def server_bind(self):
         # HTTPServer.server_bind resolves the host's FQDN with a reverse DNS lookup,
         # which can block for a long time on macOS hosts without working DNS. The
         # daemon only listens on loopback and never uses server_name.
+        if os.name == 'nt' and hasattr(socket, 'SO_EXCLUSIVEADDRUSE'):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = 'localhost', self.server_address[1]
 

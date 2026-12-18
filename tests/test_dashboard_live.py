@@ -105,6 +105,33 @@ class LiveEndpointTests(unittest.TestCase):
             self.service.call('cancel_task', {'task_id': other['id']})
             self.wait_state(other['id'], {'cancelled'})
 
+    def test_other_controllers_traffic_never_hides_this_controllers_tasks(self):
+        import agent_hub.dashboard_live as live
+        mine = self.submit('mine', 'wait', 'mini-03')
+        self.wait_state(mine['id'], {'running'})
+        failed = self.service.store.create('failed-old', dict(agent='fake', prompt='broken', cwd=str(self.root),
+                                                             mode='read_only', timeout_seconds=10),
+                                           initial={'controller': 'mini-03'})
+        self.service.store.finish(failed['id'], 'failed', {'error_code': 'CLI_FAILED', 'error': 'boom'})
+        for i in range(8):
+            task = self.service.store.create('noise-%d' % i, dict(agent='fake', prompt='noise', cwd=str(self.root),
+                                                                  mode='read_only', timeout_seconds=10),
+                                             initial={'controller': 'mini-01'})
+            self.service.store.finish(task['id'], 'succeeded', {'answer': 'ok'})
+        try:
+            original = live.MAX_ROWS
+            live.MAX_ROWS = 3
+            try:
+                _, data = self.live('?controller=mini-03')
+            finally:
+                live.MAX_ROWS = original
+            self.assertEqual([c['id'] for c in data['running']], [mine['id']])
+            self.assertEqual([(c['id'], c['attention']) for c in data['attention']], [(failed['id'], '执行失败')])
+            self.assertEqual(data['controllers'], ['mini-01', 'mini-03'])
+        finally:
+            self.service.call('cancel_task', {'task_id': mine['id']})
+            self.wait_state(mine['id'], {'cancelled'})
+
 
 if __name__ == '__main__':
     unittest.main()

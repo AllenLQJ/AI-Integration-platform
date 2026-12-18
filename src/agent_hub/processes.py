@@ -777,6 +777,8 @@ class AgyStream:
             return
         if step_type == 'agent_response':
             if isinstance(step.get('text_delta'), str):
+                if index not in self.text and len(self.text) >= 32:
+                    self.text.pop(next(iter(self.text)))
                 self.text[index] = (self.text.get(index, '') + step['text_delta'])[-4000:]
             if state != 'ACTIVE':
                 text = self.text.pop(index, '').strip()
@@ -789,6 +791,8 @@ class AgyStream:
         if state == 'ACTIVE':
             if index in self.started:
                 return
+            if len(self.started) >= 10000:
+                self.started.clear()
             self.started.add(index)
             phase = 'started'
         else:

@@ -19,7 +19,10 @@ from .workspaces import run_safe_git, workspace_key
 ACTIVE = ('queued', 'running', 'cancelling', 'waiting_for_user')
 ATTENTION_STATES = frozenset({'failed', 'timed_out', 'interrupted', 'delivery_unknown', 'waiting_for_user'})
 MAX_ROWS = 300
+ATTENTION_LIMIT = 50
 RECENT_LIMIT = 20
+GIT_TIMEOUT = 3
+OUTCOME_CACHE = 500
 STEP_LIMIT = 6
 DIFF_TTL = 10.0
 _VERDICT = re.compile(r'\b(PASS|REVISION_REQUIRED|REJECT(?:ED)?|FAIL(?:ED)?)\b')
@@ -31,10 +34,11 @@ def _clip(value, limit):
 
 
 class LiveView:
-    def __init__(self, service, diff_cache=None, lock=None):
+    def __init__(self, service, diff_cache=None, lock=None, outcome_cache=None):
         self.service = service
         self.store = service.store
         self.diff_cache = diff_cache if diff_cache is not None else {}
+        self.outcome_cache = outcome_cache if outcome_cache is not None else {}
         self.lock = lock or threading.Lock()
 
     # ---- capacity ---------------------------------------------------------
@@ -139,8 +143,9 @@ class LiveView:
         stats = None
         try:
             pointers = dict(expected_gitdir=task.get('workspace_gitdir'), expected_commondir=task.get('workspace_commondir'))
-            numstat = run_safe_git(task['workspace'], 'diff', '--numstat', task['baseline'], timeout=10, **pointers)
-            commits = run_safe_git(task['workspace'], 'rev-list', '--count', task['baseline'] + '..HEAD', timeout=10, **pointers)
+            numstat = run_safe_git(task['workspace'], 'diff', '--numstat', task['baseline'], timeout=GIT_TIMEOUT, **pointers)
+            commits = run_safe_git(task['workspace'], 'rev-list', '--count', task['baseline'] + '..HEAD',
+                                   timeout=GIT_TIMEOUT, **pointers)
             if numstat.returncode == 0:
                 files, added, deleted = [], 0, 0
                 for line in numstat.stdout.splitlines():
@@ -162,7 +167,20 @@ class LiveView:
         return stats
 
     def _outcome(self, task):
-        """First line of the answer and, for reviews, the verdict and P0/P1 count."""
+        """First line of the answer and, for reviews, the verdict and P0/P1 count (cached per update)."""
+        key = (task['id'], task['updated'])
+        with self.lock:
+            cached = self.outcome_cache.get(key)
+        if cached is not None:
+            return cached
+        outcome = self._read_outcome(task)
+        with self.lock:
+            if len(self.outcome_cache) >= OUTCOME_CACHE:
+                self.outcome_cache.pop(next(iter(self.outcome_cache)))
+            self.outcome_cache[key] = outcome
+        return outcome
+
+    def _read_outcome(self, task):
         try:
             result = self.store.read_result(task)
         except Exception:
@@ -232,47 +250,53 @@ class LiveView:
     def snapshot(self, controller=None, hours=2):
         now = time.time()
         since = now - hours * 3600
+        label = " AND json_extract(data, '$.controller') = ?" if controller else ''
+        extra = (controller,) if controller else ()
+        marks = ','.join('?' * len(ACTIVE))
         with self.store.connection() as db:
-            rows = db.execute('SELECT * FROM tasks WHERE state IN (%s) OR updated >= ? ORDER BY updated DESC LIMIT ?'
-                              % ','.join('?' * len(ACTIVE)), (*ACTIVE, since, MAX_ROWS)).fetchall()
-        tasks = [self.store.decode(row) for row in rows]
-        controllers = sorted({t['controller'] for t in tasks if isinstance(t.get('controller'), str)})
-        if controller:
-            tasks = [t for t in tasks if t.get('controller') == controller]
+            # Filter by controller in SQL so other sessions' traffic can never push this
+            # controller's running or failed tasks out of the bounded window.
+            active = db.execute('SELECT * FROM tasks WHERE state IN (%s)%s ORDER BY created LIMIT ?' % (marks, label),
+                                (*ACTIVE, *extra, MAX_ROWS)).fetchall()
+            finished = db.execute('SELECT * FROM tasks WHERE state NOT IN (%s) AND updated >= ?%s '
+                                  'ORDER BY updated DESC LIMIT ?' % (marks, label),
+                                  (*ACTIVE, since, *extra, MAX_ROWS)).fetchall()
+            controllers = sorted(row[0] for row in db.execute(
+                "SELECT DISTINCT json_extract(data, '$.controller') FROM tasks WHERE (state IN (%s) OR updated >= ?) "
+                "AND json_extract(data, '$.controller') IS NOT NULL LIMIT 100" % marks, (*ACTIVE, since))
+                if isinstance(row[0], str))
         capacity = self.capacity()
         running, queued, attention, recent = [], [], [], []
-        for task in tasks:
-            state = task['state']
-            if state in {'running', 'cancelling'}:
+        for task in map(self.store.decode, active):
+            if task['state'] in {'running', 'cancelling'}:
                 running.append(self._card(task, True, now))
-            elif state == 'queued':
+            elif task['state'] == 'queued':
                 card = self._card(task, False, now)
                 card['queue_reason'] = self._queue_reason(task, capacity)
                 card['waiting'] = max(0, int(now - task['created']))
                 queued.append(card)
-            elif state == 'waiting_for_user':
+            else:
                 card = self._card(task, True, now)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
-            elif state in TERMINAL:
-                if len(recent) + len(attention) >= RECENT_LIMIT + 10:
-                    continue
-                card = self._card(task, False, now)
-                reason = None
-                if state in ATTENTION_STATES:
-                    reason = {'failed': '执行失败', 'timed_out': '执行超时', 'interrupted': '执行中断',
-                              'delivery_unknown': '投递状态不确定'}.get(state, state)
-                elif card.get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
-                    reason = '审核未通过'
-                elif card.get('merge_blocked'):
-                    reason = '合并被阻断'
-                if reason:
+        for task in map(self.store.decode, finished):
+            state = task['state']
+            reason = None
+            if state in ATTENTION_STATES:
+                reason = {'failed': '执行失败', 'timed_out': '执行超时', 'interrupted': '执行中断',
+                          'delivery_unknown': '投递状态不确定'}.get(state, state)
+            elif task.get('merge_blocked') or (task.get('ref_integrity') or {}).get('merge_blocked'):
+                reason = '合并被阻断'
+            elif task.get('work_relation') == 'review' and \
+                    self._outcome(task).get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
+                reason = '审核未通过'
+            if reason:
+                if len(attention) < ATTENTION_LIMIT:
+                    card = self._card(task, False, now)
                     card['attention'] = reason
                     attention.append(card)
-                elif len(recent) < RECENT_LIMIT:
-                    recent.append(card)
-        running.sort(key=lambda c: c['created'])
-        queued.sort(key=lambda c: c['created'])
+            elif len(recent) < RECENT_LIMIT:
+                recent.append(self._card(task, False, now))
         capacity.pop('active_workspaces', None)
         return dict(generated_at=now, controller=controller, hours=hours, controllers=controllers,
                     capacity=capacity, attention=attention, running=running, queued=queued, recent=recent)

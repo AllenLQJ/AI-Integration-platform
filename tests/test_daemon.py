@@ -82,6 +82,10 @@ class DaemonTests(unittest.TestCase):
             setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (1024, 1024))
 
 class DaemonPortTests(unittest.TestCase):
+    def test_reuse_address_is_disabled_only_on_windows(self):
+        from agent_hub.daemon import HubHTTPServer
+        self.assertEqual(HubHTTPServer.allow_reuse_address, os.name != 'nt')
+
     def test_port_option_validation_and_busy_port_falls_back(self):
         import json, socket
         from agent_hub.config import daemon_options

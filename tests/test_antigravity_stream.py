@@ -134,6 +134,13 @@ class AgyParseTests(unittest.TestCase):
         self.assertEqual(error.exception.code, 'INVALID_OUTPUT')
         self.assertEqual(self.adapter.parse('plain answer\n'), {'answer': 'plain answer'})
 
+    def test_answer_with_unicode_line_separators_survives_the_log_round_trip(self):
+        answer = 'first\u2028second\u2029third'
+        records = RECORDS[:-1] + [{'event': 'result', 'result': {'status': 'SUCCESS', 'response': answer}}]
+        text = '\n'.join(json.dumps(r, ensure_ascii=False) for r in records) + '\n'
+        self.assertIn('\u2028', text)
+        self.assertEqual(self.adapter.parse(text)['answer'], answer)
+
 
 if __name__ == '__main__':
     unittest.main()

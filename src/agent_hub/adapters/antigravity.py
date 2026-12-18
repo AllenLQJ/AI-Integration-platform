@@ -321,9 +321,11 @@ class Antigravity(CLI):
         if not text.strip():
             raise HubError('INVALID_OUTPUT', 'Antigravity returned empty output')
         result, structured = None, False
-        for line in text.splitlines():
+        # Split on newline only: str.splitlines() also breaks on U+2028/U+2029, which
+        # agent text may contain unescaped inside a JSON record.
+        for line in text.split('\n'):
             try:
-                record = json.loads(line)
+                record = json.loads(line.rstrip('\r'))
             except ValueError:
                 continue
             if isinstance(record, dict) and record.get('event') in {'init', 'step_update', 'result'}:

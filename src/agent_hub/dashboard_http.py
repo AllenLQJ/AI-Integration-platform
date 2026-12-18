@@ -13,6 +13,7 @@ import logging
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -52,6 +53,7 @@ class DashboardHTTP:
         self.monitor = None
         self.cache_epoch = secrets.token_hex(12)
         self.live_diffs = {}
+        self.live_outcomes = {}
         self.code_version = self._code_version()
         from .dashboard_chains import SnapshotCache
         self.snapshots = SnapshotCache(self.data_version)
@@ -212,14 +214,24 @@ class DashboardHTTP:
         if root is None:
             return secrets.token_bytes(32)
         path = Path(root) / SESSION_KEY_FILE
+        nofollow = getattr(os, 'O_NOFOLLOW', 0)
         try:
-            if not path.exists():
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            try:
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, 0o600)
+            except FileExistsError:
+                pass
+            else:
                 with os.fdopen(fd, 'wb') as handle:
                     handle.write(secrets.token_bytes(32))
-            if path.is_symlink():
-                raise OSError('session key must not be a symlink')
-            key = path.read_bytes()
+            # Open once without following links and validate that same descriptor.
+            fd = os.open(path, os.O_RDONLY | nofollow)
+            with os.fdopen(fd, 'rb') as handle:
+                info = os.fstat(handle.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise OSError('session key is not a regular file')
+                if os.name == 'posix' and stat.S_IMODE(info.st_mode) & 0o077:
+                    os.fchmod(handle.fileno(), 0o600)
+                key = handle.read(33)
             if len(key) != 32:
                 raise OSError('session key has an unexpected length')
             return key
@@ -247,16 +259,18 @@ class DashboardHTTP:
         digest = hmac.new(self.session_key, payload.encode('ascii'), hashlib.sha256).digest()
         return base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')
 
-    def issue_session(self):
+    def issue_session(self, port):
         payload = str(int(time.time()) + DASHBOARD_SESSION_TTL) + '.' + secrets.token_urlsafe(16)
-        return payload + '.' + self._sign(payload)
+        # The port is signed but not sent: a cookie leaked to whatever holds this port
+        # later (e.g. after a fallback to a random port) is useless on any other port.
+        return payload + '.' + self._sign(payload + '.' + str(port))
 
-    def session_valid(self, value):
+    def session_valid(self, value, port):
         parts = value.split('.') if isinstance(value, str) else []
         if len(parts) != 3 or not re.fullmatch(r'[0-9]{1,12}', parts[0]):
             return False
         payload = parts[0] + '.' + parts[1]
-        if not hmac.compare_digest(parts[2], self._sign(payload)):
+        if not hmac.compare_digest(parts[2], self._sign(payload + '.' + str(port))):
             return False
         return int(parts[0]) > time.time()
 
@@ -273,7 +287,7 @@ class DashboardHTTP:
             cookie = cookies.get(self.cookie_name(handler))
         except CookieError:
             return False
-        return bool(cookie and self.session_valid(cookie.value))
+        return bool(cookie and self.session_valid(cookie.value, handler.server.server_port))
 
     @staticmethod
     def asset(name):
@@ -381,7 +395,7 @@ class DashboardHTTP:
                 if ticket not in self.tickets:
                     return self.error(handler, 401, 'UNAUTHORIZED')
                 del self.tickets[ticket]
-            cookie = self.issue_session()
+            cookie = self.issue_session(handler.server.server_port)
             return self.send(handler, 200, {'ok': True}, cookie=(self.cookie_name(handler) + '=' + cookie
                 + '; HttpOnly; Path=/dashboard; SameSite=Strict; Max-Age=' + str(DASHBOARD_SESSION_TTL)))
         return self.error(handler, 404, 'NOT_FOUND')
@@ -437,7 +451,7 @@ class DashboardHTTP:
                 if controller and not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', controller):
                     raise ValueError()
                 hours = self.integer(args.get('hours', '2'), 1, 48)
-                result = LiveView(self.service, self.live_diffs, self.lock).snapshot(controller or None, hours)
+                result = LiveView(self.service, self.live_diffs, self.lock, self.live_outcomes).snapshot(controller or None, hours)
                 result['hub'] = dict(self.code_version, port=handler.server.server_port, pid=os.getpid())
             elif re.fullmatch(r'/dashboard/api/v1/chains/([A-Za-z0-9_-]{1,128})', path):
                 self.query(query, set())
