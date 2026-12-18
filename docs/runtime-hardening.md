@@ -190,20 +190,18 @@ Workspace lifecycle operations (`prepare`, `artifacts`, `verify`, `check_ref_int
 `cleanup`) are routed through a backend registry (`ISOLATION_BACKENDS` in `workspaces.py`)
 based on the per-task `workspace_isolation` field solidified at `prepare()` time:
 
-- **Configuration (`agents.<name>.isolation`)**: accepts `worktree`, `clone`, or `container`.
+- **Configuration (`agents.<name>.isolation`)**: accepts `worktree` or `container`.
   When omitted, Hub uses the adapter's declared `default_isolation` (currently `worktree` for
   all adapters). Each adapter also declares `supported_isolation`; startup fails closed with
   `INVALID_CONFIG` if the resolved isolation is not supported by the adapter, is unknown, or
-  is not yet implemented (`container` is a reserved enum value; `clone` is reserved for
-  subsequent stages and raises `INVALID_CONFIG` on startup / `ISOLATION_NOT_IMPLEMENTED` if
-  dispatched directly).
+  is not yet implemented (`container` is a reserved enum value). The `clone` isolation backend
+  was removed on 2026-12-18 (it was never enabled); `isolation: clone` now fails with an
+  explicit "removed" `INVALID_CONFIG`.
 - **Per-task solidification and legacy compatibility**: `prepare()` persists
   `workspace_isolation` in task data. Legacy tasks without `workspace_isolation` default to
   `worktree`. Continuation, executor switching, and cleanup consult the task record rather
   than the current agent configuration.
-- **Backends**: `WorktreeBackend` preserves existing git worktree behavior unchanged;
-  `CloneBackend` is registered as an explicit fail-closed placeholder until the clone
-  isolation stages land.
+- **Backends**: `WorktreeBackend` is the only registered backend.
 
 ## Unsandboxed Executor Mode (无沙箱模式)
 

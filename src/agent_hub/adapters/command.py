@@ -29,7 +29,7 @@ def _arguments(value):
 
 class Command(Executor):
     default_isolation = 'worktree'
-    supported_isolation = ('worktree', 'clone')
+    supported_isolation = ('worktree',)
 
     def __init__(self, config, context):
         if not isinstance(config, dict) or set(config) - _FIELDS:

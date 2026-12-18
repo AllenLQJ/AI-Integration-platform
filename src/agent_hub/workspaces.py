@@ -177,8 +177,6 @@ def _check_workspace_backend_match(workspace, backend_name, data_dir):
     data_dir = Path(data_dir)
     if backend_name == 'worktree' and _is_under_dir(workspace, data_dir / 'clones'):
         raise HubError('INVALID_WORKSPACE', '工作区位于 clones 目录，与 worktree 隔离类型不匹配')
-    if backend_name == 'clone' and _is_under_dir(workspace, data_dir / 'worktrees'):
-        raise HubError('INVALID_WORKSPACE', '工作区位于 worktrees 目录，与 clone 隔离类型不匹配')
 
 
 def _read_pointer_file(path, label, prefix=None):
@@ -825,102 +823,8 @@ class WorktreeBackend(IsolationBackend):
         )
 
 
-class CloneBackend(IsolationBackend):
-    """Shared git-clone workspace isolation backend (prepare/verify/config in T2; retrieval in T3; prune in T6)."""
-    name = 'clone'
-
-    def __init__(self, data_dir, max_artifact_bytes=MAX_ARTIFACT_BYTES):
-        super().__init__(data_dir, max_artifact_bytes=max_artifact_bytes)
-        self.root = self.data_dir / 'clones'
-
-    def _not_implemented(self, operation):
-        raise HubError(
-            'ISOLATION_NOT_IMPLEMENTED',
-            f'clone 工作区隔离后端尚未实现（{operation}），由后续任务提供',
-        )
-
-    def cleanup_orphan_partials(self, records=None, on_event=None):
-        from .isolation_clone import cleanup_orphan_clones
-        return cleanup_orphan_clones(self.root, records=records, on_event=on_event)
-
-    def prepare(self, task):
-        from .isolation_clone import (
-            check_baseline_exists,
-            clone_identity_from_record,
-            overwrite_clone_git_config,
-            prepare_clone_workspace,
-            verify_clone_identity,
-        )
-        self._guard_cwd(task['cwd'])
-        cwd = Path(task['cwd']).resolve()
-        if not cwd.is_dir():
-            raise HubError('INVALID_WORKSPACE', '目录不存在')
-        if task.get('workspace'):
-            _check_workspace_backend_match(task['workspace'], self.name, self.data_dir)
-            workspace = Path(task['workspace'])
-            preserved = {
-                k: task[k]
-                for k in ('workspace', 'baseline', 'excluded_untracked_files',
-                          'workspace_gitdir', 'workspace_commondir', 'workspace_branch',
-                          'workspace_dev', 'workspace_ino', 'workspace_isolation')
-                if k in task
-            }
-            preserved['workspace_isolation'] = task_isolation(preserved, default=self.name)
-            if preserved['workspace_isolation'] != self.name:
-                raise HubError('INVALID_WORKSPACE', f'工作区隔离类型不匹配: {preserved["workspace_isolation"]!r}')
-            if task['mode'] == 'edit_worktree':
-                identity = clone_identity_from_record(preserved)
-                check_baseline_exists(cwd, preserved.get('baseline'))
-                actual_gitdir, actual_common, dev, ino = verify_clone_identity(workspace, **identity)
-                overwrite_clone_git_config(workspace, expected_commondir=identity['expected_commondir'])
-                preserved['workspace_gitdir'] = str(actual_gitdir)
-                preserved['workspace_commondir'] = str(actual_common)
-                preserved['workspace_dev'] = dev
-                preserved['workspace_ino'] = ino
-                preserved['ref_snapshot'] = snapshot_refs(cwd)
-            elif not workspace.is_dir():
-                raise HubError('INVALID_WORKSPACE', '原工作区已不存在')
-            return preserved
-        if task['mode'] in {'read_only', 'text_only', 'delegate'}:
-            return {'workspace': str(cwd), 'workspace_isolation': self.name}
-        return prepare_clone_workspace(self.root, task, on_event=self.on_event)
-
-    def verify(self, workspace, *, expected_gitdir=None, expected_commondir=None, task=None):
-        from .isolation_clone import clone_identity_from_record, verify_clone_identity
-        _check_workspace_backend_match(workspace, self.name, self.data_dir)
-        identity = clone_identity_from_record(task if isinstance(task, dict) else {})
-        actual_gitdir, actual_common, _, _ = verify_clone_identity(workspace, **identity)
-        return actual_gitdir, actual_common
-
-    def artifacts(self, task):
-        from .isolation_clone import (
-            clone_identity_from_record,
-            overwrite_clone_git_config,
-            popen_clone_git,
-            run_clone_git,
-            verify_clone_identity,
-        )
-        if task['mode'] != 'edit_worktree':
-            return {}
-        cwd = task['workspace']
-        _check_workspace_backend_match(cwd, self.name, self.data_dir)
-        identity = clone_identity_from_record(task)
-        verify_clone_identity(cwd, **identity)
-        overwrite_clone_git_config(cwd, expected_commondir=identity['expected_commondir'])
-        return self._collect_artifacts_with(
-            task,
-            cwd,
-            lambda *args, **kw: popen_clone_git(cwd, *args, **identity, **kw),
-            lambda *args: run_clone_git(cwd, *args, **identity, timeout=30, check=True).stdout,
-        )
-
-    def cleanup(self, item):
-        self._not_implemented('cleanup')
-
-
 ISOLATION_BACKENDS = {
     'worktree': WorktreeBackend,
-    'clone': CloneBackend,
 }
 
 
@@ -961,7 +865,7 @@ class Workspaces:
         return str(backend.root / task['id'])
 
     def cleanup_orphan_partials(self, records=None, on_event=None):
-        """Startup scan: remove *.partial dirs and, given task records, unowned clones/anchors."""
+        """Startup scan: let each backend remove its own interrupted partial state."""
         removed = []
         for backend in self._backends.values():
             hook = getattr(backend, 'cleanup_orphan_partials', None)

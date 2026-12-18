@@ -903,14 +903,12 @@ class Service:
     def _check_task_isolation_supported(self, task):
         """Re-check the recorded isolation against the adapter that will actually run the task.
 
-        A task queued under an older config (e.g. explicit clone) must never reach an adapter
-        that only supports worktree after a restart or config change.
+        A task queued under an older config must never reach an adapter that does not
+        support its recorded isolation after a restart or config change.
         """
-        from .adapters.base import CLI
         isolation = task_isolation(task)
         adapter = self.adapters[executor_id(task['agent'])]
-        if isolation not in self._adapter_supported_isolation(adapter) or (
-                isolation == 'clone' and isinstance(adapter, CLI)):
+        if isolation not in self._adapter_supported_isolation(adapter):
             raise HubError('UNSUPPORTED_ISOLATION',
                            f'执行器 {executor_id(task["agent"])} 不支持任务记录的工作区隔离方式 {isolation}，已拒绝准备工作区',
                            {'workspace_isolation': isolation})
@@ -1359,7 +1357,7 @@ class Service:
         workspace = task.get('workspace')
         if task.get('mode') != 'edit_worktree' or not workspace:
             return {}
-        # Lineage back-fill is a worktree-only legacy repair: a clone record missing identity
+        # Lineage back-fill is a worktree-only legacy repair: a record missing identity
         # fields is tampered and must fail closed in the backend, never be patched from ancestors.
         if task_isolation(task) != 'worktree':
             return {}

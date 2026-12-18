@@ -3,7 +3,7 @@ import re
 DEFAULT_GLOBAL_CONCURRENCY = 10
 DEFAULT_PER_AGENT_CONCURRENCY = 5
 DEFAULT_WORKSPACE_ISOLATION = 'worktree'
-WORKSPACE_ISOLATIONS = frozenset({'worktree', 'clone', 'container'})
+WORKSPACE_ISOLATIONS = frozenset({'worktree', 'container'})
 
 TERMINAL = frozenset({'succeeded', 'failed', 'timed_out', 'cancelled',
                       'interrupted', 'delivery_unknown'})
