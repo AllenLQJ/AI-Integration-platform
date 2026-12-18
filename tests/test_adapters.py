@@ -51,7 +51,7 @@ class AdapterTests(unittest.TestCase):
 
     def test_retired_executor_config_has_clear_error_and_disabled_entry_is_ignored(self):
         from agent_hub.config import adapters
-        for name in ('cursor_cli', 'grok_build', 'grokbot', 'grok'):
+        for name in ('cursor_cli', 'grok_build', 'grokbot'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / 'config.json').write_text(json.dumps({'agents': {name: {'enabled': True}}}), encoding='utf-8')

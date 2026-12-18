@@ -250,6 +250,15 @@ class RemoteTests(unittest.TestCase):
         self.assertTrue(error.exception.details['remote_cancelled'])
         self.assertEqual([c.args[0] for c in call.call_args_list],['create_work_item','submit_task','get_result'])
 
+    def test_unconfirmed_remote_timeout_still_infers_stop_via_cancel(self):
+        with patch.object(self.adapter.client,'call',side_effect=[{'work_item_id':'w'},{'id':'original'},
+            {'ready':True,'state':'timed_out'},{'cancel_scope':'local_process_tree'},
+            {'ready':True,'state':'timed_out'}]):
+            with self.assertRaises(HubError) as error:
+                self.adapter.run(self.task,threading.Event(),lambda *e:self.events.append(e))
+        self.assertEqual(error.exception.code,'TIMED_OUT')
+        self.assertTrue(error.exception.details['remote_cancelled'])
+
     def test_cancel_confirmation_survives_one_transient_rpc_failure(self):
         with patch.object(self.adapter.client,'call',side_effect=[{'cancel_scope':'local_process_tree'},
             HubError('REMOTE_UNAVAILABLE','blip'),{'ready':True,'state':'cancelled'}]):

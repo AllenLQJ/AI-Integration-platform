@@ -116,9 +116,13 @@ class Remote:
                     if state != 'succeeded':
                         details = {'remote_task': info, 'remote_cancelled': result.get('remote_cancelled', False),
                                    **passthrough}
-                        # Raised outside the try: the remote task already ended, so
-                        # the local-cancel path must not cancel it again or overwrite
-                        # its remote_cancelled confirmation.
+                        if state in {'cancelled', 'timed_out'} and result.get('remote_cancelled') is not True:
+                            # Stop not confirmed yet: let cancel_remote confirm or infer it.
+                            raise HubError('CANCELLED' if state == 'cancelled' else 'TIMED_OUT',
+                                           result.get('error', '目标机任务失败'), details)
+                        # Raised outside the try: the remote stop is already confirmed
+                        # (or the task failed), so do not cancel again and risk
+                        # overwriting remote_cancelled=True on a transient failure.
                         terminal = HubError({'cancelled': 'CANCELLED', 'timed_out': 'TIMED_OUT',
                                              'delivery_unknown': 'DELIVERY_UNKNOWN', 'interrupted': 'REMOTE_STATE_UNKNOWN'}
                                             .get(state, 'REMOTE_FAILED'), result.get('error', '目标机任务失败'),

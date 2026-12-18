@@ -320,6 +320,9 @@ class Store:
         now = time.time()
         cleared = []
         with self.connection(write=True) as db:
+            # The CLI runs outside the daemon: take the write lock before reading
+            # so a concurrent daemon commit cannot be overwritten with stale JSON.
+            db.execute('BEGIN IMMEDIATE')
             for task_id in task_ids:
                 row = db.execute('SELECT state, data FROM tasks WHERE id=?', (task_id,)).fetchone()
                 if row is None:

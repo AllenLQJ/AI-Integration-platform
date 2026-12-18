@@ -56,7 +56,7 @@ class Executor:
 
 
 # Executors removed on 2026-12-17; names stay reserved so old configs get a clear error.
-RETIRED_EXECUTORS = frozenset({'cursor', 'cursor_cli', 'grok', 'grok_build', 'grokbot'})
+RETIRED_EXECUTORS = frozenset({'cursor', 'cursor_cli', 'grok_build', 'grokbot'})
 
 
 def validate_instance_name(name):

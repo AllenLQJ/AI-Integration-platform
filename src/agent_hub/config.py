@@ -148,9 +148,9 @@ def adapters(root):
         _validate_sandbox_keys(name, item, _sandbox_agent_type(name, item))
         if not item.get('enabled', True):
             continue
-        if name in RETIRED_EXECUTORS:
+        if name in RETIRED_EXECUTORS and item.get('kind') is None:
             raise HubError('INVALID_CONFIG',
-                           f'执行器 {name} 已停用（Cursor / Grok 已于 2026-12-17 移除）；'
+                           f'执行器 {name} 已停用（Cursor / Grok Bot 已于 2026-12-17 移除）；'
                            f'请从 config.json 删除 agents.{name}，或设为 "enabled": false')
         kind = item.get('kind')
         if name == 'codex' and kind in (None, 'codex'):
