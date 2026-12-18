@@ -1,4 +1,6 @@
 import json
+import os
+import resource
 import tempfile
 import threading
 import unittest
@@ -6,7 +8,8 @@ from unittest.mock import patch
 import urllib.error
 import urllib.request
 from pathlib import Path
-from agent_hub.daemon import make_server
+from agent_hub.daemon import make_server, raise_nofile_limit, run as daemon_run
+from agent_hub.models import HubError
 from agent_hub.service import Service
 from hub_fixtures import Fake
 
@@ -35,6 +38,19 @@ class DaemonTests(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as error:
                     urllib.request.urlopen(url + '/health')
                 self.assertEqual(error.exception.code, 401)
+                health_req = urllib.request.Request(url + '/health',
+                    headers={'Authorization': 'Bearer private-test-value'})
+                with urllib.request.urlopen(health_req) as response:
+                    health = json.load(response)
+                self.assertTrue(health['ok'])
+                self.assertIn('open_fds', health)
+                if os.name == 'posix':
+                    self.assertIsInstance(health['open_fds'], int)
+                    self.assertGreater(health['open_fds'], 0)
+                with patch('agent_hub.daemon.os.listdir', side_effect=OSError('EMFILE')):
+                    with urllib.request.urlopen(health_req) as response:
+                        degraded = json.load(response)
+                    self.assertIsNone(degraded['open_fds'])
                 request = urllib.request.Request(url + '/rpc', data=json.dumps({
                     'tool': 'list_agents', 'arguments': {}}).encode(),
                     headers={'Authorization': 'Bearer private-test-value', 'Content-Type': 'application/json'})
@@ -43,5 +59,26 @@ class DaemonTests(unittest.TestCase):
                 self.assertTrue(result['result']['fake']['available'])
             finally:
                 server.shutdown(); server.server_close(); thread.join(); service.close()
+
+    def test_daemon_run_raises_nofile_limit(self):
+        with tempfile.TemporaryDirectory() as td:
+            with patch('agent_hub.daemon.os.name', 'posix'), \
+                 patch('resource.getrlimit', return_value=(256, 10240)), \
+                 patch('resource.setrlimit') as setrlimit, \
+                 patch('agent_hub.daemon.InstanceLock', side_effect=HubError('ALREADY_RUNNING', 'busy')):
+                daemon_run(td)
+            setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (4096, 10240))
+
+            with patch('agent_hub.daemon.os.name', 'posix'), \
+                 patch('resource.getrlimit', return_value=(256, resource.RLIM_INFINITY)), \
+                 patch('resource.setrlimit') as setrlimit:
+                raise_nofile_limit()
+            setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (4096, resource.RLIM_INFINITY))
+
+            with patch('agent_hub.daemon.os.name', 'posix'), \
+                 patch('resource.getrlimit', return_value=(256, 1024)), \
+                 patch('resource.setrlimit') as setrlimit:
+                raise_nofile_limit()
+            setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (1024, 1024))
 
 if __name__ == '__main__': unittest.main()
