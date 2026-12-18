@@ -41,6 +41,22 @@ class ProcessTests(unittest.TestCase):
                 finally:
                     timer.cancel()
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX 进程扫描')
+    def test_descendant_scan_runs_about_once_per_second(self):
+        # Each scan forks `ps` over the whole host; scanning every 100 ms wait
+        # tick kept ~20% of a core busy per running task.
+        from agent_hub import processes
+        calls = []
+        real = processes.track_descendants
+        with tempfile.TemporaryDirectory() as td, \
+                patch.object(processes, 'track_descendants',
+                             side_effect=lambda *a: calls.append(1) or real(*a)):
+            rc, _, _, _ = run_process([sys.executable, '-c', 'import time;time.sleep(1.6)'], td,
+                                      environment(), threading.Event(), time.time() + 30, td,
+                                      lambda *a: None)
+        self.assertEqual(rc, 0)
+        self.assertLessEqual(len(calls), 3)
+
     def test_environment_isolation(self):
         old = os.environ.get('ANTHROPIC_API_KEY')
         os.environ['ANTHROPIC_API_KEY'] = 'not-a-real-key'

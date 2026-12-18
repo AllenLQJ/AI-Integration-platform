@@ -23,6 +23,22 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.has_children(parent['id']))
         self.assertFalse(self.store.has_children(child['id']))
 
+    def test_review_tasks_filters_by_reviewed_task_and_state(self):
+        target = self.store.create('target', self.spec)
+        other = self.store.create('other', self.spec)
+        done = self.store.create('done', dict(self.spec, review_of=dict(task_id=target['id'], review_run_id='r1')))
+        self.store.finish(done['id'], 'succeeded', {})
+        self.store.create('live', dict(self.spec, review_of=dict(task_id=target['id'], review_run_id='r2')))
+        self.store.create('elsewhere', dict(self.spec, review_of=dict(task_id=other['id'], review_run_id='r3')))
+        self.assertEqual([t['id'] for t in self.store.review_tasks(target['id'], TERMINAL)], [done['id']])
+        self.assertEqual(len(self.store.review_tasks(target['id'], {'queued', 'succeeded'})), 2)
+        self.assertEqual(self.store.review_tasks(target['id'], ()), [])
+        with self.store.connection() as db:
+            plan = ' '.join(row['detail'] for row in db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM tasks WHERE json_extract(data, '$.review_of.task_id') = ? "
+                "AND state IN (?)", (target['id'], 'succeeded')))
+        self.assertIn('tasks_review', plan)
+
     def test_pooled_connections_reuse_per_thread_and_keep_transactions_separate(self):
         import sqlite3
         import threading

@@ -122,7 +122,7 @@ class Reviewer:
 
     def settle_stale(self, task, live_run):
         """已被重验、人工裁决或新尝试替代的审核任务结束后，只追加 superseded 历史与收据。"""
-        for other in self.store.list(TERMINAL):
+        for other in self.store.review_tasks(task['id'], TERMINAL):
             origin = other.get('review_of')
             if not isinstance(origin, dict) or origin.get('task_id') != task['id'] or origin.get('review_run_id') == live_run:
                 continue

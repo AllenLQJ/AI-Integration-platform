@@ -520,7 +520,7 @@ class Service:
                                                          if k != 'scope_note'})
         result['contract_version'] = '1.0'
         result.update(self.verification.fields(task))
-        result_fields(task['state'], {})
+        result_fields(task['state'], {})  # Only validates the state: unknown states raise PROTOCOL_ERROR.
         return result
 
     def submit(self, request_id, agent, prompt, cwd, mode, timeout_seconds=1800, context=None, acceptance=None, node_id=None,
@@ -816,13 +816,12 @@ class Service:
             raise HubError('NOT_WAITING_FOR_USER', '任务没有等待此人工处理；请先查询原任务')
         if time.time() >= intervention['wait_deadline']:
             raise HubError('USER_WAIT_EXPIRED', '人工等待期限已到，不续发')
-        # 相同介入的不同 request_id 也只写一次；worker 在发送前移走指令。
-        if intervention_id not in receipts.values():
-            path = self.root / 'logs' / task_id / 'muse-resume.json'
-            temporary = path.with_suffix('.tmp')
-            temporary.write_text(json.dumps(dict(intervention_id=intervention_id)), encoding='utf-8')
-            temporary.chmod(0o600)
-            temporary.replace(path)
+        # 相同介入的不同 request_id 已在上方按收据返回，这里只写一次；worker 在发送前移走指令。
+        path = self.root / 'logs' / task_id / 'muse-resume.json'
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text(json.dumps(dict(intervention_id=intervention_id)), encoding='utf-8')
+        temporary.chmod(0o600)
+        temporary.replace(path)
         receipts[request_id] = intervention_id
         self.store.update(task_id, state='running', resume_receipts=receipts,
                           intervention=dict(intervention, resume_pending=True))

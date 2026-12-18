@@ -62,22 +62,21 @@ def track_descendants(root_pid, tracked):
 
 def stop_descendants(tracked, root_group=None):
     rows = posix_processes()
-    if rows is None:
-        # 无法确认启动时间时不按 PID 发信号，避免误杀复用了 PID 的无关进程；
-        # 根进程组仍有成员时其 ID 不会被复用，可安全回收留在组内的子进程。
-        if root_group is not None and root_group != os.getpgrp():
-            try:
-                os.killpg(root_group, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
-        return
-    for pid, birth in tracked.items():
+    # 无法确认启动时间时不按 PID 发信号，避免误杀复用了 PID 的无关进程。
+    for pid, birth in tracked.items() if rows is not None else ():
         # 已退出或 PID 已复用时不能终止新的无关进程。
         if pid in rows and rows[pid][1] == birth:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+    # 根进程组仍有成员时其 ID 不会被复用，可安全回收留在组内的子进程；
+    # 根进程在两次扫描之间退出时，未被扫描到的组内子进程也由此回收。
+    if root_group is not None and root_group != os.getpgrp():
+        try:
+            os.killpg(root_group, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def environment(extra=None):
@@ -162,6 +161,11 @@ def spawn_process(argv, cwd, env):
     except _spawn_error_types() as error:
         raise SpawnError(error) from error
 
+
+# Each scan spawns `ps` over every process on the host (~20 ms with ~900 processes);
+# at the 100 ms wait cadence that kept a fifth of a core busy per running task.
+# Cancellation, deadline and exit checks keep the 100 ms cadence.
+DESCENDANT_SCAN_SECONDS = 1.0
 
 MAX_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_LINE_BYTES = 4 * 1024 * 1024
@@ -257,12 +261,16 @@ def run_process(argv, cwd, env, cancel, deadline, log_dir, event, allow_hub_even
             wait_timed_out = True
     try:
         event('process', {'pid': process.pid})
+        next_scan = 0.0
         while process.poll() is None:
-            if os.name != 'nt':
+            if os.name != 'nt' and time.monotonic() >= next_scan:
                 track_descendants(process.pid, tracked)
+                next_scan = time.monotonic() + DESCENDANT_SCAN_SECONDS
             if cancel.is_set() or time.time() >= (deadline() if callable(deadline) else deadline):
                 reason = 'CANCELLED' if cancel.is_set() else 'TIMED_OUT'
                 if os.name != 'nt':
+                    # Catch children started since the last periodic scan.
+                    track_descendants(process.pid, tracked)
                     stop_descendants(tracked)
                 stop_process()
                 break

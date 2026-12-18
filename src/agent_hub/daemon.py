@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import socket
 import socketserver
 import threading
@@ -267,6 +268,21 @@ def raise_nofile_limit(target=4096):
         logging.getLogger(__name__).warning('提升 RLIMIT_NOFILE 失败: %s', exc)
 
 
+def stop_on_sigterm(server):
+    """End the daemon on SIGTERM the way /shutdown does.
+
+    Python's default SIGTERM action exits without running `finally`: executor
+    process trees (each in its own session) keep running unsupervised and
+    connection.json is left behind. Signal handlers can only be installed from
+    the main thread; shutdown() must run off the serve_forever() thread.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        return
+    def stop(signum, frame):
+        threading.Thread(target=server.shutdown, daemon=True).start()
+    signal.signal(signal.SIGTERM, stop)
+
+
 def run(root):
     raise_nofile_limit()
     root = Path(root)
@@ -292,6 +308,7 @@ def run(root):
                                           'token': token, 'pid': os.getpid()}), encoding='utf-8')
         if os.name != 'nt': temporary.chmod(0o600)
         temporary.replace(descriptor)
+        stop_on_sigterm(server)
         server.serve_forever()
     finally:
         if server: server.server_close()

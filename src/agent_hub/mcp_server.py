@@ -1,4 +1,5 @@
 import asyncio
+import functools
 import os
 import sys
 import threading
@@ -54,13 +55,29 @@ def auto_board(controller):
     threading.Thread(target=run, name='agent-hub-orca-board', daemon=True).start()
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+def hub_tool(**options):
+    """Register a blocking Hub tool so its HTTP round-trip runs off the event loop.
+
+    FastMCP calls a plain `def` tool inline on the event loop, so one slow call
+    (daemon start-up, a large result) stalled every other tool call of the
+    session. The module keeps the sync function for direct callers and tests.
+    """
+    def register(fn):
+        @functools.wraps(fn)
+        async def threaded(*args, **kwargs):
+            return await asyncio.to_thread(fn, *args, **kwargs)
+        mcp.tool(**options)(threaded)
+        return fn
+    return register
+
+
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def list_agents(verbose: bool = False) -> dict:
     """列出本机执行器、版本和能力；不发送模型任务。verbose=true 时附带各模式的权限说明 scope_note。"""
     return invoke('list_agents', {'verbose': verbose})
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def create_work_item(request_id: str, title: str = '工作项', acceptance: dict | None = None) -> dict:
     """创建稳定协作工作项容器（work_item_id），独立于验收 attempt / Verification.root_id。
 
@@ -72,7 +89,7 @@ def create_work_item(request_id: str, title: str = '工作项', acceptance: dict
     return invoke('create_work_item', args)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 mode: str, timeout_seconds: int = 1800, context: dict | None = None, acceptance: dict | None = None,
                 node_id: str | None = None, work_item_id: str | None = None,
@@ -107,13 +124,13 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     return result
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_task(task_id: str) -> dict:
     """获取任务状态；不等待执行完成。"""
     return invoke('get_task', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_events(task_id: str, after_seq: int = 0, limit: int = 50) -> dict:
     """按游标读取任务事件，上限 200 条。"""
     return invoke('get_events', locals())
@@ -172,7 +189,7 @@ def compact_result(result):
     return dict(result, artifacts=compact)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_result(task_id: str, include_diff: bool = False) -> dict:
     """获取完成结果；未完成返回 ready=false。
 
@@ -183,7 +200,7 @@ def get_result(task_id: str, include_diff: bool = False) -> dict:
     return result if include_diff else compact_result(result)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def continue_task(request_id: str, task_id: str, prompt: str, timeout_seconds: int = 1800,
                   acceptance: dict | None = None, controller_id: str | None = None,
                   controller_epoch: int | None = None) -> dict:
@@ -196,7 +213,7 @@ def continue_task(request_id: str, task_id: str, prompt: str, timeout_seconds: i
     return invoke('continue_task', args)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def cancel_task(task_id: str, reason: str = '用户取消', controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
     """请求取消；get_result 确认 remote_cancelled。
     Muse 尝试原会话中断；SSH 执行器取消原目标机任务。已发生操作不自动回滚。
@@ -214,19 +231,19 @@ def run(connection=None):
     mcp.run(transport='stdio')
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_capabilities() -> dict:
     """查询 HubGateway v1 能力、实际模型与验收证据，不发送模型任务。"""
     return invoke('get_capabilities', {})
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_artifact(artifact_id: str, target_host_id: str | None = None, target_node_id: str | None = None) -> dict:
     """返回已登记媒体附件的授权取回描述；仅支持同主机 local_file。"""
     return invoke('get_artifact', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def resume_task(request_id: str, task_id: str, intervention_id: str) -> dict:
     """仅在用户明确确认人工验证/登录/审批已处理后调用；恢复原 Muse 任务。
 
@@ -236,38 +253,38 @@ def resume_task(request_id: str, task_id: str, intervention_id: str) -> dict:
     return invoke('resume_task', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def verify_task(request_id: str, task_id: str, controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
     """由 Hub 重新检查当前执行尝试；相同请求键只检查一次；非 succeeded 任务返回 INVALID_STATE。"""
     return invoke('verify_task', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_work_item(task_id: str) -> dict:
     """读取根任务及所有尝试、验收历史、产物和待处理动作。"""
     return invoke('get_work_item', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def claim_controller(request_id: str, task_id: str, controller_id: str) -> dict:
     """接管工作项，返回递增 controller_epoch；相同 request_id 返回原租约收据。"""
     return invoke('claim_controller', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def switch_executor(request_id: str, task_id: str, agent: str, mode: str, prompt: str,
                     controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
     """从当前已终止尝试交接到新执行器，不复用原生 session_id。"""
     return invoke('switch_executor', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def list_nodes() -> dict:
     """读取节点声明；SSH 配置不代表已连通。"""
     return invoke('list_nodes', {})
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def record_activity(request_id: str, task_id: str, event_id: str, activity: dict,
                     controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
     """向任务时间线追加一条活动记录（消息/读文件/命令/测试/变更/系统），不执行命令也不改任务状态。
@@ -281,7 +298,7 @@ def record_activity(request_id: str, task_id: str, event_id: str, activity: dict
     return invoke('record_activity', locals())
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 'linked',
               related_task_id: str | None = None, controller_id: str | None = None,
               controller_epoch: int | None = None) -> dict:
@@ -293,7 +310,7 @@ def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 
     return invoke('link_task', args)
 
 
-@mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
+@hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def reconcile_task(request_id: str, task_id: str, controller_id: str | None = None,
                    controller_epoch: int | None = None) -> dict:
     """核对/回收已 accepted 但本地观测中断的远端任务（如 Muse/SSH 的 REMOTE_STATE_UNKNOWN）。

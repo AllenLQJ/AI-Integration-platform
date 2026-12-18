@@ -304,6 +304,13 @@ class WatchdogInjectionTests(PausedServiceTestCase):
                 self.service._watch_executions()
                 self.assertEqual(len(self._stalled(task['id'])), 1)
                 self.assertEqual(self.service.store.get(task['id'])['state'], 'running')
+                # The warning itself is not progress: once the repeat interval passes, the
+                # next warning still counts idle time from the last real output.
+                self.service._stall_warned_at[task['id']] -= self.service._stall_threshold(task) + 1
+                self.service._watch_executions()
+                stalled = self._stalled(task['id'])
+                self.assertEqual(len(stalled), 2)
+                self.assertGreaterEqual(stalled[1]['data']['idle_seconds'], 4999)
         finally:
             release.set()
             thread.join(2)

@@ -285,6 +285,18 @@ class Store:
                     wanted).fetchall()
             return [self.decode(r) for r in rows]
 
+    def review_tasks(self, task_id, states):
+        """Review tasks of task_id in the given states, via the tasks_review index."""
+        wanted = tuple(states)
+        if not wanted:
+            return []
+        placeholders = ','.join('?' * len(wanted))
+        with self.connection() as db:
+            rows = db.execute(
+                f"SELECT * FROM tasks WHERE json_extract(data, '$.review_of.task_id') = ? "
+                f"AND state IN ({placeholders}) ORDER BY created", (task_id, *wanted)).fetchall()
+            return [self.decode(r) for r in rows]
+
     def has_children(self, task_id):
         """Whether any task names task_id as its parent, via the tasks_parent index."""
         with self.connection() as db:
@@ -608,9 +620,12 @@ class Store:
         return redact(value) if isinstance(value, str) else value
 
     def latest_event_timestamp(self, task_id):
+        """Newest executor progress. The watchdog's own `stalled` warning is not progress:
+        counting it reset the idle clock, so repeated warnings under-reported idle_seconds."""
         with self.connection() as db:
             row = db.execute(
-                'SELECT MAX(timestamp) AS ts FROM events WHERE task_id=?', (task_id,)).fetchone()
+                "SELECT MAX(timestamp) AS ts FROM events WHERE task_id=? AND kind != 'stalled'",
+                (task_id,)).fetchone()
         if row is None or row['ts'] is None:
             return None
         return row['ts']

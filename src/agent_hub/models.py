@@ -21,13 +21,21 @@ class HubError(Exception):
                 "retryable": False, "details": Store.safe(self.details)}
 
 
+# A value that is a type or literal keyword is code (`apiKey: string | null`), not a secret.
+_NOT_A_SECRET = (r'(?!(?:string|number|boolean|bigint|symbol|object|any|unknown|never|void'
+                 r'|null|undefined|true|false)\b)')
+# Provider keys are long and stand alone: `task-`, `disk-` or `Flask-` must stay intact.
+_KEY_TOKEN = re.compile(r'(?<![A-Za-z0-9])(?:sk-|ccr-profile-)[A-Za-z0-9_-]{16,}')
+
+
 def redact(text):
     text = str(text)
-    text = re.sub(r'(?i)(?:sk-|ccr-profile-)[A-Za-z0-9_-]+', '[REDACTED]', text)
-    text = re.sub(r'(?im)((?:authorization|cookie)\s*:\s*)[^\r\n]+', r'\1[REDACTED]', text)
+    text = _KEY_TOKEN.sub('[REDACTED]', text)
+    text = re.sub(r'(?im)((?:authorization|cookie)\s*:\s*)(?=\S)' + _NOT_A_SECRET + r'[^\r\n]+', r'\1[REDACTED]', text)
     text = re.sub(r'(?i)("(?:api[_-]?key|access_token|auth_token|token|password|cookie|authorization)"\s*:\s*)"(?:\\.|[^"\\])*"',
                   r'\1"[REDACTED]"', text)
-    text = re.sub(r'(?i)((?:api[_-]?key|token|password)\s*[=:]\s*)[^\s&,;"}]+', r'\1[REDACTED]', text)
+    text = re.sub(r'(?i)((?:api[_-]?key|token|password)\s*[=:]\s*)' + _NOT_A_SECRET + r'[^\s&,;"}]+',
+                  r'\1[REDACTED]', text)
     # CLI / quoted secret flags before any display slicing.
     text = re.sub(
         r'''(?i)(--?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|authorization))(\s+|=)([^\s"']+|"[^"\n]*"|'[^'\n]*')''',

@@ -117,3 +117,31 @@ class CompactWaitTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ThreadedToolTests(unittest.TestCase):
+    def test_blocking_tools_run_concurrently_off_the_event_loop(self):
+        # FastMCP runs a plain `def` tool inline on the event loop; parallel calls queued
+        # behind each other (and behind a daemon start-up in the first call).
+        from unittest.mock import patch
+        from agent_hub import mcp_server
+
+        def slow(name, arguments):
+            time.sleep(.5)
+            return {'tool': name, 'arguments': arguments}
+
+        async def scenario():
+            started = time.monotonic()
+            results = await asyncio.gather(*(
+                mcp_server.mcp.call_tool('get_task', {'task_id': str(i)}) for i in range(3)))
+            return time.monotonic() - started, results
+
+        with patch.object(mcp_server, 'invoke', side_effect=slow):
+            elapsed, results = asyncio.run(scenario())
+        self.assertLess(elapsed, 1.2)
+        self.assertEqual(len(results), 3)
+        tools = {tool.name: tool for tool in asyncio.run(mcp_server.mcp.list_tools())}
+        self.assertEqual(set(tools['submit_task'].inputSchema['required']),
+                         {'request_id', 'agent', 'prompt', 'cwd', 'mode'})
+        # Direct callers still get the synchronous function.
+        self.assertFalse(asyncio.iscoroutinefunction(mcp_server.get_task))

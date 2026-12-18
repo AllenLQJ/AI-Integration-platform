@@ -1,5 +1,9 @@
 import json
 import os
+import signal
+import subprocess
+import sys
+import time
 try:
     import resource  # POSIX only; Windows has no RLIMIT_NOFILE to raise.
 except ImportError:
@@ -84,6 +88,32 @@ class DaemonTests(unittest.TestCase):
                  patch('resource.setrlimit') as setrlimit:
                 raise_nofile_limit()
             setrlimit.assert_called_once_with(resource.RLIMIT_NOFILE, (1024, 1024))
+
+    @unittest.skipIf(os.name == 'nt', 'POSIX signal delivery')
+    def test_sigterm_runs_daemon_cleanup(self):
+        # Default SIGTERM exits without `finally`: executors stay unsupervised and
+        # connection.json goes stale. The daemon must shut down like /shutdown.
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / 'config.json').write_text(json.dumps({'agents': {}}), encoding='utf-8')
+            src = str(Path(__file__).resolve().parents[1] / 'src')
+            env = dict(os.environ, AGENT_HUB_DATA_DIR=td,
+                       PYTHONPATH=os.pathsep.join(filter(None, [src, os.environ.get('PYTHONPATH')])))
+            process = subprocess.Popen([sys.executable, '-m', 'agent_hub', 'daemon'], env=env,
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL)
+            descriptor = Path(td) / 'connection.json'
+            try:
+                deadline = time.monotonic() + 30
+                while not descriptor.exists() and process.poll() is None and time.monotonic() < deadline:
+                    time.sleep(.05)
+                self.assertTrue(descriptor.exists(), (Path(td) / 'daemon.log').read_text(errors='replace'))
+                process.send_signal(signal.SIGTERM)
+                self.assertEqual(process.wait(30), 0)
+                self.assertFalse(descriptor.exists())
+            finally:
+                if process.poll() is None:
+                    process.kill(); process.wait()
+
 
 class DaemonPortTests(unittest.TestCase):
     def test_reuse_address_is_disabled_only_on_windows(self):
