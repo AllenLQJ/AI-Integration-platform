@@ -51,6 +51,19 @@ class StreamEventExtractionTests(unittest.TestCase):
         plain_acts = [p for k, p in self.kinds(plain) if k == 'activity']
         self.assertTrue(all(a['kind'] == 'command' for a in plain_acts))
 
+    def test_command_output_is_stored_on_the_activity_event_only(self):
+        completed = {'type': 'item.completed', 'item': {
+            'id': 'cmd-9', 'type': 'command_execution', 'command': 'ls', 'exit_code': 0,
+            'aggregated_output': 'a\n' * 50000, 'stderr': 'warn'}}
+        events = self.kinds(completed)
+        tool = next(p for k, p in events if k == 'tool')
+        activity = next(p for k, p in events if k == 'activity')
+        self.assertIn('stdout_excerpt', activity['operation'])
+        self.assertEqual(tool['operation'].get('command_display'), 'ls')
+        self.assertEqual(tool['operation'].get('exit_code'), 0)
+        for field in ('stdout_excerpt', 'stderr_excerpt', 'truncated_fields'):
+            self.assertNotIn(field, tool['operation'])
+
     def test_claude_tool_use_extracts_path_before_log_redaction(self):
         data = {
             'type': 'assistant',

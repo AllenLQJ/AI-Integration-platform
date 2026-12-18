@@ -40,9 +40,9 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 - Call `record_activity` at each stage change, escalation and review verdict. What this replaces in `docs/plan.md`: `plan-code-review-workflow` §9.
 
 ### 4. Wait for Completion
-- Call `wait_for_task` (0–10 s server-side long poll) until the task reaches a terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, `delivery_unknown`) or pauses at `waiting_for_user`.
-- While waiting, pass `after_seq` back into `wait_for_task`, or read only the task state. Do not pull the full event stream into the controller context.
-- On `succeeded`, call `get_result` for the `answer`, `git diff`, `artifacts`, and `source_urls`. Read that short result; do not expand it from the event log. Reply-length rules: `plan-code-review-workflow` 分工铁律 4.
+- **Long tasks**: run `agent-hub wait <task_id>[,<task_id>...] --timeout <seconds>` in a background shell (`<python> -m agent_hub wait ...`). It blocks without consuming controller context and exits 0 when all are terminal, 3 when one needs the user, 2 on timeout.
+- **Short waits**: call `wait_for_task` (0–10 s server-side long poll) until the task reaches a terminal state (`succeeded`, `failed`, `timed_out`, `cancelled`, `interrupted`, `delivery_unknown`) or pauses at `waiting_for_user`. By default it returns only `state`, `next_seq`, `needs_user`, `intervention`, `event_count`, and `last_message`; pass `include_events=true` only when you need event detail. Do not pull the full event stream into the controller context.
+- On `succeeded`, call `get_result` for the `answer`, `artifacts`, and `source_urls`. `artifacts.diff_stat` lists changed files with added/removed line counts instead of the full diff; pass `include_diff=true` or run `git diff <baseline>` in `artifacts.workspace` only when you must read the text. Read that short result; do not expand it from the event log. Reply-length rules: `plan-code-review-workflow` 分工铁律 4.
 
 ### 5. Pin the SHA, Run Checks, Review
 Every review and check run targets one exact commit. Review materials and the empty-diff rule: `plan-code-review-workflow` §4.
@@ -96,7 +96,7 @@ Rules (clean up immediately after each merge, `merge_blocked`, check run passed,
 Before delivery, `git worktree list` and `git branch` should show no leftover `hub/` or `review/` entries for this work item.
 
 ## Gotchas
-- **Never tight-loop `get_task`**: use `wait_for_task` for blocking waits; `get_task` only for non-blocking snapshots across tasks.
+- **Never tight-loop `get_task`**: use `agent-hub wait` or `wait_for_task` for blocking waits; `get_task` only for non-blocking snapshots across tasks.
 - **Never retry `REMOTE_STATE_UNKNOWN` blindly**: call `reconcile_task` first.
 - **Never pass an unsupported mode**: check `list_agents` first (`codex` and `antigravity` use `read_only`, not `text_only`).
 - **Never review or check an unpinned commit**: materials and the one-SHA rule are `plan-code-review-workflow` §4.

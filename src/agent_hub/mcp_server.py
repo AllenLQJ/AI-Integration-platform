@@ -119,21 +119,68 @@ def get_events(task_id: str, after_seq: int = 0, limit: int = 50) -> dict:
     return invoke('get_events', locals())
 
 
+LAST_MESSAGE_CHARS = 500
+
+
+def compact_wait(snapshot):
+    """Drop event bodies from a wait page: state, cursor and the latest message only.
+
+    A Codex run stores ~100 KiB of tool/activity events; returning them on every
+    poll put all of it in the controller context. The dashboard keeps the detail.
+    """
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get('events'), list):
+        return snapshot
+    events = snapshot['events']
+    result = {k: v for k, v in snapshot.items() if k != 'events'}
+    result['event_count'] = len(events)
+    last = next((e for e in reversed(events) if isinstance(e, dict) and e.get('kind') == 'message'), None)
+    data = last.get('data') if isinstance(last, dict) else None
+    message = data.get('message') if isinstance(data, dict) else None
+    result['last_message'] = message[:LAST_MESSAGE_CHARS] if isinstance(message, str) else None
+    return result
+
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-async def wait_for_task(task_id: str, after_seq: StrictInt = 0, timeout_seconds: StrictFloat = 10) -> dict:
+async def wait_for_task(task_id: str, after_seq: StrictInt = 0, timeout_seconds: StrictFloat = 10,
+                        include_events: bool = False) -> dict:
     """等待终态、waiting_for_user 或单次超时（0–10 秒）；超时不取消任务。
 
-    用 next_seq 续接，has_more=true 时继续取事件；响应丢失按 seq 去重。
+    默认只返回 state/next_seq/needs_user/intervention、event_count 与 last_message，不含事件正文；
+    需要事件明细时传 include_events=true（或用 get_events）。用 next_seq 续接；响应丢失按 seq 去重。
+    长任务优先在后台 shell 运行 `agent-hub wait <task_id,...>`，等待期间不消耗上下文。
     终态后调用 get_result 获取回答。needs_user=true 时停止轮询并提示用户接管 Muse；
     用户确认处理完成后调用 resume_task，保留原任务，不能重复提交或调用 continue_task。
     """
-    return await asyncio.to_thread(invoke, 'wait_for_task', locals())
+    arguments = {'task_id': task_id, 'after_seq': after_seq, 'timeout_seconds': timeout_seconds}
+    snapshot = await asyncio.to_thread(invoke, 'wait_for_task', arguments)
+    return snapshot if include_events else compact_wait(snapshot)
+
+
+def compact_result(result):
+    """Replace artifacts.diff with a per-file diffstat; the full diff stays in the worktree.
+
+    edit_worktree diffs run to hundreds of KiB, and the controller merges with git
+    rather than reading them; include_diff=true restores the full text.
+    """
+    artifacts = result.get('artifacts') if isinstance(result, dict) else None
+    if not isinstance(artifacts, dict) or not isinstance(artifacts.get('diff'), str):
+        return result
+    from .workspaces import diff_stat
+    compact = {k: v for k, v in artifacts.items() if k != 'diff'}
+    compact['diff_stat'] = diff_stat(artifacts['diff'])
+    compact['diff_omitted'] = 'include_diff=true 返回完整 diff；或在 workspace 中 git diff <baseline>'
+    return dict(result, artifacts=compact)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-def get_result(task_id: str) -> dict:
-    """获取完成结果与差异；未完成返回 ready=false。"""
-    return invoke('get_result', locals())
+def get_result(task_id: str, include_diff: bool = False) -> dict:
+    """获取完成结果；未完成返回 ready=false。
+
+    默认用 artifacts.diff_stat（每个文件的增删行数与 diff 字节数）代替完整 diff，
+    需要全文时传 include_diff=true，或在 artifacts.workspace 中对 baseline 执行 git diff。
+    """
+    result = invoke('get_result', {'task_id': task_id})
+    return result if include_diff else compact_result(result)
 
 
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))

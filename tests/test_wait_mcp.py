@@ -61,11 +61,18 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(timeout['state'], 'running')
                         await session.call_tool('cancel_task', {'task_id': task['id']})
                         final = await session.call_tool('wait_for_task', dict(task_id=task['id'],
-                            after_seq=timeout['next_seq'], timeout_seconds=2))
+                            after_seq=timeout['next_seq'], timeout_seconds=2, include_events=True))
                         response = json.loads(final.content[0].text)
                         self.assertEqual(response['state'], 'cancelled')
                         self.assertEqual(response, service.call('wait_for_task', dict(task_id=task['id'],
                             after_seq=timeout['next_seq'], timeout_seconds=0)))
+                        # Default page: same cursor and state, no event bodies in the controller context.
+                        compact = json.loads((await session.call_tool('wait_for_task', dict(
+                            task_id=task['id'], after_seq=timeout['next_seq'], timeout_seconds=0))).content[0].text)
+                        self.assertNotIn('events', compact)
+                        self.assertEqual(compact['event_count'], len(response['events']))
+                        self.assertEqual({k: v for k, v in compact.items() if k not in {'event_count', 'last_message'}},
+                                         {k: v for k, v in response.items() if k != 'events'})
                         error = await session.call_tool('wait_for_task', {'task_id': 'missing'})
                         self.assertEqual(json.loads(error.content[0].text)['error']['code'], 'TASK_NOT_FOUND')
                         for bad in ({'timeout_seconds': True}, {'after_seq': True}):
@@ -76,6 +83,36 @@ class WaitMCPTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await asyncio.to_thread(server.shutdown)
                 server.server_close(); thread.join(2); service.close()
+
+
+class CompactWaitTests(unittest.TestCase):
+    def test_compact_keeps_cursor_and_latest_message_only(self):
+        from agent_hub.mcp_server import LAST_MESSAGE_CHARS, compact_wait
+        page = {'state': 'running', 'next_seq': 9, 'has_more': False, 'timed_out': True, 'events': [
+            {'seq': 7, 'kind': 'message', 'data': {'message': 'old'}},
+            {'seq': 8, 'kind': 'message', 'data': {'message': 'x' * 2000}},
+            {'seq': 9, 'kind': 'tool', 'data': {'name': 'exec', 'operation': {'stdout_excerpt': 'y' * 9000}}}]}
+        compact = compact_wait(page)
+        self.assertNotIn('events', compact)
+        self.assertEqual((compact['state'], compact['next_seq'], compact['event_count']), ('running', 9, 3))
+        self.assertEqual(compact['last_message'], 'x' * LAST_MESSAGE_CHARS)
+        self.assertIsNone(compact_wait(dict(page, events=[]))['last_message'])
+        error = {'error': {'code': 'TASK_NOT_FOUND'}}
+        self.assertEqual(compact_wait(error), error)
+
+
+    def test_compact_result_swaps_diff_for_diffstat(self):
+        from agent_hub.mcp_server import compact_result
+        diff = 'diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1 +1,2 @@\n-a\n+b\n+c\n'
+        result = {'ready': True, 'answer': 'done', 'artifacts': {'diff': diff, 'baseline': 'abc', 'workspace': '/w'}}
+        compact = compact_result(result)
+        self.assertNotIn('diff', compact['artifacts'])
+        self.assertEqual(compact['artifacts']['baseline'], 'abc')
+        self.assertEqual(compact['artifacts']['diff_stat']['files'], [{'path': 'x.py', 'added': 2, 'removed': 1}])
+        self.assertEqual(compact['answer'], 'done')
+        self.assertEqual(result['artifacts']['diff'], diff)
+        for untouched in ({'ready': False}, {'error': {'code': 'TASK_NOT_FOUND'}}, {'artifacts': {'logs': 'x'}}):
+            self.assertEqual(compact_result(untouched), untouched)
 
 
 if __name__ == '__main__':

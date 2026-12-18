@@ -138,5 +138,23 @@ class WorkspaceArtifactTests(unittest.TestCase):
         self.assertLess(len(artifacts.get("diff", "")), 40_000)
 
 
+class DiffStatTests(unittest.TestCase):
+    def test_tracked_new_deleted_and_untracked_excerpts(self):
+        from agent_hub.workspaces import diff_stat
+        diff = ('diff --git a/a.txt b/a.txt\nindex 1..2 100644\n--- a/a.txt\n+++ b/a.txt\n'
+                '@@ -1,3 +1,4 @@\n a\n-b\n+B\n c\n+--- /dev/null\n'
+                'diff --git a/n.txt b/n.txt\nnew file mode 100644\n--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1 @@\n+n\n'
+                'diff --git a/d.txt b/d.txt\ndeleted file mode 100644\n--- a/d.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n'
+                '\n--- /dev/null\n+++ u.txt\nl1\nl2\n'
+                '\n--- /dev/null\n+++ v.txt\nonly')
+        stat = diff_stat(diff)
+        self.assertEqual([(f['path'], f['added'], f['removed'], f.get('untracked', False)) for f in stat['files']], [
+            ('a.txt', 2, 1, False), ('n.txt', 1, 0, False), ('d.txt', 0, 2, False),
+            ('u.txt', 2, 0, True), ('v.txt', 1, 0, True)])
+        self.assertEqual((stat['added'], stat['removed']), (6, 3))
+        self.assertEqual(diff_stat('')['files'], [])
+        self.assertEqual(diff_stat(None)['diff_bytes'], 0)
+
+
 if __name__ == '__main__':
     unittest.main()
