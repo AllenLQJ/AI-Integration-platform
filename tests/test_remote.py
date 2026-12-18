@@ -81,6 +81,14 @@ class SshTests(unittest.TestCase):
         self.assertEqual(error.exception.code,'UNKNOWN_TASK')
         self.assertEqual(str(error.exception),'任务不存在')
 
+    def test_rpc_error_details_are_passed_through(self):
+        response = {'error': {'code': 'WORKSPACE_UNCERTAIN', 'message': 'q', 'details': {'quarantined_count': 2}}}
+        with patch('subprocess.run', return_value=subprocess.CompletedProcess(
+                [],1,json.dumps(response).encode('utf-8'),b'')):
+            with self.assertRaises(HubError) as error:
+                SshClient('host','/python','/data').call('submit_task',{})
+        self.assertEqual(error.exception.details, {'quarantined_count': 2})
+
     def test_nonzero_exit_cannot_be_returned_as_task_result(self):
         response = {'ready': True, 'state': 'failed', 'error': 'task failed'}
         with patch('subprocess.run', return_value=subprocess.CompletedProcess(
@@ -232,6 +240,22 @@ class RemoteTests(unittest.TestCase):
             with self.assertRaises(HubError) as error:
                 self.adapter.run(self.task,cancel,lambda *e:self.events.append(e))
         self.assertTrue(error.exception.details['remote_cancelled'])
+
+    def test_remote_terminal_timeout_is_not_cancelled_again(self):
+        with patch.object(self.adapter.client,'call',side_effect=[{'work_item_id':'w'},{'id':'original'},
+            {'ready':True,'state':'timed_out','remote_cancelled':True,'error':'deadline'}]) as call:
+            with self.assertRaises(HubError) as error:
+                self.adapter.run(self.task,threading.Event(),lambda *e:self.events.append(e))
+        self.assertEqual(error.exception.code,'TIMED_OUT')
+        self.assertTrue(error.exception.details['remote_cancelled'])
+        self.assertEqual([c.args[0] for c in call.call_args_list],['create_work_item','submit_task','get_result'])
+
+    def test_cancel_confirmation_survives_one_transient_rpc_failure(self):
+        with patch.object(self.adapter.client,'call',side_effect=[{'cancel_scope':'local_process_tree'},
+            HubError('REMOTE_UNAVAILABLE','blip'),{'ready':True,'state':'cancelled'}]):
+            result = self.adapter.cancel_remote('original')
+        self.assertTrue(result['remote_cancelled'])
+        self.assertNotIn('warning', result)
 
     def test_cloud_local_wait_only_does_not_claim_remote_stop(self):
         with patch.object(self.adapter.client,'call',side_effect=[{'cancel_scope':'remote_session'},

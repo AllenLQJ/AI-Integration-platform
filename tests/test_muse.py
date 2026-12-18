@@ -190,6 +190,15 @@ class MuseTest(unittest.TestCase):
             self.assertIn('SECOND', r2['answer'])
             self.assertGreater(r2['completion_evidence']['baseline'], 0)
 
+    def test_missing_token_file_is_auth_required_not_delivery_unknown(self):
+        # Nothing was sent, so this must not be reported as an uncertain delivery.
+        with FakeBridge() as bridge, tempfile.TemporaryDirectory() as tmp:
+            adapter = Muse(bridge.url, token_file=str(Path(tmp) / 'missing'), poll_interval=0.05)
+            with self.assertRaises(HubError) as ctx:
+                adapter.run({'id': 't_auth', 'prompt': 'hi', 'deadline': time.time() + 5, 'context': {}},
+                            threading.Event(), lambda *_: None)
+            self.assertEqual(ctx.exception.code, 'AUTH_REQUIRED')
+
     def test_uncertain_send_never_retries(self):
         with FakeBridge() as bridge:
             bridge.fail_next_send = True

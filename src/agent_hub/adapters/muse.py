@@ -224,6 +224,9 @@ class Muse:
         remaining = deadline - time.time()
         if remaining <= 0:
             raise HubError('TIMED_OUT', '任务期限到达', {'remote_cancelled': False, 'cancel_scope': self.cancel_scope})
+        # A missing/empty token fails before anything is sent: report AUTH_REQUIRED,
+        # not DELIVERY_UNKNOWN, so the caller can fix auth and safely resend.
+        self._bearer_token()
         try:
             status, payload = self._http_json(
                 'POST', '/api/muse/send', {'session_id': sid, 'message': message}, timeout=min(30.0, remaining)

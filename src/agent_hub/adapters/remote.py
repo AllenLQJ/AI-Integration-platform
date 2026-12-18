@@ -98,6 +98,7 @@ class Remote:
         # 代理的续接标识是目标 Hub 任务 ID，目标 Hub 再续接真正原生会话。
         event('session', {'session_id': rid})
         event('accepted', {'remote_task_id': rid, 'host': self.client.host})
+        terminal = None
         try:
             while True:
                 if cancel.is_set() or time.time() >= task['deadline']:
@@ -115,10 +116,14 @@ class Remote:
                     if state != 'succeeded':
                         details = {'remote_task': info, 'remote_cancelled': result.get('remote_cancelled', False),
                                    **passthrough}
-                        raise HubError({'cancelled': 'CANCELLED', 'timed_out': 'TIMED_OUT',
-                                        'delivery_unknown': 'DELIVERY_UNKNOWN', 'interrupted': 'REMOTE_STATE_UNKNOWN'}
-                                       .get(state, 'REMOTE_FAILED'), result.get('error', '目标机任务失败'),
-                                       details)
+                        # Raised outside the try: the remote task already ended, so
+                        # the local-cancel path must not cancel it again or overwrite
+                        # its remote_cancelled confirmation.
+                        terminal = HubError({'cancelled': 'CANCELLED', 'timed_out': 'TIMED_OUT',
+                                             'delivery_unknown': 'DELIVERY_UNKNOWN', 'interrupted': 'REMOTE_STATE_UNKNOWN'}
+                                            .get(state, 'REMOTE_FAILED'), result.get('error', '目标机任务失败'),
+                                            details)
+                        break
                     return {'answer': result.get('answer', ''), 'session_id': rid, 'remote_task': info,
                             'remote_artifacts': result.get('artifacts', {}),
                             'remote_permissions': result.get('permissions', {}), 'source_urls': result.get('source_urls', []),
@@ -134,17 +139,26 @@ class Remote:
                 raise HubError('REMOTE_STATE_UNKNOWN', '已派发，目标机不可达；保留任务 ID，未重发',
                                {'remote_task': binding, 'remote_cancelled': False}) from None
             raise
+        raise terminal
 
     def cancel_remote(self, rid, task=None):
         end = time.monotonic() + self.cancellation_timeout
         result = {'remote_cancelled': False, 'cancel_scope': self.cancel_scope,
                   'remote_task_id': rid, 'remote_task_terminal': False}
-        try:
-            def call(tool):
-                return self.client.call(tool, {'task_id': rid}, timeout=min(3, max(.1, end-time.monotonic())))
-            response = call('cancel_task')
-            while time.monotonic() < end:
+        def call(tool):
+            return self.client.call(tool, {'task_id': rid}, timeout=min(3, max(.1, end-time.monotonic())))
+        response = None
+        # One transient SSH/RPC failure must not abandon confirmation: retry each
+        # step until the cancellation deadline.
+        while time.monotonic() < end:
+            try:
+                if response is None:
+                    response = call('cancel_task')
+                    if not isinstance(response, dict):
+                        response = {}
                 state = call('get_result')
+                if not isinstance(state, dict):
+                    raise TypeError('get_result')
                 if state.get('ready') and state.get('state') in TERMINAL:
                     result.update(remote_task_terminal=True, remote_state=state['state'])
                     result.update(self._passthrough_ref_integrity(state, task))
@@ -154,8 +168,8 @@ class Remote:
                     if not result['remote_cancelled']:
                         result['warning'] = '目标 Hub 任务已终止，底层远端工作流停止仍未确认'
                     return result
-                time.sleep(.2)
-        except (HubError, ValueError, TypeError, AttributeError):
-            pass
+            except (HubError, ValueError, TypeError, AttributeError):
+                pass
+            time.sleep(.2)
         result['warning'] = '目标机取消未确认；请按原 remote_task_id 核对，未新建任务'
         return result
