@@ -600,7 +600,6 @@ class VerificationTests(unittest.TestCase):
 
     def test_registered_media_history_exceeds_file_budget(self):
         from PIL import Image
-        import json
         root = self.service.gateway.artifact_root; root.mkdir(exist_ok=True)
         path = root / 'archived.png'; Image.new('RGB', (2, 2), 'red').save(path)
         self.service.gateway.register('archived', [{'path': str(path), 'mime_type': 'image/png'}])
@@ -1516,7 +1515,6 @@ class NodeTransferTests(unittest.TestCase):
 
     def test_node_platform_validation_and_linux(self):
         from agent_hub.config import remote_node_declaration
-        from agent_hub.nodes import Nodes
         for value in (None, [], {}, 1, 'unknown'):
             with self.subTest(platform=value), self.assertRaises(HubError) as error:
                 self.sender.nodes.register('invalid-platform', value, 'other-host', {}, 'ssh')
@@ -1531,7 +1529,6 @@ class NodeTransferTests(unittest.TestCase):
         self.assertEqual(self.sender.nodes.get(self.sender.nodes.local_id)['platform'], 'linux')
 
     def test_receipt_schema_upgrade_preserves_history(self):
-        from agent_hub.nodes import Nodes
         import json
         self.receiver.close()
         with self.receiver.store.connection(write=True) as db:

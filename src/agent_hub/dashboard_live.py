@@ -13,7 +13,7 @@ import time
 from collections import Counter
 
 from .dashboard import _text
-from .models import DEFAULT_PER_AGENT_CONCURRENCY, TERMINAL
+from .models import DEFAULT_PER_AGENT_CONCURRENCY
 from .workspaces import run_safe_git, workspace_key
 
 ACTIVE = ('queued', 'running', 'cancelling', 'waiting_for_user')

@@ -1,6 +1,5 @@
 import os
 import stat
-import subprocess
 import tempfile
 import time
 import unittest
