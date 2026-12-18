@@ -54,7 +54,7 @@ class DashboardHTTP:
         self.cache_epoch = secrets.token_hex(12)
         self.live_diffs = {}
         self.live_outcomes = {}
-        self.code_version = self._code_version()
+        self.code_version = getattr(service, 'build', None) or self._code_version()
         from .dashboard_chains import SnapshotCache
         self.snapshots = SnapshotCache(self.data_version)
 
@@ -241,19 +241,13 @@ class DashboardHTTP:
 
     @staticmethod
     def _code_version():
-        """Commit the daemon is running from (source checkout), so a stale daemon is visible."""
-        from . import __version__
-        version = {'package': str(__version__)}
-        repo = Path(__file__).resolve().parents[2]
-        if (repo / '.git').exists():
-            try:
-                from .workspaces import run_safe_git
-                head = run_safe_git(repo, 'rev-parse', '--short', 'HEAD', timeout=5)
-                if head.returncode == 0 and re.fullmatch(r'[0-9a-f]{7,40}', head.stdout.strip()):
-                    version['commit'] = head.stdout.strip()
-            except Exception:
-                pass
-        return version
+        """Commit the source is at, so a stale daemon is visible (service.build when the daemon set it)."""
+        from .build_info import source_state
+        try:
+            return source_state()
+        except Exception:
+            from . import __version__
+            return {'package': str(__version__)}
 
     def _sign(self, payload):
         digest = hmac.new(self.session_key, payload.encode('ascii'), hashlib.sha256).digest()

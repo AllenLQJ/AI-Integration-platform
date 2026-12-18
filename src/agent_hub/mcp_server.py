@@ -12,6 +12,8 @@ from .models import HubError
 
 mcp = FastMCP('agent-hub')
 client = Client()
+# Code this MCP server loaded; set by run(). get_capabilities compares it with the checkout.
+MCP_BUILD = None
 
 
 def invoke(name, arguments):
@@ -222,9 +224,11 @@ def cancel_task(task_id: str, reason: str = '用户取消', controller_id: str |
 
 
 def run(connection=None):
-    global client
+    global client, MCP_BUILD
     if connection is not None:
         client = connection
+    from .build_info import capture
+    MCP_BUILD = capture()
     from .user_skills import ensure_user_skills_linked
 
     ensure_user_skills_linked()
@@ -233,8 +237,18 @@ def run(connection=None):
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_capabilities() -> dict:
-    """查询 HubGateway v1 能力、实际模型与验收证据，不发送模型任务。"""
-    return invoke('get_capabilities', {})
+    """查询 HubGateway v1 能力、实际模型与验收证据，不发送模型任务。
+
+    runtime 对比源码与正在运行的 daemon / 本 MCP 进程；runtime.stale 非空表示需要重启或重连。
+    """
+    result = invoke('get_capabilities', {})
+    if isinstance(result, dict) and 'error' not in result and isinstance(client, Client):
+        from .build_info import compare
+        try:
+            result['runtime'] = compare(daemon=result.get('service_build') or {}, mcp=MCP_BUILD)
+        except Exception as error:  # never fail the capability query over version reporting
+            result['runtime'] = {'error': type(error).__name__}
+    return result
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

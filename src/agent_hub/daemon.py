@@ -219,7 +219,8 @@ def make_server(service, token, port=0):
                     return self.respond(400, {'error': 'INVALID_ARGUMENT'})
             if not self.authorized(): return self.respond(401, {'error': 'UNAUTHORIZED'})
             if self.path != '/health': return self.respond(404, {'error': 'NOT_FOUND'})
-            return self.respond(200, {'ok': True, 'pid': os.getpid(), 'open_fds': _open_fds()})
+            return self.respond(200, {'ok': True, 'pid': os.getpid(), 'open_fds': _open_fds(),
+                                      'build': service.build})
         def do_POST(self):
             if dashboard.handle(self, 'POST'):
                 return
@@ -316,7 +317,11 @@ def run(root):
     descriptor = root / 'connection.json'
     token = secrets.token_urlsafe(32)
     try:
+        from . import build_info
+        build = build_info.capture()
+        build_info.preload_runtime_modules()
         service = Service(root, adapters(root), **scheduler_options(root))
+        service.build = build
         port = daemon_options(root)['port']
         try:
             server = make_server(service, token, port)

@@ -52,6 +52,18 @@ def open_dashboard(client, controller=None, history=False, print_url=False):
     return {'opened': True}
 
 
+def status(client):
+    """Executors plus, for a local daemon, which code it runs next to the checkout."""
+    from .client import Client
+    agents = client.call('list_agents', {'verbose': True})
+    if not isinstance(client, Client):
+        return agents
+    from .build_info import compare
+    health = client.request('/health')
+    # A daemon older than build reporting has no `build`: it cannot match the checkout.
+    return {'hub': compare(daemon=health.get('build') or {}), 'agents': agents}
+
+
 def main():
     parser = argparse.ArgumentParser(description='Local Agent Hub')
     parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait'])
@@ -214,7 +226,7 @@ def main():
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop() if args.command == 'stop' else
                       client.call(args.tool, arguments) if args.command == 'rpc' else
-                      client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else client.call('list_agents', {'verbose': True}))
+                      client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else status(client))
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
             raise SystemExit(1)

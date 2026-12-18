@@ -68,6 +68,8 @@ class Service:
     def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None):
         self.root = Path(data_dir)
         self.root.mkdir(parents=True, exist_ok=True)
+        # Set by the daemon at start-up (build_info.capture): the code this process loaded.
+        self.build = None
         from .config import ref_integrity_options, verification_options
         verification_config = verification_options(self.root)
         self.controller_ref_prefixes = ref_integrity_options(self.root)['controller_ref_prefixes']
@@ -248,7 +250,10 @@ class Service:
 
     # The handlers below run under Service.lock; each takes the raw arguments.
     def _tool_get_capabilities(self, arguments):
-        return self.gateway.capabilities(self.adapters)
+        result = self.gateway.capabilities(self.adapters)
+        if self.build is not None:
+            result['service_build'] = self.build
+        return result
 
     def _tool_get_artifact(self, arguments):
         if set(arguments) - {'artifact_id', 'target_host_id', 'target_node_id'}:
