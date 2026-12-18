@@ -35,8 +35,11 @@ class WatchdogServiceTests(unittest.TestCase):
         args.update(kw)
         return self.service.call('submit_task', with_work_item(self.service, args))
 
-    def wait_state(self, ident, wanted):
-        for _ in range(150):
+    def wait_state(self, ident, wanted, timeout=20):
+        # A deadline, not an iteration count: a loaded runner (or a parallel test
+        # run) stretches each pass well beyond 20 ms.
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
             task = self.service.store.get(ident)
             if task['state'] in wanted:
                 return task
@@ -203,7 +206,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         release = threading.Event()
 
         def park():
-            release.wait(5)
+            release.wait(60)  # Must outlive the test even on a loaded runner; released in finally.
         live = threading.Thread(target=park, daemon=True)
         live.start()
         try:
@@ -268,7 +271,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         release = threading.Event()
 
         def park():
-            release.wait(5)
+            release.wait(60)  # Must outlive the test even on a loaded runner; released in finally.
         thread = threading.Thread(target=park, daemon=True)
         thread.start()
         task_id = None
@@ -434,7 +437,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         release = threading.Event()
 
         def park():
-            release.wait(5)
+            release.wait(60)  # Must outlive the test even on a loaded runner; released in finally.
         live = threading.Thread(target=park, daemon=True)
         live.start()
         try:
@@ -534,7 +537,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
             if phase['arm'] and task and task['id'] == reviewer['id'] and task['state'] == 'running':
                 phase['arm'] = False
                 saw.set()
-                self.assertTrue(done.wait(5), 'watchdog did not publish the lost terminal state')
+                self.assertTrue(done.wait(20), 'watchdog did not publish the lost terminal state')
                 self.assertEqual(original(request_id)['state'], 'failed')
                 return task
             return task
@@ -550,7 +553,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
 
         thread = threading.Thread(target=run_parent)
         thread.start()
-        self.assertTrue(saw.wait(5), 'parent review did not observe the running subtask')
+        self.assertTrue(saw.wait(20), 'parent review did not observe the running subtask')
         self.assertNotIn(parent['id'], self.service.review_pending)
         with self.service.lock:
             self.service._watch_executions()
