@@ -65,7 +65,8 @@ def _positive_seconds(value, label):
 
 
 class Service:
-    def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None):
+    def __init__(self, data_dir, adapters, concurrency=DEFAULT_GLOBAL_CONCURRENCY, per_agent_concurrency=None,
+                 shared_read_only='safe'):
         self.root = Path(data_dir)
         self.root.mkdir(parents=True, exist_ok=True)
         # Set by the daemon at start-up (build_info.capture): the code this process loaded.
@@ -94,6 +95,7 @@ class Service:
         self.adapters = adapters
         self.concurrency = concurrency
         self.per_agent_concurrency = dict(per_agent_concurrency or {})
+        self.shared_read_only = shared_read_only
         self.lock = threading.RLock()
         self.active = {}
         self.execution_lost_grace = EXECUTION_LOST_GRACE_SECONDS
@@ -990,8 +992,33 @@ class Service:
     def _stall_threshold(self, task):
         return self.stall_warn_seconds.get(task.get('agent'), self.stall_warn_default)
 
+    def _shares_workspace(self, task):
+        """Whether this task may run alongside other readers of the same directory.
+
+        Readers never write the original directory: enforced read-only executors and
+        adapters that run read_only in a disposable copy. With shared_read_only=all,
+        prompt-only read-only tasks count as readers too.
+        """
+        if self.shared_read_only == 'off' or task.get('mode') not in {'read_only', 'text_only'}:
+            return False
+        if task.get('node_id'):
+            return False
+        if self.shared_read_only == 'all':
+            return True
+        policy = task.get('permissions') if isinstance(task.get('permissions'), dict) else self.permissions(task)
+        if policy.get('enforced') is True and policy.get('allows_write') is False:
+            return True
+        adapter = self.adapters.get(task.get('agent'))
+        inner = getattr(adapter, '_executor', None)
+        return task.get('mode') == 'read_only' and bool(
+            getattr(adapter, 'readonly_workspace_copy', False) or getattr(inner, 'readonly_workspace_copy', False))
+
     def _dispatch_tasks(self):
-        """Start queued tasks within global, per-agent and per-workspace limits."""
+        """Start queued tasks within global, per-agent and per-workspace limits.
+
+        A workspace is held exclusively, or shared by readers (_shares_workspace).
+        A writer waiting for readers to finish keeps new readers out, so it cannot starve.
+        """
         with self.lock:
             try:
                 self._watch_executions()
@@ -1007,7 +1034,9 @@ class Service:
                 return
             from collections import Counter
             used_agents = Counter(a['agent'] for a in self.active.values())
-            used_workspaces = {a['workspace'] for a in self.active.values()} | pending_isolation
+            exclusive = {a['workspace'] for a in self.active.values() if not a.get('shared')} | pending_isolation
+            readers = Counter(a['workspace'] for a in self.active.values() if a.get('shared'))
+            writer_waiting = set()
             queued = self.store.list({'queued'}) if len(self.active) < self.concurrency else []
             # Skip quarantine lookup when idle or concurrency is already full.
             quarantined = set()
@@ -1039,19 +1068,29 @@ class Service:
                             'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'}):
                         self._notify_review_parent(task)
                     continue
+                shared = self._shares_workspace(task)
+                if shared:
+                    blocked = workspace_id in exclusive or workspace_id in writer_waiting
+                else:
+                    blocked = workspace_id in exclusive or readers[workspace_id] > 0
+                    if blocked and workspace_id not in exclusive:
+                        writer_waiting.add(workspace_id)
                 if (used_agents[agent] >= self.per_agent_concurrency.get(agent, DEFAULT_PER_AGENT_CONCURRENCY)
-                        or workspace_id in used_workspaces):
+                        or blocked):
                     continue
                 cancel = threading.Event()
                 worker = threading.Thread(target=self.execute, args=(task, cancel), daemon=True)
                 launched_at = time.monotonic()
                 # Register active before state=running so a concurrent watch pass
                 # cannot treat a task as lost in the gap before the thread exists.
-                self.active[task['id']] = dict(agent=agent, workspace=workspace_id,
+                self.active[task['id']] = dict(agent=agent, workspace=workspace_id, shared=shared,
                                                cancel=cancel, thread=worker, launched_at=launched_at)
                 self._watch_launched[task['id']] = launched_at
                 used_agents[agent] += 1
-                used_workspaces.add(workspace_id)
+                if shared:
+                    readers[workspace_id] += 1
+                else:
+                    exclusive.add(workspace_id)
                 try:
                     self.store.update(task['id'], state='running')
                     worker.start()

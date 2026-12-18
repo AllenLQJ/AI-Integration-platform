@@ -26,7 +26,17 @@ def scheduler_options(root):
             not isinstance(per_agent, dict) or
             any(type(v) is not int or not 1 <= v <= 32 for v in per_agent.values())):
         raise HubError('INVALID_CONFIG', '并发额度必须为 1–32 的整数')
-    return {'concurrency': global_limit, 'per_agent_concurrency': per_agent}
+    shared = limits.get('shared_read_only', 'safe')
+    if shared not in SHARED_READ_ONLY:
+        raise HubError('INVALID_CONFIG', 'concurrency.shared_read_only 须为 safe、all 或 off')
+    return {'concurrency': global_limit, 'per_agent_concurrency': per_agent, 'shared_read_only': shared}
+
+
+# Which read-only tasks may run side by side in one directory:
+#   safe: those that cannot write the original directory (enforced read-only, or a disposable copy)
+#   all:  also read-only tasks held back by prompt only (e.g. Codex read_only without a sandbox)
+#   off:  every task holds its workspace exclusively
+SHARED_READ_ONLY = ('safe', 'all', 'off')
 
 
 def verification_options(root):

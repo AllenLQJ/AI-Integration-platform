@@ -61,7 +61,7 @@ Use Python 3.10 or later and run from the source directory:
 
 Configure `%USERPROFILE%\.agent-hub\config.json` using [config.example.json](config.example.json). Replace sample paths and proxy placeholders. A network proxy such as `127.0.0.1:PORT` is separate from Claude's CCR model router on port 3456. Do not put cookies or model keys in Hub configuration.
 
-The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"grokbot":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace always run serially. Apply changes by stopping the daemon when no tasks are in flight; the next call loads the new configuration.
+The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"grokbot":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace run serially, except read-only tasks that cannot write the original directory (enforced read-only such as Claude `read_only`/`text_only`, or Antigravity `read_only`, which runs in a disposable copy): those share it, and a waiting writer keeps new readers out. `concurrency.shared_read_only` sets this: `safe` (default), `all` (also prompt-only read-only, e.g. Codex `read_only` without a sandbox), or `off` (always serial). Apply changes with `python -m agent_hub restart`; the new daemon loads the new configuration.
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status

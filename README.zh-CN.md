@@ -57,7 +57,7 @@ uv pip install --python .venv/bin/python -e .
 
 在 `%USERPROFILE%\.agent-hub\config.json` 配置实际路径，参见 `config.example.json`。代理按实际环境填写，127.0.0.1:PORT 是网络代理，Claude 的 CCR 3456 保留在 Claude 自己的配置中。无需把 Cookie 或模型密钥写进 Hub 配置。
 
-调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"grokbot":1}}`。各额度允许 1–32 的整数。修改后在没有在途任务时停止后台，下次调用自动加载新配置。同一实际工作区始终串行。
+调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"grokbot":1}}`。各额度允许 1–32 的整数。修改后运行 `python -m agent_hub restart`，新后台加载新配置。同一实际工作区串行执行；例外是不会写原目录的只读任务（强制只读如 Claude `read_only`/`text_only`，或在一次性副本中运行的 Antigravity `read_only`）可以共享同一目录，且有写任务等待时不再放入新的只读任务。`concurrency.shared_read_only` 控制此行为：`safe`（默认）、`all`（仅靠提示词约束的只读也共享，如未开沙箱的 Codex `read_only`）、`off`（始终串行）。
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
