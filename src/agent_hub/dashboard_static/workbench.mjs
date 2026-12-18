@@ -98,9 +98,11 @@ async function load(url){
 }
 // Hidden tabs schedule nothing; each skipped poll runs as soon as the tab is visible again.
 const deferred=new Map();
+// Browser tests shrink every poll/backoff delay; pages never set this, so production runs at 1.
+const TIME_SCALE=(function(){const v=Number(globalThis.__HUB_TIME_SCALE__);return v>0&&v<1?v:1})();
 function later(key,fn,delay){
   if(document.visibilityState==="hidden"){deferred.set(key,fn);return -1}
-  return setTimeout(fn,delay);
+  return setTimeout(fn,delay*TIME_SCALE);
 }
 document.addEventListener("visibilitychange",function(){
   if(document.visibilityState==="hidden"||reloading)return;

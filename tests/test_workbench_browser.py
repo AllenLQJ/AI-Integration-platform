@@ -16,6 +16,9 @@ from agent_hub.models import HubError
 from agent_hub.service import Service
 
 
+TIME_SCALE = 0.1
+
+
 def chrome_path():
     candidates = [os.environ.get('AGENT_HUB_CHROME'),
                   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -161,9 +164,11 @@ class WorkbenchBrowserTests(unittest.TestCase):
         finally:
             self.gate.release.release(20)
             self.server.shutdown(); self.worker.join()
-            # 长轮询只在 service.stopping 置位后提前返回，因此先关闭服务，再等待请求线程，最后删除目录。
-            self.service.close()
+            # 长轮询只在 service.stopping 置位后提前返回：先置位释放长轮询，等请求线程全部结束，
+            # 再关闭服务与连接池，最后删除目录；否则仍在处理的请求会撞上已关闭的数据库。
+            self.service.stopping.set(); self.service.store.notify_change()
             self.server.server_close()
+            self.service.close()
             self.tmp.cleanup()
 
     def wait_until(self, check, message, timeout=30):
@@ -243,6 +248,10 @@ class WorkbenchBrowserTests(unittest.TestCase):
             self.assertTrue(self.chrome.send('Network.setCookie', dict(name=name, value=cookie, url=self.origin + '/work/',
                                                                        path='/work', httpOnly=True, sameSite='Strict'), session)['success'])
         grant()
+        # Real 1–30 s poll/backoff delays dominated the suite; the schedule itself is unchanged.
+        self.chrome.send('Page.enable', session=session)
+        self.chrome.send('Page.addScriptToEvaluateOnNewDocument',
+                         {'source': 'window.__HUB_TIME_SCALE__ = %s;' % TIME_SCALE}, session)
         self.chrome.send('Page.navigate', {'url': self.origin + '/work/' + ident}, session)
         return session, grant
 
@@ -284,7 +293,7 @@ class WorkbenchBrowserTests(unittest.TestCase):
             dom = self.wait_dom(session, lambda d: seq in d['sections'][ident]['events'], '快照故障期间事件通道未继续工作')
             self.assertEqual(dom['sections'][ident]['bodies'][-1]['data'], {'message': message})
             self.assertEqual((dom['connection'], dom['snapshot'], dom['events']), ('down', 'down', 'ok'))
-            time.sleep(3)
+            time.sleep(3 * TIME_SCALE + .3)
             dom = self.dom(session)
             self.assertEqual((dom['connection'], dom['snapshot']), ('down', 'down'))
             self.assertIn('状态快照通道中断', dom['connectionText'])
