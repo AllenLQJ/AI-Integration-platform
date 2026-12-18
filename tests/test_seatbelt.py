@@ -21,6 +21,7 @@ from agent_hub.seatbelt import (
 
 
 class SeatbeltProfileTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_edit_worktree_profile_contains_allows_denies_and_correct_order(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -86,6 +87,7 @@ class SeatbeltProfileTests(unittest.TestCase):
         self.assertIn(f'(subpath "{home}/.aws")', profile)
         self.assertIn(f'(subpath "{home}/.gnupg")', profile)
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_read_only_profile_denies_workspace_and_git_writes(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -164,6 +166,7 @@ class SeatbeltProfileTests(unittest.TestCase):
         wrapped = wrap_command(['agy', '-p', 'hi'], '(version 1)\n')
         self.assertEqual(wrapped, [SANDBOX_EXEC, '-p', '(version 1)\n', '--', 'agy', '-p', 'hi'])
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_task_tmpdir_path_creates_isolated_dir(self):
         with tempfile.TemporaryDirectory() as td:
             p1 = task_tmpdir_path('agent-hub-test', 'task-a', base_dir=td, create=True)
@@ -172,6 +175,7 @@ class SeatbeltProfileTests(unittest.TestCase):
             self.assertTrue(p2.is_dir())
             self.assertNotEqual(p1, p2)
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_sensitive_dir_symlinks_deny_both_original_and_realpath_and_private_aliases(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -221,6 +225,7 @@ class SeatbeltProfileTests(unittest.TestCase):
             self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
             self.assertTrue((victim / 'keep.txt').is_file())
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_create_and_cleanup_task_tmpdir_exclusive_and_symlink_safe(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()

@@ -136,12 +136,13 @@ class SshTests(unittest.TestCase):
 class RemoteTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
+        # Registered first, so it runs after cleanups such as service.close (LIFO).
+        self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.adapter = Remote('fixture','/python','/data','worker','/workspace','read_only')
         self.task = dict(id='task',prompt='reply',deadline=time.time()+15,log_dir=str(self.root))
         self.events = []
 
-    def tearDown(self): self.temp.cleanup()
 
     def test_fresh_remote_submission_binds_target_work_item_and_replay_reuses_it(self):
         class Worker:

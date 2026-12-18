@@ -1,8 +1,11 @@
+import atexit
 import logging
 import os
 import re
 import stat
 import subprocess
+import tempfile
+import threading
 from pathlib import Path
 from .models import DEFAULT_WORKSPACE_ISOLATION, WORKSPACE_ISOLATIONS, HubError
 
@@ -36,12 +39,76 @@ _STDERR_LIMIT = 64 * 1024
 _DIFF_READ_TIMEOUT = 30
 
 
+# Line-ending settings are the only user/system git config Hub carries over. Git for
+# Windows sets core.autocrlf=true system-wide by default; ignoring it made every normal
+# Windows checkout (CRLF on disk, LF in the index) look dirty to Hub.
+_EOL_CONFIG = {'core.autocrlf': frozenset({'true', 'false', 'input'}),
+               'core.eol': frozenset({'lf', 'crlf', 'native'})}
+_eol_lock = threading.Lock()
+_eol_global = []
+
+
+def _read_user_eol_config():
+    """Effective system+global values of the allowlisted line-ending keys (global wins).
+
+    `git config --get` only reads files; no hooks, filters or helpers run. It is run
+    outside any repository so a workspace's local config is not consulted here.
+    """
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('GIT_')}
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    values = {}
+    for key, allowed in _EOL_CONFIG.items():
+        for scope in ('--system', '--global'):
+            try:
+                result = subprocess.run(['git', 'config', scope, '--get', key], capture_output=True,
+                                        encoding='utf-8', errors='replace', timeout=10,
+                                        cwd=tempfile.gettempdir(), env=env)
+            except (OSError, subprocess.SubprocessError):
+                continue
+            value = result.stdout.strip().lower() if result.returncode == 0 else ''
+            if value in allowed:
+                values[key] = value
+    return values
+
+
+def _remove_quietly(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _eol_global_config():
+    """Path of a Hub-written global config holding only the user's line-ending keys.
+
+    Global scope keeps a workspace's own local config in charge, as with plain git.
+    Falls back to os.devnull when nothing is set or the file cannot be written.
+    """
+    with _eol_lock:
+        if _eol_global:
+            return _eol_global[0]
+        path = os.devnull
+        values = _read_user_eol_config()
+        if values:
+            try:
+                fd, name = tempfile.mkstemp(prefix='agent-hub-git-eol-', suffix='.gitconfig')
+                with os.fdopen(fd, 'w', encoding='utf-8') as handle:
+                    handle.write('[core]\n' + ''.join(
+                        f'\t{key.split(".", 1)[1]} = {value}\n' for key, value in sorted(values.items())))
+                path = name
+                atexit.register(_remove_quietly, name)
+            except OSError:
+                path = os.devnull
+        _eol_global.append(path)
+        return path
+
+
 def safe_git_env(base_env=None, ceiling=None):
     """Build an isolated environment for Hub git invocations outside the sandbox."""
     source = os.environ if base_env is None else base_env
     env = {k: v for k, v in source.items() if not k.upper().startswith('GIT_')}
     env['GIT_CONFIG_NOSYSTEM'] = '1'
-    env['GIT_CONFIG_GLOBAL'] = os.devnull
+    env['GIT_CONFIG_GLOBAL'] = _eol_global_config()
     env['GIT_TERMINAL_PROMPT'] = '0'
     if ceiling is not None:
         env['GIT_CEILING_DIRECTORIES'] = str(ceiling)

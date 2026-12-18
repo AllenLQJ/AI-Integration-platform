@@ -58,6 +58,7 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(self.adapter.capabilities,
                          ['read_only', 'edit_worktree', 'delegate'])
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_read_only_wraps_with_seatbelt_when_available(self):
         with self._valid_agy_home() as home, \
                 mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
@@ -85,6 +86,7 @@ class AntigravityTests(unittest.TestCase):
         self.assertIn('已知限制', policy['scope_note'])
         self.assertIn('不信任执行器自述', policy['scope_note'])
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_edit_worktree_wraps_with_seatbelt_when_available(self):
         with self._valid_agy_home() as home, \
                 mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
@@ -134,6 +136,7 @@ class AntigravityTests(unittest.TestCase):
         self.assertNotIn('conversation_summaries', profile)
         self.assertNotIn('bin/agentapi', profile)
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_agy_runtime_allows_use_lexical_paths_not_symlink_targets(self):
         with self._valid_agy_home() as home, \
                 mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
@@ -159,6 +162,7 @@ class AntigravityTests(unittest.TestCase):
             allow_at = profile.index(f'(subpath "{root}/brain")')
             self.assertLess(deny_at, allow_at)
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_agy_state_dir_symlink_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -171,6 +175,7 @@ class AntigravityTests(unittest.TestCase):
             (cli / 'brain').symlink_to(outside)
             self.assertIn('symlink', self._assert_run_blocked(home))
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_agy_summary_symlink_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -183,6 +188,7 @@ class AntigravityTests(unittest.TestCase):
             (cli / 'jetbox_summaries_proto.pb').symlink_to(secret)
             self.assertIn('symlink', self._assert_run_blocked(home))
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_agy_summary_hardlink_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -195,6 +201,7 @@ class AntigravityTests(unittest.TestCase):
             os.link(secret, cli / 'jetbox_summaries_proto.pb')
             self.assertIn('hard link', self._assert_run_blocked(home))
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_agy_state_realpath_escape_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -206,6 +213,7 @@ class AntigravityTests(unittest.TestCase):
             (home / '.gemini').symlink_to(outside)
             self.assertIn('realpath', self._assert_run_blocked(home))
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_preexisting_hardlink_inside_brain_fails_closed(self):
         with tempfile.TemporaryDirectory() as td:
             base = Path(td)
@@ -279,6 +287,7 @@ class AntigravityTests(unittest.TestCase):
         self.assertFalse(policy['enforced'])
         self.assertFalse(policy['os_sandbox'])
 
+    @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_run_sets_per_task_tmpdir_in_env_and_profile(self):
         captured = {}
 

@@ -1,5 +1,6 @@
 import os
 import stat
+import subprocess
 import tempfile
 import time
 import unittest
@@ -369,7 +370,13 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             self.assertNotIn('GIT_EXTERNAL_DIFF', env)
             self.assertNotIn('GIT_CONFIG_PARAMETERS', env)
             self.assertEqual(env['GIT_CONFIG_NOSYSTEM'], '1')
-            self.assertEqual(env['GIT_CONFIG_GLOBAL'], os.devnull)
+            # Global config is either devnull or Hub's own file with line-ending keys only.
+            global_config = env['GIT_CONFIG_GLOBAL']
+            if global_config != os.devnull:
+                text = Path(global_config).read_text(encoding='utf-8')
+                keys = {line.split('=')[0].strip() for line in text.splitlines()[1:] if line.strip()}
+                self.assertEqual(text.splitlines()[0], '[core]')
+                self.assertLessEqual(keys, {'autocrlf', 'eol'})
             self.assertEqual(env['GIT_TERMINAL_PROMPT'], '0')
 
             ws = Workspaces(self.root / 'data')
@@ -745,6 +752,47 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             self.assertTrue(payload.get('merge_blocked'))
             self.assertEqual(payload.get('ref_integrity', {}).get('status'), 'changed')
             self.assertEqual(payload.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
+
+class EolConfigTests(unittest.TestCase):
+    def setUp(self):
+        from agent_hub import workspaces
+        self.workspaces = workspaces
+        self.addCleanup(workspaces._eol_global.clear)
+        workspaces._eol_global.clear()
+
+    def test_only_allowlisted_line_ending_values_are_written(self):
+        with patch.object(self.workspaces, '_read_user_eol_config',
+                          return_value={'core.autocrlf': 'true', 'core.eol': 'crlf'}):
+            path = self.workspaces._eol_global_config()
+        self.addCleanup(self.workspaces._remove_quietly, path)
+        self.assertEqual(Path(path).read_text(encoding='utf-8'), '[core]\n\tautocrlf = true\n\teol = crlf\n')
+        self.assertEqual(self.workspaces.safe_git_env()['GIT_CONFIG_GLOBAL'], path)
+
+    def test_nothing_set_keeps_devnull(self):
+        with patch.object(self.workspaces, '_read_user_eol_config', return_value={}):
+            self.assertEqual(self.workspaces._eol_global_config(), os.devnull)
+
+    def test_reader_rejects_values_outside_the_allowlist(self):
+        def fake_run(argv, **kwargs):
+            value = {'core.autocrlf': 'true; rm -rf /', 'core.eol': 'LF'}[argv[-1]]
+            return subprocess.CompletedProcess(argv, 0, stdout=value + '\n', stderr='')
+        with patch.object(self.workspaces.subprocess, 'run', side_effect=fake_run):
+            self.assertEqual(self.workspaces._read_user_eol_config(), {'core.eol': 'lf'})
+
+    def test_windows_autocrlf_checkout_is_clean_to_hub(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / 'repo'; repo.mkdir()
+            run = lambda *a: subprocess.run(['git', '-c', 'core.autocrlf=true', *a], cwd=repo, check=True,
+                                            capture_output=True)
+            run('init', '-q'); run('config', 'user.email', 't@e'); run('config', 'user.name', 't')
+            (repo / 'a.txt').write_bytes(b'one\r\ntwo\r\n')
+            run('add', 'a.txt'); run('commit', '-qm', 'init')
+            with patch.object(self.workspaces, '_read_user_eol_config', return_value={'core.autocrlf': 'true'}):
+                ws = self.workspaces.Workspaces(Path(td) / 'data')
+                prepared = ws.prepare(dict(id='e' * 32, cwd=str(repo), mode='edit_worktree'))
+            self.addCleanup(self.workspaces._remove_quietly, self.workspaces._eol_global[0])
+            self.assertTrue(Path(prepared['workspace']).is_dir())
 
 
 if __name__ == '__main__':
