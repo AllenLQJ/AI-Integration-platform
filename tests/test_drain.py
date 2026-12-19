@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -10,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from agent_hub.client import Client
-from agent_hub.daemon import make_server
+from agent_hub.daemon import DRAIN_POLL_SECONDS, make_server
 from agent_hub.models import HubError
 from agent_hub.service import Service
 from hub_fixtures import with_work_item
@@ -121,6 +122,35 @@ class DrainTests(unittest.TestCase):
         self.assertTrue(wait_for(lambda: self.state(queued) == 'running', 15))
         self.assertEqual(self.state(running), 'running')
 
+    def test_stop_during_drain_is_not_reported_as_drain_timeout(self):
+        running = self.submit('running', self.root / 'a')
+        self.assertTrue(wait_for(lambda: self.state(running) == 'running'))
+        self.post('/shutdown', {'drain': True, 'timeout_seconds': 60})
+        # A plain stop overtaking the drain: run() logs that stop, the drain must stay quiet.
+        with self.assertNoLogs('agent_hub.daemon', level='WARNING'):
+            self.service.stopping.set()
+            time.sleep(4 * DRAIN_POLL_SECONDS)
+        self.assertTrue(self.health()['draining'])
+
+    def test_health_does_not_wait_for_the_scheduler_lock(self):
+        running = self.submit('running', self.root / 'a')
+        self.assertTrue(wait_for(lambda: self.state(running) == 'running'))
+        held, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def hold():
+            with self.service.lock:
+                held.set()
+                release.wait(5)
+        threading.Thread(target=hold, daemon=True).start()
+        self.assertTrue(held.wait(5))
+        started = time.monotonic()
+        health = self.health()
+        elapsed = time.monotonic() - started
+        release.set()
+        self.assertLess(elapsed, 2, 'health queued behind Service.lock')
+        self.assertEqual(health['running'], 1)
+
     def test_bad_drain_request_is_rejected(self):
         with self.assertRaises(urllib.error.HTTPError) as error:
             self.post('/shutdown', {'drain': 'yes'})
@@ -192,6 +222,11 @@ class ClientRestartTests(unittest.TestCase):
             self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
             self.assertTrue(json.loads(stopped.stdout)['stopped'])
             self.assertIsNone(client._connection_pid())
+            log = (root / 'daemon.log').read_text(encoding='utf-8')
+            stamp = r'^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} INFO agent_hub\.daemon: '
+            self.assertEqual(len(re.findall(stamp + '已启动 pid=%d commit=' % second['pid'], log, re.M)), 1, log)
+            self.assertEqual(len(re.findall(stamp + '开始停止：排空完成', log, re.M)), 2, log)
+            self.assertEqual(len(re.findall(stamp + '已停止 pid=', log, re.M)), 2, log)
 
 
 if __name__ == '__main__':

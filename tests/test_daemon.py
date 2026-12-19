@@ -110,6 +110,7 @@ class DaemonTests(unittest.TestCase):
                 process.send_signal(signal.SIGTERM)
                 self.assertEqual(process.wait(30), 0)
                 self.assertFalse(descriptor.exists())
+                self.assertIn('INFO agent_hub.daemon: 开始停止：SIGTERM', (Path(td) / 'daemon.log').read_text(encoding='utf-8'))
             finally:
                 if process.poll() is None:
                     process.kill(); process.wait()

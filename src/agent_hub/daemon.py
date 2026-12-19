@@ -21,6 +21,22 @@ MAX_HTTP_THREADS = int(os.environ.get('AGENT_HUB_MAX_HTTP_THREADS', '64'))
 REQUEST_DRAIN_SECONDS = 15
 DRAIN_DEFAULT_SECONDS = 3600
 DRAIN_POLL_SECONDS = .5
+_log = logging.getLogger(__name__)
+
+
+def configure_logging(stream):
+    """Timestamped daemon.log: agent_hub records from INFO (start, stop, drain), others from WARNING."""
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(name)s: %(message)s'))
+    logging.getLogger().addHandler(handler)
+    logging.getLogger('agent_hub').setLevel(logging.INFO)
+
+
+def request_stop(server, reason):
+    """Shut the server down off the calling thread; run() logs the first reason given."""
+    if server.stop_reason is None:
+        server.stop_reason = reason
+    threading.Thread(target=server.shutdown, daemon=True).start()
 
 
 def start_drain(server, service, timeout):
@@ -35,22 +51,22 @@ def start_drain(server, service, timeout):
         if service.draining.is_set():
             return dict(draining=True, already=True, **service.busy())
         service.draining.set()
-    logging.getLogger(__name__).info('开始排空：不再派发新任务，等待在途任务结束后退出')
+    _log.info('开始排空：不再派发新任务，等待在途任务结束后退出（最长 %ss），在途 %s', timeout, service.busy())
 
     def wait_then_stop():
         deadline = time.monotonic() + timeout
-        while True:
+        while not service.stopping.is_set():  # a plain stop overtook the drain; run() logs it
             busy = service.busy()
             if not any(busy.values()):
-                server.shutdown()
+                request_stop(server, '排空完成')
                 return
-            if time.monotonic() >= deadline or service.stopping.is_set():
-                break
+            if time.monotonic() >= deadline:
+                with _drain_lock:
+                    service.draining.clear()
+                service.scheduler_wakeup.set()
+                _log.warning('排空超时，仍有在途工作 %s；已恢复派发，未停止服务', busy)
+                return
             time.sleep(DRAIN_POLL_SECONDS)
-        with _drain_lock:
-            service.draining.clear()
-        service.scheduler_wakeup.set()
-        logging.getLogger(__name__).warning('排空超时，仍有在途工作 %s；已恢复派发，未停止服务', busy)
     threading.Thread(target=wait_then_stop, name='agent-hub-drain', daemon=True).start()
     return dict(draining=True, already=False, timeout_seconds=timeout, **service.busy())
 
@@ -60,6 +76,7 @@ _drain_lock = threading.Lock()
 
 class HubHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
+    stop_reason = None  # set by request_stop()
 
     def __init__(self, address, handler, dashboard):
         self.dashboard = dashboard
@@ -121,7 +138,7 @@ class HubHTTPServer(ThreadingHTTPServer):
             # A request still running would reopen the database after Service.close()
             # (and recreate files in a data directory being removed).
             if not self.wait_for_requests(REQUEST_DRAIN_SECONDS):
-                logging.getLogger(__name__).warning('仍有请求未结束，按超时继续关闭')
+                _log.warning('仍有请求未结束，按超时继续关闭')
         finally:
             self.dashboard.close()
 
@@ -298,7 +315,7 @@ def make_server(service, token, port=0):
                 if drain:
                     return self.respond(200, dict(start_drain(self.server, service, timeout), ok=True))
                 self.respond(200, {'ok': True})
-                threading.Thread(target=self.server.shutdown, daemon=True).start()
+                request_stop(self.server, '停止请求（/shutdown）')
                 return
             if self.path != '/rpc': return self.respond(404, {'error': 'NOT_FOUND'})
             try:
@@ -312,7 +329,7 @@ def make_server(service, token, port=0):
             except (ValueError, TypeError, KeyError):
                 self.respond(400, {'error': {'code': 'INVALID_ARGUMENT', 'message': '请求格式不正确'}})
             except Exception:
-                logging.getLogger(__name__).exception('RPC 内部错误')
+                _log.exception('RPC 内部错误')
                 self.respond(500, {'error': {'code': 'INTERNAL_ERROR', 'message': '服务内部错误'}})
     return HubHTTPServer(('127.0.0.1', port), Handler, dashboard)
 
@@ -340,7 +357,7 @@ def raise_nofile_limit(target=4096):
         if soft != resource.RLIM_INFINITY and soft < desired:
             resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
     except (OSError, ValueError) as exc:
-        logging.getLogger(__name__).warning('提升 RLIMIT_NOFILE 失败: %s', exc)
+        _log.warning('提升 RLIMIT_NOFILE 失败: %s', exc)
 
 
 def stop_on_sigterm(server):
@@ -354,7 +371,7 @@ def stop_on_sigterm(server):
     if threading.current_thread() is not threading.main_thread():
         return
     def stop(signum, frame):
-        threading.Thread(target=server.shutdown, daemon=True).start()
+        request_stop(server, 'SIGTERM')
     signal.signal(signal.SIGTERM, stop)
 
 
@@ -363,10 +380,13 @@ def run(root):
     root = Path(root)
     private_dir(root)
     try: lock = InstanceLock(root)
-    except HubError: return
+    except HubError:
+        _log.info('另一个 daemon 已持有实例锁，pid=%s 退出', os.getpid())
+        return
     service = server = None
     descriptor = root / 'connection.json'
     token = secrets.token_urlsafe(32)
+    failure = None
     try:
         from . import build_info
         build = build_info.capture()
@@ -380,7 +400,7 @@ def run(root):
             if not port:
                 raise
             # A fixed port keeps embedded dashboards reachable across restarts; never fail to start over it.
-            logging.getLogger(__name__).warning('daemon.port=%s 不可用（%s），改用随机端口', port, error)
+            _log.warning('daemon.port=%s 不可用（%s），改用随机端口', port, error)
             server = make_server(service, token)
         temporary = root / 'connection.tmp'
         temporary.write_text(json.dumps({'url': 'http://127.0.0.1:' + str(server.server_port),
@@ -388,8 +408,15 @@ def run(root):
         if os.name != 'nt': temporary.chmod(0o600)
         temporary.replace(descriptor)
         stop_on_sigterm(server)
+        _log.info('已启动 pid=%s commit=%s src_digest=%s dirty=%s port=%s', os.getpid(), build.get('commit'),
+                  build.get('src_digest'), build.get('dirty'), server.server_port)
         server.serve_forever()
+    except BaseException as error:
+        failure = '异常 ' + type(error).__name__  # the traceback follows when it propagates
+        raise
     finally:
+        reason = failure or (server and server.stop_reason) or '服务循环意外结束'
+        _log.info('开始停止：%s，在途 %s', reason, service.busy() if service else {})
         if service:
             # Long polls return once stopping is set, so server_close() need not wait them out.
             service.stopping.set(); service.store.notify_change()
@@ -397,6 +424,7 @@ def run(root):
         if service: service.close()
         if descriptor.exists(): descriptor.unlink()
         lock.close()
+        _log.info('已停止 pid=%s', os.getpid())
 
 
 def render_workbench(item):

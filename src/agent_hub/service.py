@@ -886,9 +886,11 @@ class Service:
             self.scheduler_wakeup.wait(self._scheduler_delay())
 
     def busy(self):
-        """Runners and verification/review workers still in flight (what a drain waits for)."""
-        with self.lock:
-            return {'running': len(self.active), 'verifying': len(self.verification_active)}
+        """Runners and verification/review workers still in flight (what a drain waits for).
+
+        Lock-free (len() of a dict is atomic) so /health never queues behind dispatch or a submit.
+        """
+        return {'running': len(self.active), 'verifying': len(self.verification_active)}
 
     def _dispatch_verification(self):
         """Start verification/review/rework workers; discovery failures back off without blocking execution."""

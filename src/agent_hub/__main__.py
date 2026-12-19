@@ -175,7 +175,8 @@ def main():
         private_dir(root)
         log = (root / 'daemon.log').open('a', encoding='utf-8', buffering=1)
         sys.stdout = sys.stderr = log
-        from .daemon import run
+        from .daemon import configure_logging, run
+        configure_logging(log)
         run(root)
     elif args.command == 'mcp':
         from .mcp_server import run
