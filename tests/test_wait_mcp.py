@@ -119,6 +119,43 @@ if __name__ == '__main__':
     unittest.main()
 
 
+class CompactDetailTests(unittest.TestCase):
+    def event(self, seq, event_kind, **data):
+        return {'seq': seq, 'kind': event_kind, 'data': data, 'timestamp': 0}
+
+    def test_work_item_counts_tool_and_activity_events_instead_of_returning_them(self):
+        from agent_hub.mcp_server import WORK_ITEM_MESSAGE_CHARS, compact_work_item
+        events = [self.event(1, 'state', state='running'),
+                  self.event(2, 'tool', name='command_execution', operation={'command_display': 'x' * 4000}),
+                  self.event(3, 'activity', kind='command', stdout_excerpt='y' * 16000),
+                  self.event(4, 'activity', kind='command'),
+                  self.event(5, 'message', message='z' * (WORK_ITEM_MESSAGE_CHARS + 50))]
+        item = {'root_task_id': 'r', 'attempts': [{'task_id': 'r', 'state': 'succeeded', 'events': events},
+                                                  {'task_id': 's', 'state': 'queued', 'events': []}]}
+        compact = compact_work_item(item)
+        first = compact['attempts'][0]
+        self.assertEqual([e['seq'] for e in first['events']], [1, 5])
+        self.assertEqual(first['events_omitted'], {'tool': 1, 'activity': 2})
+        self.assertEqual(len(first['events'][1]['data']['message']), WORK_ITEM_MESSAGE_CHARS)
+        self.assertTrue(first['events'][1]['data']['message_truncated'])
+        self.assertNotIn('events_omitted', compact['attempts'][1])
+        self.assertIn('include_events', compact['events_hint'])
+        self.assertEqual(item['attempts'][0]['events'], events)  # the input is not mutated
+        error = {'error': {'code': 'NOT_FOUND'}}
+        self.assertEqual(compact_work_item(error), error)
+
+    def test_event_page_stops_at_the_byte_budget_and_resumes_from_its_cursor(self):
+        from agent_hub.mcp_server import budget_events
+        events = [self.event(seq, 'activity', stdout_excerpt='o' * 1000) for seq in range(10, 20)]
+        page = {'events': events, 'next_seq': 19}
+        cut = budget_events(page, budget=3500)
+        self.assertEqual([e['seq'] for e in cut['events']], [10, 11, 12])
+        self.assertEqual((cut['next_seq'], cut['has_more'], cut['truncated_by_size']), (12, True, True))
+        self.assertIs(budget_events(page, budget=10 ** 6), page)
+        # A single event over budget still moves the cursor.
+        self.assertEqual([e['seq'] for e in budget_events(page, budget=10)['events']], [10])
+
+
 class ThreadedToolTests(unittest.TestCase):
     def test_blocking_tools_run_concurrently_off_the_event_loop(self):
         # FastMCP runs a plain `def` tool inline on the event loop; parallel calls queued

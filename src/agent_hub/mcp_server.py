@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import json
 import os
 import sys
 import threading
@@ -132,10 +133,34 @@ def get_task(task_id: str) -> dict:
     return invoke('get_task', locals())
 
 
+# One get_events page: at most this many bytes of event JSON (tool output alone reached ~280 KB).
+EVENTS_PAGE_BYTES = 32 * 1024
+
+
+def budget_events(page, budget=EVENTS_PAGE_BYTES):
+    """Cut an event page at `budget` bytes; next_seq resumes after the last event kept.
+
+    The first event is always kept so the cursor advances.
+    """
+    events = page.get('events') if isinstance(page, dict) else None
+    if not isinstance(events, list):
+        return page
+    kept, used = [], 0
+    for event in events:
+        size = len(json.dumps(event, ensure_ascii=False).encode('utf-8'))
+        if kept and used + size > budget:
+            break
+        kept.append(event)
+        used += size
+    if len(kept) == len(events):
+        return page
+    return dict(page, events=kept, next_seq=kept[-1]['seq'], has_more=True, truncated_by_size=True)
+
+
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 def get_events(task_id: str, after_seq: int = 0, limit: int = 50) -> dict:
-    """按游标读取任务事件，上限 200 条。"""
-    return invoke('get_events', locals())
+    """按游标读取任务事件：每页最多 200 条且约 32KB；超出时 truncated_by_size=true，用 next_seq 续读。"""
+    return budget_events(invoke('get_events', locals()))
 
 
 LAST_MESSAGE_CHARS = 500
@@ -273,10 +298,54 @@ def verify_task(request_id: str, task_id: str, controller_id: str | None = None,
     return invoke('verify_task', locals())
 
 
+DETAIL_EVENT_KINDS = frozenset({'tool', 'activity'})
+WORK_ITEM_MESSAGE_CHARS = 1000
+
+
+def compact_work_item(item):
+    """Keep each attempt's state, message and progress events; count tool/activity events instead.
+
+    An attempt carries its newest 20 events, mostly tool calls and their output: one
+    get_work_item reached ~140 KB. The dashboard and get_events keep the detail.
+    """
+    if not isinstance(item, dict) or not isinstance(item.get('attempts'), list):
+        return item
+    attempts, omitted_any = [], False
+    for attempt in item['attempts']:
+        events = attempt.get('events') if isinstance(attempt, dict) else None
+        if not isinstance(events, list):
+            attempts.append(attempt)
+            continue
+        kept, omitted = [], {}
+        for event in events:
+            kind = event.get('kind') if isinstance(event, dict) else None
+            if kind in DETAIL_EVENT_KINDS:
+                omitted[kind] = omitted.get(kind, 0) + 1
+                continue
+            data = event.get('data') if isinstance(event, dict) else None
+            message = data.get('message') if isinstance(data, dict) else None
+            if kind == 'message' and isinstance(message, str) and len(message) > WORK_ITEM_MESSAGE_CHARS:
+                event = dict(event, data=dict(data, message=message[:WORK_ITEM_MESSAGE_CHARS], message_truncated=True))
+            kept.append(event)
+        compact = dict(attempt, events=kept)
+        if omitted:
+            compact['events_omitted'] = omitted
+            omitted_any = True
+        attempts.append(compact)
+    result = dict(item, attempts=attempts)
+    if omitted_any:
+        result['events_hint'] = 'include_events=true 返回工具与活动事件；或用 get_events 分页读取'
+    return result
+
+
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
-def get_work_item(task_id: str) -> dict:
-    """读取根任务及所有尝试、验收历史、产物和待处理动作。"""
-    return invoke('get_work_item', locals())
+def get_work_item(task_id: str, include_events: bool = False) -> dict:
+    """读取根任务及所有尝试、验收历史、产物和待处理动作。
+
+    默认不含工具调用与活动事件正文（只给条数 events_omitted），消息截到 1000 字；需要时传 include_events=true。
+    """
+    item = invoke('get_work_item', {'task_id': task_id})
+    return item if include_events else compact_work_item(item)
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
