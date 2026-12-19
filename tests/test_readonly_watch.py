@@ -1,0 +1,93 @@
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from agent_hub.service import Service
+from hub_fixtures import git, with_work_item
+
+
+class Writer:
+    """A read-only executor that writes anyway, the way an unsandboxed Codex could."""
+    capabilities = ['read_only']
+    remote_cancel = True
+
+    def __init__(self, policy=None):
+        self.policy = policy or {'enforced_by': 'none', 'enforced': False, 'allows_write': True}
+        self.write = None
+
+    def diagnose(self):
+        return {'available': True}
+
+    def permission_policy(self, mode):
+        return dict(self.policy)
+
+    def run(self, task, cancel, event):
+        if self.write:
+            for name, text in self.write.items():
+                (Path(task['cwd']) / name).write_text(text)
+        return {'answer': 'read'}
+
+
+class ReadonlyWatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name) / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-q')
+        (self.repo / 'tracked.txt').write_text('v1\n')
+        (self.repo / 'dirty.txt').write_text('v1\n')
+        git(self.repo, 'add', '-A')
+        git(self.repo, '-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-qm', 'init')
+        (self.repo / 'dirty.txt').write_text('local edit\n')  # the user's uncommitted work
+        self.writer = Writer()
+        self.service = Service(Path(self.tmp.name) / 'data', {'writer': self.writer})
+        self.addCleanup(self.service.close)
+
+    def run_task(self, request_id):
+        task = self.service.call('submit_task', with_work_item(self.service, dict(
+            request_id=request_id, agent='writer', prompt='look', cwd=str(self.repo), mode='read_only')))
+        deadline = time.monotonic() + 10
+        while self.service.store.get(task['id'])['state'] not in {'succeeded', 'failed'}:
+            self.assertLess(time.monotonic(), deadline, 'task did not finish')
+            time.sleep(.02)
+        return task['id'], self.service.call('get_result', {'task_id': task['id']})
+
+    def test_writes_during_a_read_only_run_are_reported(self):
+        time.sleep(.01)  # let a rewrite of dirty.txt get a later mtime
+        self.writer.write = {'tracked.txt': 'changed\n', 'dirty.txt': 'overwritten\n', 'new.txt': 'x\n'}
+        ident, result = self.run_task('writes')
+        changes = result['workspace_modified']
+        self.assertEqual(changes['paths'], ['dirty.txt', 'new.txt', 'tracked.txt'])
+        self.assertNotIn('head', changes)
+        events = self.service.store.events(ident, 0, 200)['events']
+        self.assertTrue(any(e['kind'] == 'system' and 'workspace_modified' in e['data'] for e in events))
+
+    def test_a_clean_read_only_run_reports_nothing(self):
+        _, result = self.run_task('clean')
+        self.assertNotIn('workspace_modified', result)
+
+    def test_enforced_read_only_is_not_snapshotted(self):
+        self.writer.policy = {'enforced_by': 'sandbox', 'enforced': True, 'allows_write': False}
+        with patch('agent_hub.workspace_integrity.readonly_state') as state:
+            _, result = self.run_task('enforced')
+        state.assert_not_called()
+        self.assertNotIn('workspace_modified', result)
+
+    def test_a_directory_outside_git_is_skipped(self):
+        plain = Path(self.tmp.name) / 'plain'
+        plain.mkdir()
+        self.writer.write = {'out.txt': 'x\n'}
+        task = self.service.call('submit_task', with_work_item(self.service, dict(
+            request_id='plain', agent='writer', prompt='look', cwd=str(plain), mode='read_only')))
+        deadline = time.monotonic() + 10
+        while self.service.store.get(task['id'])['state'] != 'succeeded':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.02)
+        self.assertNotIn('workspace_modified', self.service.call('get_result', {'task_id': task['id']}))
+
+
+if __name__ == '__main__':
+    unittest.main()

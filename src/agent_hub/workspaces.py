@@ -465,6 +465,61 @@ def snapshot_refs(cwd):
     return refs
 
 
+READONLY_STATUS_LIMIT = 500
+
+
+def readonly_state(cwd):
+    """What a read-only run must leave as it was, or None outside a git work tree.
+
+    HEAD, branch refs and every `git status` entry with the size and mtime of its path,
+    so a further write to a file that was already modified is noticed too. Ignored
+    files are not covered.
+    """
+    try:
+        status = git(cwd, 'status', '--porcelain=v1', '-z', '--untracked-files=normal')
+        head = run_safe_git(cwd, 'rev-parse', '--verify', '-q', 'HEAD', timeout=30).stdout.strip() or None
+        refs = snapshot_refs(cwd)
+    except (HubError, OSError, subprocess.SubprocessError):
+        return None
+    files, tokens = {}, iter(status.split('\0'))
+    truncated = False
+    for token in tokens:
+        if len(token) < 4:
+            continue
+        code, name = token[:2], token[3:]
+        if code[0] in 'RC':
+            next(tokens, None)  # the rename/copy source follows as its own entry
+        if len(files) >= READONLY_STATUS_LIMIT:
+            truncated = True
+            break
+        try:
+            info = os.lstat(os.path.join(cwd, name))
+            files[name] = (code, info.st_size, info.st_mtime_ns)
+        except OSError:
+            files[name] = (code, None, None)
+    return {'head': head, 'refs': refs, 'files': files, 'truncated': truncated}
+
+
+def readonly_changes(before, after, limit=50):
+    """Differences between two readonly_state() snapshots; empty when nothing changed."""
+    report = {}
+    paths = sorted(p for p in before['files'].keys() | after['files'].keys()
+                   if before['files'].get(p) != after['files'].get(p))
+    if paths:
+        report['paths'] = paths[:limit]
+        if len(paths) > limit:
+            report['path_count'] = len(paths)
+    if before['head'] != after['head']:
+        report['head'] = {'before': before['head'], 'after': after['head']}
+    refs = sorted(r for r in before['refs'].keys() | after['refs'].keys()
+                  if before['refs'].get(r) != after['refs'].get(r))
+    if refs:
+        report['refs'] = refs[:limit]
+    if report and (before['truncated'] or after['truncated']):
+        report['status_truncated'] = True
+    return report
+
+
 def compare_ref_snapshots(before, after, allowed_refs=()):
     """Return unexpected added/deleted/moved refs between two snapshots."""
     allowed = set(allowed_refs)

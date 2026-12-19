@@ -946,6 +946,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     def _execute_task(self, task, cancel):
         ident = task['id']
         executor_started = False
+        readonly_before = None
         deadline = time.time() + task['timeout_seconds']
         timed_out = threading.Event()
         task['deadline'] = deadline
@@ -1014,6 +1015,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 timer.start()
             if cancel.is_set():
                 raise HubError('CANCELLED', '任务已取消')
+            readonly_before = self._readonly_watch(task)
             executor_started = True
             result = self.adapters[task['agent']].run(task, cancel, event)
             if cli:
@@ -1058,6 +1060,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 timer.join(1)
         if not executor_started and state in {'cancelled', 'timed_out'}:
             result.update(cancel_scope='not_started', remote_cancelled=False)
+        if readonly_before is not None:
+            try:
+                self._readonly_report(task, readonly_before, result)
+            except Exception:
+                logging.getLogger(__name__).exception('只读任务目录核对失败：%s', ident)
         return state, result, timed_out
 
     def _finish_execution(self, task, state, result, timed_out):

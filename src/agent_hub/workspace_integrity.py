@@ -9,11 +9,37 @@ import subprocess
 from .models import DEFAULT_WORKSPACE_ISOLATION, HubError
 from . import quarantine
 from .store import WORKER_HELD_STATES
-from .workspaces import (commit_reachable_from_branches, is_fast_forward,
+from .workspaces import (commit_reachable_from_branches, is_fast_forward, readonly_changes, readonly_state,
                          task_isolation, workspace_key)
 
 
 class WorkspaceIntegrityMixin:
+    def _readonly_watch(self, task):
+        """Snapshot the directory before a read-only run that nothing enforces, else None.
+
+        Codex without a sandbox keeps read_only by prompt alone, and Antigravity's
+        disposable copy does not stop writes by absolute path. Nothing is undone; the
+        controller learns from result.workspace_modified that the directory changed.
+        """
+        if task.get('mode') not in {'read_only', 'delegate'} or task.get('node_id'):
+            return None
+        policy = self.permissions(task)
+        if policy.get('enforced') is True and policy.get('allows_write') is False:
+            return None
+        if getattr(self.adapters.get(task.get('agent')), 'cancel_scope', None) == 'remote_hub_task':
+            return None  # runs on another machine; its cwd is not this one's
+        return readonly_state(task['cwd'])
+
+    def _readonly_report(self, task, before, result):
+        """Record in the result, and as an event, what changed during a watched read-only run."""
+        after = readonly_state(task['cwd'])
+        changes = readonly_changes(before, after) if after is not None else {}
+        if changes:
+            changes['note'] = '只读任务运行期间目录发生变化；可能来自本任务，也可能来自同时运行的其他任务或用户。未自动回滚'
+            result['workspace_modified'] = changes
+            self.store.event(task['id'], 'system', {'message': '只读任务运行期间工作目录发生变化',
+                                                     'workspace_modified': changes})
+
     def _resolved_task_isolation(self, task):
         # Only submit() solidifies adapter.isolation; a legacy record without the key is worktree.
         return task.get('workspace_isolation', DEFAULT_WORKSPACE_ISOLATION)
