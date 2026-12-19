@@ -127,6 +127,35 @@ class GatewayTests(unittest.TestCase):
             restored.artifact(metadata['artifact_id'])
         self.assertEqual(error.exception.code, 'ARTIFACT_NOT_FOUND')
 
+    def test_host_id_survives_restarts(self):
+        # macOS made uuid.getnode() up per process, so every daemon start got a new host_id.
+        import os, subprocess, sys
+        src = str(Path(__file__).resolve().parents[1] / 'src')
+        probe = ('import sys; from pathlib import Path; from agent_hub import gateway; '
+                 'print(gateway.machine_identity() or gateway._stored_identity(Path(sys.argv[1])))')
+        env = dict(os.environ, PYTHONPATH=os.pathsep.join(filter(None, [src, os.environ.get('PYTHONPATH')])))
+        runs = [subprocess.run([sys.executable, '-c', probe, str(self.service.root)], env=env,
+                               capture_output=True, text=True, timeout=60) for _ in range(2)]
+        for run in runs:
+            self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(runs[0].stdout, runs[1].stdout)
+        self.assertTrue(runs[0].stdout.strip())
+
+    def test_host_id_falls_back_to_a_stored_identity(self):
+        from unittest.mock import patch
+        from agent_hub import gateway
+        gateway.machine_identity.cache_clear()
+        self.addCleanup(gateway.machine_identity.cache_clear)
+        with patch.object(gateway.uuid, 'getnode', return_value=1 << 40), patch.object(gateway.sys, 'platform', 'linux'):
+            self.assertIsNone(gateway.machine_identity())
+            first = gateway.Gateway(self.service.root, self.service.store).host_id
+            again = gateway.Gateway(self.service.root, self.service.store).host_id
+            other = self.service.root / 'other-data-dir'
+            other.mkdir()
+            elsewhere = gateway.Gateway(other, self.service.store).host_id
+        self.assertEqual(first, again)
+        self.assertNotEqual(first, elsewhere)
+
     def test_no_escape_or_invalid_image(self):
         path = self.image()
         outside = self.root / 'outside.png'

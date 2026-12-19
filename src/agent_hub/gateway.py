@@ -1,8 +1,11 @@
 """HubGateway v1：保守能力声明与服务端授权产物登记。"""
+import functools
 import hashlib
 import json
 import mimetypes
+import os
 import platform
+import sys
 import uuid
 from pathlib import Path
 from . import __version__
@@ -15,6 +18,47 @@ KINDS = {'text.review', 'image.generate', 'image.edit', 'video.generate',
          'image.review', 'video.frames.review', 'video.full.review'}
 
 
+@functools.lru_cache(maxsize=1)
+def machine_identity():
+    """A per-machine value that survives restarts, or None.
+
+    uuid.getnode() is the hardware address on Linux and Windows. On macOS Python makes
+    one up per process (multicast bit set), which changed host_id on every daemon
+    start; the hardware UUID (gethostuuid, the IOPlatformUUID) stands in there.
+    """
+    node = uuid.getnode()
+    if not node >> 40 & 1:
+        return str(node)
+    if sys.platform == 'darwin':
+        try:
+            import ctypes
+            buffer = ctypes.create_string_buffer(16)
+            wait = (ctypes.c_long * 2)(1, 0)
+            if ctypes.CDLL(None).gethostuuid(buffer, wait) == 0:
+                return str(uuid.UUID(bytes=buffer.raw))
+        except (OSError, AttributeError, ValueError):
+            pass
+    return None
+
+
+def _stored_identity(root):
+    """Fallback when the machine has no stable identity: one random value kept in the data directory."""
+    path = root / 'host_identity'
+    try:
+        value = path.read_text(encoding='ascii').strip()
+        if value:
+            return value
+    except OSError:
+        pass
+    value = uuid.uuid4().hex
+    temporary = path.with_suffix('.tmp')
+    temporary.write_text(value, encoding='ascii')
+    if os.name != 'nt':
+        temporary.chmod(0o600)
+    temporary.replace(path)
+    return value
+
+
 class Gateway:
     def __init__(self, root, store):
         self.store = store
@@ -22,8 +66,9 @@ class Gateway:
         self.artifact_root = self.root / 'media-artifacts'
         config = self.root / 'config.json'
         self.config = json.loads(config.read_text(encoding='utf-8')) if config.exists() else {}
-        # 同主机各数据目录使用同一标识；不将机器名称直接暴露给客户端。
-        self.host_id = 'host-' + hashlib.sha256((platform.node() + ':' + str(uuid.getnode())).encode()).hexdigest()[:32]
+        # 同主机各数据目录使用同一标识，重启不变；不将机器名称直接暴露给客户端。
+        identity = machine_identity() or _stored_identity(self.root)
+        self.host_id = 'host-' + hashlib.sha256((platform.node() + ':' + identity).encode()).hexdigest()[:32]
         with store.connection(write=True) as db:
             db.execute('CREATE TABLE IF NOT EXISTS media_artifacts '
                        '(id TEXT PRIMARY KEY, task_id TEXT NOT NULL, data TEXT NOT NULL)')
