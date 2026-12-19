@@ -124,16 +124,33 @@ class ProcessTests(unittest.TestCase):
             rc, _, _, _ = run_process([sys.executable, '-c', code, str(child_file)], td,
                     environment(), threading.Event(), time.time()+10, td, lambda *a: None)
             pid = int(child_file.read_text())
+            # The kill is asynchronous: Windows tears a job down after Close() returns, and
+            # on Linux a killed orphan is a zombie until init reaps it. Wait, then judge.
             if os.name == 'nt':
                 import ctypes
-                handle = ctypes.windll.kernel32.OpenProcess(0x1000, False, pid)
+                kernel32 = ctypes.windll.kernel32
+                handle = kernel32.OpenProcess(0x00100000 | 0x1000, False, pid)  # SYNCHRONIZE | QUERY_LIMITED
                 if handle:
-                    status = ctypes.c_ulong()
-                    ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(status))
-                    ctypes.windll.kernel32.CloseHandle(handle)
-                    self.assertNotEqual(status.value, 259)
+                    try:
+                        self.assertEqual(kernel32.WaitForSingleObject(handle, 10000), 0, 'child still running')
+                    finally:
+                        kernel32.CloseHandle(handle)
             else:
-                with self.assertRaises(ProcessLookupError): os.kill(pid, 0)
+                deadline = time.monotonic() + 10
+                while not _process_gone(pid) and time.monotonic() < deadline:
+                    time.sleep(.05)
+                self.assertTrue(_process_gone(pid), 'child still running')
+
+
+def _process_gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    try:  # Linux: a killed child that init has not reaped yet is a zombie
+        return Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()[0] == 'Z'
+    except (OSError, IndexError):
+        return False
 
 
 class ProcessOutputTests(unittest.TestCase):
