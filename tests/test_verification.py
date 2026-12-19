@@ -284,8 +284,12 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(child['parent_id'], ident)
         task = self.service.store.get(child['id'])
         self.assertNotIn('resume_session', task)
-        self.assertIn('original_goal', task['prompt'])
-        self.assertIn('missing.txt', task['prompt'])
+        prompt = task['prompt']
+        for section in ('## 原始目标', '## 验收标准', '## 上一轮结果', '## 未通过的验收项', '## 上一轮回答'):
+            self.assertIn(section, prompt)
+        self.assertIn('missing.txt', prompt)
+        self.assertIn('用户本轮指令：\nfix', prompt)
+        self.assertNotIn('"kind": "tool"', prompt)  # raw executor events stay out of the handoff
         self.assertEqual(child, self.service.call('switch_executor', args))
 
     def test_switch_to_edit_does_not_reuse_original_workspace(self):
@@ -311,7 +315,7 @@ class VerificationTests(unittest.TestCase):
         for a in item['attempts'][1:]:
             task = self.service.store.get(a['task_id'])
             self.assertEqual(task['resume_session'], 'fake-session')
-            self.assertNotIn('original_goal', task['prompt'])
+            self.assertNotIn('执行器交接摘要', task['prompt'])
         events = self.service.store.events(item['current_task_id'], limit=200)['events']
         self.assertTrue(any('上限' in str(e['data']) for e in events))
 

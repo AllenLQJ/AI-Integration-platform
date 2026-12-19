@@ -661,11 +661,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                                {'quarantined_tasks': [quarantine.summary(parent)], 'hint': quarantine.CLEAR_HINT})
             root = self.store.get(item['root_task_id'])
             current = next(a for a in item['attempts'] if a['task_id'] == task_id)
-            summary = dict(original_goal=root['prompt'][:2000], criteria=parent.get('acceptance'),
-                           failures=[c for c in current['verification'].get('checks', []) if c['outcome'] != 'pass'],
-                           artifacts=current['artifacts'], recent_events=current['events'])
-            from .verification import safe
-            handoff = '执行器交接摘要（这是新的原生会话）：\n' + json.dumps(safe(self.store.safe(summary)), ensure_ascii=False)[:16000]
+            handoff = self._handoff_summary(root, parent, current)
             workspace_metadata = {}
             if mode != 'edit_worktree' or parent['mode'] == 'edit_worktree':
                 workspace_metadata = {
@@ -687,6 +683,44 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             return child
         return self.verification.request(request_id, dict(tool='switch_executor', task_id=task_id,
                                          agent=agent, mode=mode, prompt=prompt), apply)
+
+    def _handoff_summary(self, root, parent, current):
+        """What a new executor needs from a terminal attempt, as sections with their own limits.
+
+        Goal, acceptance, the outcome, failed checks, the previous answer, changed files and
+        the last message. Raw tool events are left out: they filled most of the old 16 000
+        character JSON dump, whose cut could land mid-structure and drop the answer.
+        """
+        from .verification import safe
+        from .workspaces import diff_stat
+        clean = lambda value: safe(self.store.safe(value))
+        result = self.store.read_result(parent) or {}
+        outcome = '执行器 %s（%s），状态 %s' % (parent['agent'], parent['mode'], parent['state'])
+        if result.get('error_code') or result.get('error'):
+            outcome += '，错误 %s：%s' % (result.get('error_code') or '-', str(result.get('error') or '')[:300])
+        failed = [c for c in current['verification'].get('checks', []) if c.get('outcome') != 'pass'][:10]
+        artifacts = result.get('artifacts') if isinstance(result.get('artifacts'), dict) else {}
+        changed = diff_stat(artifacts.get('diff'))['files'][:50]
+        message = next((e['data'].get('message') for e in reversed(current.get('events') or [])
+                        if e.get('kind') == 'message' and isinstance(e.get('data'), dict)), None)
+        answer = str(result.get('answer') or '')
+        if isinstance(message, str) and message.strip() and message.strip() in answer:
+            message = None  # usually the answer itself
+        workspace = parent.get('workspace') if parent['mode'] == 'edit_worktree' else None
+        sections = [
+            ('原始目标', root['prompt'][:2000]),
+            ('验收标准', json.dumps(clean(parent['acceptance']), ensure_ascii=False)[:2000] if parent.get('acceptance') else ''),
+            ('上一轮结果', outcome),
+            ('未通过的验收项', '\n'.join('- %s：%s %s' % (c.get('criterion_id'), c.get('outcome'), str(c.get('reason') or '')[:300])
+                                     for c in failed)),
+            ('上一轮回答', answer[:4000]),
+            ('上一轮改动的文件', '\n'.join('- %s (+%s -%s)%s' % (f['path'], f.get('added', 0), f.get('removed', 0),
+                                                         ' 未跟踪' if f.get('untracked') else '') for f in changed)),
+            ('上一轮最后一条消息', str(message or '')[:1000]),
+            ('上一轮工作区', '%s（基线 %s）' % (workspace, parent.get('baseline')) if workspace else ''),
+        ]
+        body = '\n\n'.join('## %s\n%s' % (title, clean(text)) for title, text in sections if text)
+        return '执行器交接摘要（这是新的原生会话，上一轮的会话记忆不会带过来）：\n\n' + body
 
     @staticmethod
     def auto_rework_ready(task, summary):
