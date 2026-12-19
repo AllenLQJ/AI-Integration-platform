@@ -360,19 +360,37 @@ def raise_nofile_limit(target=4096):
         _log.warning('提升 RLIMIT_NOFILE 失败: %s', exc)
 
 
-def stop_on_sigterm(server):
-    """End the daemon on SIGTERM the way /shutdown does.
+STOP_SIGNALS = ('SIGTERM', 'SIGHUP', 'SIGINT')
 
-    Python's default SIGTERM action exits without running `finally`: executor
-    process trees (each in its own session) keep running unsupervised and
-    connection.json is left behind. Signal handlers can only be installed from
-    the main thread; shutdown() must run off the serve_forever() thread.
+
+def stop_on_signals(server):
+    """End the daemon on SIGTERM, SIGHUP or SIGINT the way /shutdown does.
+
+    The default actions exit without running `finally` (SIGINT raises mid-request):
+    executor process trees (each in its own session) keep running unsupervised,
+    connection.json is left behind and daemon.log says nothing about why. Signal
+    handlers can only be installed from the main thread; shutdown() must run off the
+    serve_forever() thread. Only SIGKILL still ends the daemon without a stop record.
     """
     if threading.current_thread() is not threading.main_thread():
         return
     def stop(signum, frame):
-        request_stop(server, 'SIGTERM')
-    signal.signal(signal.SIGTERM, stop)
+        request_stop(server, signal.Signals(signum).name)
+    for name in STOP_SIGNALS:
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), stop)
+
+
+def report_unclean_exit(descriptor):
+    """A clean stop removes connection.json; finding one means the last daemon was killed."""
+    try:
+        previous = json.loads(descriptor.read_text(encoding='utf-8'))
+        started = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(descriptor.stat().st_mtime))
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError):
+        previous, started = {}, '?'
+    _log.warning('上一个 daemon pid=%s（%s 启动）没有正常停止：被 SIGKILL、崩溃或断电', previous.get('pid'), started)
 
 
 def run(root):
@@ -387,6 +405,7 @@ def run(root):
     descriptor = root / 'connection.json'
     token = secrets.token_urlsafe(32)
     failure = None
+    report_unclean_exit(descriptor)
     try:
         from . import build_info
         build = build_info.capture()
@@ -407,7 +426,7 @@ def run(root):
                                           'token': token, 'pid': os.getpid()}), encoding='utf-8')
         if os.name != 'nt': temporary.chmod(0o600)
         temporary.replace(descriptor)
-        stop_on_sigterm(server)
+        stop_on_signals(server)
         _log.info('已启动 pid=%s commit=%s src_digest=%s dirty=%s port=%s', os.getpid(), build.get('commit'),
                   build.get('src_digest'), build.get('dirty'), server.server_port)
         server.serve_forever()

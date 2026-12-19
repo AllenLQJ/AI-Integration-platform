@@ -177,6 +177,8 @@ def main():
         sys.stdout = sys.stderr = log
         from .daemon import configure_logging, run
         configure_logging(log)
+        import faulthandler
+        faulthandler.enable(log)  # native crashes (e.g. in sqlite3) still leave a traceback
         run(root)
     elif args.command == 'mcp':
         from .mcp_server import run

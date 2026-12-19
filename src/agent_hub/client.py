@@ -9,6 +9,19 @@ from pathlib import Path
 from .config import data_dir, private_dir
 from .models import TERMINAL, HubError
 
+# Variables that belong to the agent session which happened to start the daemon. The
+# daemon outlives that session: it must not keep the session's tokens, and hosts such
+# as Orca treat any process holding a session's spawn token as that session still alive.
+# Executors never see these either way (processes.environment() is an allowlist).
+SESSION_ENV_PREFIXES = ('CLAUDE', 'ORCA_', 'CODEX_', 'ANTIGRAVITY_')
+SESSION_ENV_NAMES = frozenset({'AI_AGENT'})
+
+
+def daemon_environment(environ=None):
+    environ = os.environ if environ is None else environ
+    return {key: value for key, value in environ.items()
+            if key.upper() not in SESSION_ENV_NAMES and not key.upper().startswith(SESSION_ENV_PREFIXES)}
+
 
 class Client:
     def __init__(self, root=None):
@@ -55,7 +68,7 @@ class Client:
             log = (self.root / 'daemon.log').open('ab')
             try:
                 process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                           start_new_session=True, close_fds=True)
+                                           env=daemon_environment(), start_new_session=True, close_fds=True)
                 # Retain the handle while this frontend lives; daemon itself outlives it.
                 self._process = process
             finally: log.close()
