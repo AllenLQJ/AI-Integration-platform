@@ -8,7 +8,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from agent_hub.models import HubError
-from agent_hub.service import DIAGNOSTICS_LIMIT, Service
+from agent_hub.scheduler import DIAGNOSTICS_LIMIT
+from agent_hub.service import Service
 from agent_hub.store import WORKER_HELD_STATES
 from agent_hub.workspaces import workspace_key
 from hub_fixtures import Fake, PausedServiceTestCase, with_work_item
@@ -324,7 +325,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
     def test_diagnostics_are_redacted_and_bounded(self):
         current = threading.current_thread()
         blob = 'password=supersecret\n' * 400
-        with patch('agent_hub.service.traceback.format_stack', return_value=[blob]):
+        with patch('agent_hub.scheduler.traceback.format_stack', return_value=[blob]):
             text = self.service._thread_diagnostics(current)
         self.assertNotIn('supersecret', text)
         self.assertIn('[REDACTED]', text)
@@ -367,7 +368,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
                 raise RuntimeError('injected scan failure')
             return original(states)
 
-        with self.assertLogs('agent_hub.service', level='ERROR') as logs:
+        with self.assertLogs('agent_hub.scheduler', level='ERROR') as logs:
             with patch.object(self.service.store, 'list', flaky):
                 self.service._dispatch_tasks()
         self.assertTrue(any('暂停派发' in line for line in logs.output))
@@ -715,7 +716,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
             return original_update(task_id, **fields)
 
         with patch.object(self.service.store, 'update', update):
-            with self.assertLogs('agent_hub.service', level='ERROR') as first:
+            with self.assertLogs('agent_hub.scheduler', level='ERROR') as first:
                 self.service._dispatch_tasks()
             self.assertEqual(len(first.output), 1)
             self.assertNotIn(lost['id'], self.service.active)
@@ -744,7 +745,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         current = threading.current_thread()
         outer = 'OUTER-FRAME\n' * 2000
         inner = 'INNER-NECESSARY\n'
-        with patch('agent_hub.service.traceback.format_stack', return_value=[outer, inner]):
+        with patch('agent_hub.scheduler.traceback.format_stack', return_value=[outer, inner]):
             text = self.service._thread_diagnostics(current)
         self.assertLessEqual(len(text.encode('utf-8')), DIAGNOSTICS_LIMIT)
         self.assertIn('INNER-NECESSARY', text)
@@ -752,7 +753,7 @@ class WatchdogInjectionTests(PausedServiceTestCase):
         blob = '栈' * 4000
         self.assertGreater(len(blob.encode('utf-8')), DIAGNOSTICS_LIMIT)
         self.assertNotEqual(DIAGNOSTICS_LIMIT % 3, 0)
-        with patch('agent_hub.service.traceback.format_stack', return_value=[blob]):
+        with patch('agent_hub.scheduler.traceback.format_stack', return_value=[blob]):
             clipped = self.service._thread_diagnostics(current)
         raw = clipped.encode('utf-8')
         self.assertLessEqual(len(raw), DIAGNOSTICS_LIMIT)

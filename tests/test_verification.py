@@ -617,7 +617,7 @@ class VerificationTests(unittest.TestCase):
             if states == {'queued'} and not failed.is_set():
                 failed.set(); raise RuntimeError('SQLite locked')
             return original(states)
-        with self.assertLogs('agent_hub.service', level='ERROR'), patch.object(self.service.store, 'list', side_effect=listing):
+        with self.assertLogs('agent_hub.scheduler', level='ERROR'), patch.object(self.service.store, 'list', side_effect=listing):
             ident = self.submit()
             self.assertEqual(self.wait(ident)['state'], 'succeeded')
         self.assertTrue(failed.is_set())
@@ -630,7 +630,7 @@ class VerificationTests(unittest.TestCase):
             if worker._target == self.service.execute and not failed.is_set():
                 failed.set(); raise RuntimeError('启动失败')
             return original(worker)
-        with self.assertLogs('agent_hub.service', level='ERROR'), patch.object(threading.Thread, 'start', new=start):
+        with self.assertLogs('agent_hub.scheduler', level='ERROR'), patch.object(threading.Thread, 'start', new=start):
             ident = self.submit()
             self.assertEqual(self.wait(ident)['state'], 'succeeded')
         self.assertTrue(failed.is_set())
@@ -644,7 +644,7 @@ class VerificationTests(unittest.TestCase):
             if data.get('state') == 'running' and not failed.is_set():
                 failed.set(); raise RuntimeError('磁盘满')
             return original(ident, **data)
-        with self.assertLogs('agent_hub.service', level='ERROR'), patch.object(self.service.store, 'update', side_effect=update):
+        with self.assertLogs('agent_hub.scheduler', level='ERROR'), patch.object(self.service.store, 'update', side_effect=update):
             ident = self.submit()
             self.assertEqual(self.wait(ident)['state'], 'succeeded')
         self.assertTrue(self.service.thread.is_alive())
