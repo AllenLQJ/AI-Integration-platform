@@ -103,6 +103,23 @@ class ServiceTests(unittest.TestCase):
             self.submit(timeout_seconds=1)
         with self.assertRaises(HubError):
             self.submit(agent='missing')
+    def test_unexpected_adapter_error_keeps_traceback_and_message(self):
+        class Broken(Fake):
+            def run(self, task, cancel, event):
+                return {'answer': {}}['missing_field_sk-' + 'a' * 20]
+        self.service.adapters['broken'] = Broken()
+        with self.assertLogs('agent_hub.service', level='ERROR') as logs:
+            task = self.submit(agent='broken')
+            done = self.wait(task['id'])
+        self.assertEqual(done['state'], 'failed')
+        result = self.service.call('get_result', {'task_id': task['id']})
+        self.assertEqual(result['error_code'], 'EXECUTION_ERROR')
+        self.assertIn('KeyError', result['error'])
+        self.assertIn('missing_field', result['error'])
+        self.assertNotIn('a' * 20, result['error'])  # the message is redacted like any result text
+        self.assertIn('Traceback', logs.output[0])
+        self.assertIn(task['id'], logs.output[0])
+
     def test_timeout_and_parallel_followup_rejection(self):
         task = self.submit(prompt='wait', timeout_seconds=10)
         # The execution deadline is fixed once the runner emits its running event; then advance

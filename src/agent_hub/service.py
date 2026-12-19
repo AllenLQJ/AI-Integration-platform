@@ -7,7 +7,7 @@ import re
 import threading
 import time
 from pathlib import Path
-from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError, TERMINAL
+from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError, TERMINAL, redact
 from . import quarantine
 from .store import Store
 from .gateway import Gateway, result_fields
@@ -1045,7 +1045,13 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 result.setdefault('cancel_scope', getattr(adapter, 'cancel_scope', None)
                                   or ('remote_session' if remote else 'local_process_tree'))
         except Exception as error:
-            state, result = 'failed', {'error': type(error).__name__, 'error_code': 'EXECUTION_ERROR'}
+            # An adapter or Hub bug, not an executor outcome: keep the traceback in daemon.log and a
+            # redacted first line in the result; the type name alone left such failures undiagnosable.
+            logging.getLogger(__name__).exception('任务执行异常：%s', ident)
+            text = str(error).strip()
+            detail = redact(text.splitlines()[0][:300]) if text else ''
+            state, result = 'failed', {'error': type(error).__name__ + ('：' + detail if detail else ''),
+                                       'error_code': 'EXECUTION_ERROR'}
         finally:
             watchdog_stop.set()
             if timer.ident is not None:
