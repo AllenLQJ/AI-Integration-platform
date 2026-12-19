@@ -133,6 +133,61 @@ def _validate_sandbox_keys(name, item, agent_type):
                            f'agents.{name} 不支持 {canonical}；{canonical} 只能写在 {owner} 类型的执行器配置里')
 
 
+def _executable(item, label):
+    executable = item.get('executable')
+    if not isinstance(executable, str) or not executable.strip():
+        raise HubError('INVALID_CONFIG', f'{label} executable 必须为非空字符串')
+    return executable
+
+
+def _build_codex(name, item, root):
+    return Codex(_executable(item, 'Codex'), item.get('env'), item.get('windows_sandbox', 'mxc'),
+                 item.get('model'), item.get('reasoning_effort'), item.get('sandbox_mode', 'workspace-write'),
+                 item.get('readonly_sandbox', 'enabled'))
+
+
+def _build_claude(name, item, root):
+    return Claude(_executable(item, 'Claude'), item.get('env'))
+
+
+def _build_antigravity(name, item, root):
+    return Antigravity(_executable(item, 'Antigravity'), item.get('env'), item.get('args'),
+                       model=item.get('model'), os_sandbox=item.get('os_sandbox'))
+
+
+def _build_muse(name, item, root):
+    return Muse(item.get('bridge_url'), token_file=item.get('token_file'), token=item.get('token'),
+                session_id=item.get('session_id'), poll_interval=item.get('poll_interval', 1.0))
+
+
+def _build_plugin(name, item, root):
+    from .plugins import load_plugin
+    # Type, enum, and unimplemented isolation must fail before plugin create().
+    _configured_isolation(name, item)
+    return load_plugin(name, item, root)
+
+
+def _build_command(name, item, root):
+    from .adapters.command import Command
+    from .plugins import ValidatedExecutor, plugin_context
+    options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation'}}
+    return ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
+
+
+def _build_remote(name, item, root):
+    _, platform, _ = remote_node_declaration(name, item, item['ssh_host'])
+    return Remote(item['ssh_host'], item['python'], item['data_dir'], item['agent'], item['cwd'], item['mode'],
+                  platform=platform, shell=item.get('shell'))
+
+
+# A built-in name without `kind` gets its own executor (plugins.BUILTIN_NAMES). Its kind,
+# where it has one, may also be set explicitly on another, portable instance name.
+_BUILTIN_BUILDERS = {'codex': _build_codex, 'claude': _build_claude,
+                     'antigravity': _build_antigravity, 'muse': _build_muse}
+_KIND_BUILDERS = {'codex': _build_codex, 'antigravity': _build_antigravity, 'muse': _build_muse,
+                  'plugin': _build_plugin, 'command': _build_command, 'remote': _build_remote}
+
+
 def adapters(root):
     path = Path(root) / 'config.json'
     config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
@@ -144,7 +199,7 @@ def adapters(root):
                            f'顶层配置不支持 {raw_key}；规范键名为 {canonical}，且只能写在 {owner} 类型的执行器配置里（agents.<name>.{canonical}）')
         raise HubError('INVALID_CONFIG',
                        f'顶层配置不支持 {canonical}；{canonical} 只能写在 {owner} 类型的执行器配置里（agents.<name>.{canonical}）')
-    from .plugins import BUILTIN_NAMES, RETIRED_EXECUTORS, load_plugin, validate_instance_name
+    from .plugins import RETIRED_EXECUTORS, validate_instance_name
     items = config.get('agents', {})
     if not isinstance(items, dict):
         raise HubError('INVALID_CONFIG', 'agents must be an object')
@@ -164,61 +219,17 @@ def adapters(root):
                            f'执行器 {name} 已停用（Cursor / Grok Bot 已于 2026-12-17 移除）；'
                            f'请从 config.json 删除 agents.{name}，或设为 "enabled": false')
         kind = item.get('kind')
+        if kind is None:
+            builder = _BUILTIN_BUILDERS.get(name)
+        else:
+            builder = _KIND_BUILDERS.get(kind)
+            if kind in _BUILTIN_BUILDERS and name != kind:
+                validate_instance_name(name)
+        if builder is None:
+            raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if name == 'codex' and kind in (None, 'codex'):
             item.setdefault('model', DEFAULT_CODEX_MODEL)
-        if kind == 'plugin':
-            # Type, enum, and unimplemented isolation must fail before plugin create().
-            _configured_isolation(name, item)
-            result[name] = load_plugin(name, item, root)
-        elif kind == 'command':
-            from .adapters.command import Command
-            from .plugins import ValidatedExecutor, plugin_context
-            options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation'}}
-            result[name] = ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
-        elif kind == 'codex':
-            if name != 'codex':
-                validate_instance_name(name)
-            executable = item.get('executable')
-            if not isinstance(executable, str) or not executable.strip():
-                raise HubError('INVALID_CONFIG', 'Codex executable 必须为非空字符串')
-            result[name] = Codex(executable, item.get('env'), item.get('windows_sandbox', 'mxc'),
-                                 item.get('model'), item.get('reasoning_effort'),
-                                 item.get('sandbox_mode', 'workspace-write'),
-                                 item.get('readonly_sandbox', 'enabled'))
-        elif kind == 'antigravity' or (name == 'antigravity' and kind is None):
-            if name != 'antigravity':
-                validate_instance_name(name)
-            executable = item.get('executable')
-            if not isinstance(executable, str) or not executable.strip():
-                raise HubError('INVALID_CONFIG', 'Antigravity executable 必须为非空字符串')
-            result[name] = Antigravity(executable, item.get('env'), item.get('args'), model=item.get('model'),
-                                       os_sandbox=item.get('os_sandbox'))
-        elif kind == 'muse' or (name == 'muse' and kind is None):
-            if name != 'muse':
-                validate_instance_name(name)
-            result[name] = Muse(
-                item.get('bridge_url'),
-                token_file=item.get('token_file'),
-                token=item.get('token'),
-                session_id=item.get('session_id'),
-                poll_interval=item.get('poll_interval', 1.0),
-            )
-        elif kind not in {None, 'remote'} or name not in BUILTIN_NAMES and kind != 'remote':
-            raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
-        if kind == 'remote' and item.get('enabled', True):
-            _, platform, _ = remote_node_declaration(name, item, item['ssh_host'])
-            result[name] = Remote(item['ssh_host'], item['python'], item['data_dir'],
-                                  item['agent'], item['cwd'], item['mode'],
-                                  platform=platform, shell=item.get('shell'))
-    for name, cls in [('codex', Codex), ('claude', Claude)]:
-        item = items.get(name)
-        if item and item.get('enabled', True) and item.get('kind') not in {'remote', 'plugin', 'command', 'codex'}:
-            if name == 'codex':
-                result[name] = cls(item['executable'], item.get('env'), item.get('windows_sandbox', 'mxc'),
-                                   item.get('model'), item.get('reasoning_effort'),
-                                   item.get('sandbox_mode', 'workspace-write'),
-                                   item.get('readonly_sandbox', 'enabled'))
-            else: result[name] = cls(item['executable'], item.get('env'))
+        result[name] = builder(name, item, root)
     for name, adapter in result.items():
         adapter.isolation = resolve_agent_isolation(name, items[name], adapter)
     return result
