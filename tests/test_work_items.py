@@ -108,54 +108,6 @@ class WorkItemProtocolTests(unittest.TestCase):
         self.assertEqual(err.exception.code, 'INVALID_ARGUMENT')
         self.assertIsNone(self.service.work_items.membership(self_candidate['id']))
 
-    def test_declared_independent_reviewer_projection(self):
-        # Historical fixtures: full fields + disabled fake adapters; freeze to terminal
-        # so the scheduler never starts them (no production executor softening).
-        class Frozen:
-            capabilities = ['edit_worktree', 'delegate', 'read_only']
-            remote_cancel = False
-
-            def diagnose(self):
-                return {'available': False, 'capabilities': self.capabilities}
-
-            def run(self, task, cancel, event):
-                raise AssertionError('frozen historical fixture must not execute')
-
-        self.service.adapters['grok_build'] = Frozen()
-        self.service.adapters['grokbot'] = Frozen()
-        self.service.per_agent_concurrency['grok_build'] = 0
-        self.service.per_agent_concurrency['grokbot'] = 0
-
-        def freeze(request_id, spec):
-            task = self.service.store.create(request_id, dict(timeout_seconds=1800, **spec))
-            self.service.store.finish(task['id'], 'succeeded', {'answer': 'historical fixture'})
-            return self.service.store.get(task['id'])
-
-        developer = freeze('dev-hist', dict(
-            agent='grok_build', prompt='feature timeline', cwd=str(self.root), mode='edit_worktree'))
-        reviewer = freeze('rev-hist', dict(
-            agent='grokbot', prompt='review feature', cwd=str(self.root), mode='delegate',
-            context={'payload': {'role': 'independent_reviewer',
-                                 'developer_task_id': developer['id']}}))
-        # Same feature name alone must not merge.
-        stranger = freeze('stranger', dict(
-            agent='grok_build', prompt='feature timeline', cwd=str(self.root), mode='edit_worktree'))
-        self.assertEqual(developer['state'], 'succeeded')
-        self.assertEqual(reviewer['state'], 'succeeded')
-        projected = self.service.work_items.project_declared_review_pair(
-            'proj-1', developer['id'], reviewer['id'])
-        self.assertEqual(len(projected['members']), 2)
-        project = self.service.work_items.project_declared_review_pair
-        self.assertEqual(project('proj-1', developer['id'], reviewer['id']), projected)
-        with self.assertRaises(HubError) as conflict:
-            project('proj-1', developer['id'], reviewer['id'], title='changed')
-        self.assertEqual(conflict.exception.code, 'REQUEST_CONFLICT')
-        self.assertIsNone(self.service.work_items.membership(stranger['id']))
-        self.assertEqual(developer['state'], self.service.store.get(developer['id'])['state'])
-        self.assertEqual(reviewer['request_id'], 'rev-hist')
-        self.assertEqual(self.service.store.get(developer['id'])['state'], 'succeeded')
-        self.assertEqual(self.service.store.get(reviewer['id'])['state'], 'succeeded')
-
     def test_dashboard_aggregates_work_item_not_review_state(self):
         from agent_hub.dashboard import Dashboard
         from agent_hub.dashboard_chains import DashboardChains

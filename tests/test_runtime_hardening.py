@@ -2,13 +2,11 @@
 import os
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from agent_hub import processes
@@ -18,40 +16,6 @@ from agent_hub.store import Store
 
 
 class RuntimeHardeningTests(unittest.TestCase):
-    def test_windows_bind_job_closes_handles_on_failure(self):
-        from agent_hub import windows_process
-        for failure in [None, 'configure', 'open', 'assign']:
-            with self.subTest(failure=failure):
-                job, process = Mock(), Mock()
-                api = SimpleNamespace(OpenProcess=Mock(return_value=process))
-                jobs = SimpleNamespace(
-                    CreateJobObject=Mock(return_value=job),
-                    QueryInformationJobObject=Mock(return_value={'BasicLimitInformation': {'LimitFlags': 0}}),
-                    SetInformationJobObject=Mock(), AssignProcessToJobObject=Mock(),
-                    JobObjectExtendedLimitInformation=9, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE=8192)
-                if failure == 'configure':
-                    jobs.SetInformationJobObject.side_effect = OSError('denied')
-                if failure == 'open':
-                    api.OpenProcess.side_effect = OSError('denied')
-                if failure == 'assign':
-                    jobs.AssignProcessToJobObject.side_effect = OSError('denied')
-                modules = {
-                    'win32api': api, 'win32job': jobs,
-                    'win32con': SimpleNamespace(PROCESS_SET_QUOTA=256, PROCESS_TERMINATE=1),
-                }
-                with patch.dict(sys.modules, modules):
-                    result = windows_process.bind_process_to_job(123)
-                if failure:
-                    self.assertIsNone(result)
-                    job.Close.assert_called_once()
-                else:
-                    self.assertIs(result, job)
-                    job.Close.assert_not_called()
-                    info = jobs.SetInformationJobObject.call_args.args[2]
-                    self.assertTrue(info['BasicLimitInformation']['LimitFlags'] & 8192)
-                if failure in (None, 'assign'):
-                    process.Close.assert_called_once()
-
     def test_connection_pragmas_and_rollback(self):
         for pooled in [False, True]:
             with self.subTest(pooled=pooled):

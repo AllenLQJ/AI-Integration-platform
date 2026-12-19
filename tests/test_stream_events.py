@@ -84,17 +84,7 @@ class StreamEventExtractionTests(unittest.TestCase):
         self.assertNotIn('input', tool_use)
         self.assertEqual(tool_use.get('id'), 'tu1')
 
-    def test_unicode_missing_ids_and_cursor_tool_call(self):
-        data = {
-            'type': 'tool_call',
-            'name': 'Shell',
-            'tool_call': {'shellToolCall': {'command': 'echo 中文'}},
-        }
-        events = self.kinds(data)
-        activity = next(p for k, p in events if k == 'activity')
-        self.assertEqual(activity['kind'], 'command')
-        self.assertIn('中文', activity['operation']['command_display'])
-        self.assertIsNone(activity.get('operation_id'))
+    def test_missing_item_ids_stay_missing(self):
         missing = {'type': 'item.completed', 'item': {'type': 'command_execution', 'command': 'ls'}}
         acts = [p for k, p in self.kinds(missing) if k == 'activity']
         self.assertTrue(acts and acts[0].get('operation_id') is None)

@@ -1,4 +1,4 @@
-"""Antigravity CLI (agy) adapter — mode routing mirrors Codex/Cursor."""
+"""Antigravity CLI (agy) adapter — mode routing mirrors Codex."""
 import json
 import os
 import re
@@ -92,7 +92,7 @@ def _validated_agy_write_rules():
 class Antigravity(CLI):
     """Hub executor for Google Antigravity CLI.
 
-    Mode routing (Codex/Cursor equivalent):
+    Mode routing (Codex equivalent):
       read_only     → disposable git worktree (or copy) + ``--dangerously-skip-permissions``
                       so the model may use tools, but the original tree is untouched
                       (agy ``--mode plan`` hangs headless on write-oriented prompts)

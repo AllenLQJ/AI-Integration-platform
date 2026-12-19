@@ -351,10 +351,6 @@ OUTPUT_EXCERPT_BUDGET = 16384
 READ_TOOL_NAMES = frozenset({'Read', 'read_file', 'ReadFile', 'read'})
 WRITE_TOOL_NAMES = frozenset({'Write', 'Edit', 'write_file', 'edit_file', 'ApplyPatch', 'apply_patch', 'NotebookEdit'})
 COMMAND_TOOL_NAMES = frozenset({'Bash', 'Shell', 'bash', 'shell', 'command_execution'})
-# Cursor structured tool_call keys observed in CLI streams — never substring-guess "read".
-CURSOR_READ_KEYS = frozenset({'readToolCall', 'read_file', 'readFileToolCall'})
-CURSOR_WRITE_KEYS = frozenset({'editToolCall', 'writeToolCall', 'edit_file', 'write_file', 'applyPatchToolCall'})
-CURSOR_COMMAND_KEYS = frozenset({'shellToolCall', 'shell', 'commandToolCall'})
 
 
 def _clip(value, limit=1000):
@@ -443,7 +439,7 @@ def _classify_tool_name(name):
 
 
 def _operation_from_item(item, phase):
-    """Extract whitelist operation fields from Codex/Cursor structured items."""
+    """Extract whitelist operation fields from Codex structured items."""
     if not isinstance(item, dict):
         return None, {}
     item_type = item.get('type')
@@ -576,62 +572,6 @@ def _claude_activity_from_tool_use(block):
     }
 
 
-def _cursor_activity_from_tool_call(data, kind_name):
-    call = data.get('tool_call') or {}
-    name = data.get('name') or (next(iter(call), None) if isinstance(call, dict) else None)
-    status = 'failed' if data.get('is_error') is True else (
-        'completed' if kind_name == 'tool_result' and data.get('is_error') is False else (
-            data.get('subtype') if isinstance(data.get('subtype'), str) else (
-                'started' if kind_name == 'tool_call' else 'unknown')))
-    if status not in {'started', 'completed', 'failed', 'unknown', 'success', 'observed'}:
-        status = 'unknown'
-    if status == 'success':
-        status = 'completed'
-    if status == 'observed':
-        status = 'started' if kind_name == 'tool_call' else 'unknown'
-    ident = data.get('call_id') or data.get('tool_call_id')
-    if not isinstance(ident, str):
-        ident = None
-    activity_kind = 'system'
-    operation = {'tool_name': _safe_scalar(str(name), 200)} if name else {}
-    if isinstance(call, dict):
-        for key, detail in call.items():
-            detail = detail if isinstance(detail, dict) else {}
-            path = detail.get('path') or detail.get('file_path')
-            command = detail.get('command')
-            if key in CURSOR_READ_KEYS:
-                activity_kind = 'file_read'
-                operation.update(_path_fields(path))
-                operation.update(_read_range_fields(detail))
-            elif key in CURSOR_WRITE_KEYS:
-                activity_kind = 'file_change'
-                operation.update(_path_fields(path))
-            elif key in CURSOR_COMMAND_KEYS:
-                activity_kind = 'command'
-                if isinstance(command, str):
-                    display = _safe_scalar(command, 4000)
-                    if display:
-                        operation['command_display'] = display
-            # Unknown keys: leave system; never substring-match "read".
-    mapped_status = 'failed' if status == 'failed' else (
-        'started' if status == 'started' else 'completed' if status == 'completed' else 'unknown')
-    return {
-        'tool': {'name': name, 'status': mapped_status if mapped_status != 'completed' else 'success',
-                 'tool_use_id': ident},
-        'activity': {
-            'kind': activity_kind,
-            'operation_id': ident,
-            'phase': mapped_status,
-            'status': mapped_status,
-            'provenance': 'executor_observed',
-            'source': 'cli_structured',
-            'title': _safe_scalar(str(name), 200) if name else None,
-            'operation': operation or None,
-            'completeness': 'recorded' if activity_kind != 'system' else 'unavailable',
-        },
-    }
-
-
 # Output excerpts live only on the paired activity event; repeating them on the
 # tool event doubled stored events and every wait_for_task page.
 TOOL_OUTPUT_FIELDS = frozenset({'stdout_excerpt', 'stderr_excerpt', 'truncated_fields'})
@@ -688,7 +628,7 @@ def stream_events(data):
                            'status': 'started' if kind == 'item.started' else 'unknown',
                            'completeness': 'unavailable'}
     message = data.get('message') or {}
-    # Preserve upstream role: Cursor/Claude user prompt echoes must not become assistant.
+    # Preserve upstream role: Claude user prompt echoes must not become assistant.
     stream_role = 'user' if kind in {'user', 'human'} else (
         'assistant' if kind in {'assistant', 'ai'} else (
             data.get('role') if data.get('role') in {'user', 'assistant', 'system', 'tool'} else None))
@@ -726,11 +666,6 @@ def stream_events(data):
                 'source': 'cli_structured',
                 'completeness': 'recorded',
             }
-    if kind in {'tool_call', 'tool_result'}:
-        mapped = _cursor_activity_from_tool_call(data, kind)
-        tool = {k: v for k, v in mapped['tool'].items() if v is not None}
-        yield 'tool', tool
-        yield 'activity', {k: v for k, v in mapped['activity'].items() if v is not None}
 
 
 AGY_EVENTS = frozenset({'init', 'step_update', 'result'})

@@ -223,42 +223,6 @@ class WorkItems:
         item = self.get(work_item_id)
         return item.get('acceptance')
 
-    @staticmethod
-    def explicit_review_target(task):
-        """Compatible projection for declared independent_reviewer context only."""
-        context = task.get('context') if isinstance(task.get('context'), dict) else {}
-        payload = context.get('payload') if isinstance(context.get('payload'), dict) else {}
-        if payload.get('role') != 'independent_reviewer':
-            return None
-        developer = payload.get('developer_task_id')
-        return developer if isinstance(developer, str) and developer else None
-
-    def project_declared_review_pair(self, request_id, developer_task_id, review_task_id,
-                                     title=DEFAULT_TITLE):
-        """Explicit migration for a declared independent_reviewer pair — metadata only."""
-        self.store.get(developer_task_id)  # Check existence before validating the review.
-        review = self.store.get(review_task_id)
-        target = self.explicit_review_target(review)
-        if target != developer_task_id:
-            raise HubError('INVALID_ARGUMENT',
-                           '仅支持 context.payload.role=independent_reviewer 且 developer_task_id 已声明的审核任务')
-        content = dict(tool='project_declared_review_pair', developer_task_id=developer_task_id,
-                       review_task_id=review_task_id, title=title)
-
-        def apply(db):
-            now = time.time()
-            wid = uuid.uuid4().hex
-            db.execute('INSERT INTO work_items(id,title,created,updated,data) VALUES (?,?,?,?,?)',
-                       (wid, title, now, now, '{}'))
-            self._attach_db(db, wid, developer_task_id, 'development', None, request_id + ':dev')
-            self._attach_db(db, wid, review_task_id, 'review', developer_task_id, request_id + ':rev')
-            return dict(work_item_id=wid, title=title, members=[
-                dict(task_id=developer_task_id, relation='development'),
-                dict(task_id=review_task_id, relation='review', related_task_id=developer_task_id),
-            ])
-
-        return self._record_request(request_id, content, apply)
-
 
 def software_dashboard_acceptance():
     """Template: tests + UI + independent cross-family review as required content_review criteria."""

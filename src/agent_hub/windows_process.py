@@ -17,28 +17,6 @@ def _create_kill_on_close_job():
         raise
 
 
-def bind_process_to_job(pid):
-    """Best-effort binding for an existing child; caller must retain/close the job.
-
-    Hub-owned executors still use suspended creation below so children cannot
-    escape before assignment. Failure here leaves the original process running.
-    """
-    job = None
-    try:
-        import win32api, win32con, win32job
-        job = _create_kill_on_close_job()
-        process = win32api.OpenProcess(win32con.PROCESS_SET_QUOTA | win32con.PROCESS_TERMINATE, False, pid)
-        try:
-            win32job.AssignProcessToJobObject(job, process)
-        finally:
-            process.Close()
-        return job
-    except Exception:
-        if job is not None:
-            job.Close()
-        return None
-
-
 class WindowsProcess:
     def __init__(self, argv, cwd, env):
         import msvcrt
