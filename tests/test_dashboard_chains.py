@@ -37,6 +37,15 @@ class DashboardChainsTests(unittest.TestCase):
         with self.store.connection(write=True) as db:
             db.execute('UPDATE tasks SET created=?,updated=? WHERE id=?', (created, created if updated is None else updated, task['id']))
 
+    def link_review(self, target, review):
+        """Declare review as a review of target under one work item (how reviews are linked)."""
+        from agent_hub.work_items import WorkItems
+        work_items = WorkItems(self.store)
+        self.counter += 1
+        wid = work_items.create('wi-%d' % self.counter, title=target.get('prompt', 'goal'))['work_item_id']
+        work_items.attach(wid, target['id'], 'development', None, 'dev-%d' % self.counter)
+        work_items.attach(wid, review['id'], 'review', target['id'], 'rev-%d' % self.counter)
+
     def test_member_states_list_recent_executions_oldest_first(self):
         from agent_hub.dashboard_chains import MEMBER_STATES
         root = self.create()
@@ -69,19 +78,17 @@ class DashboardChainsTests(unittest.TestCase):
         latest = self.chains.chains()['items'][0]
         self.assertEqual((latest['member_states'], latest['member_states_omitted']), (['queued'], 0))
 
-    def test_explicit_links_group_branches_and_reviews_without_prompt_inference(self):
+    def test_explicit_links_group_branches_without_prompt_inference(self):
         root = self.create()
         continued = self.create(parent_id=root['id'], resume_session='session')
         switched = self.create(parent_id=root['id'])
-        review = self.create(review_of={'task_id': switched['id']})
         self.create()
         page = self.chains.chains()
-        self.assertEqual(sorted(item['task_count'] for item in page['items']), [1, 4])
-        detail = self.chains.detail(review['id'])
+        self.assertEqual(sorted(item['task_count'] for item in page['items']), [1, 3])
+        detail = self.chains.detail(switched['id'])
         self.assertEqual(detail['chain']['id'], root['id'])
         self.assertEqual({(e['source'], e['target'], e['kind']) for e in detail['edges']}, {
-            (root['id'], continued['id'], 'continuation'), (root['id'], switched['id'], 'switch_executor'),
-            (switched['id'], review['id'], 'review')})
+            (root['id'], continued['id'], 'continuation'), (root['id'], switched['id'], 'switch_executor')})
         self.assertFalse(detail['truncated'])
 
     def test_filters_match_same_member_and_page_whole_chains(self):
@@ -103,8 +110,9 @@ class DashboardChainsTests(unittest.TestCase):
     def test_review_does_not_replace_implementation_status_and_list_never_reads_results(self):
         root = self.create('root goal')
         self.store.finish(root['id'], 'succeeded', {'answer': 'done'})
-        review = self.create('review', review_of={'task_id': root['id']})
+        review = self.create('review')
         self.store.update(review['id'], agent='reviewer', state='running')
+        self.link_review(root, review)
         item = self.chains.chains()['items'][0]
         self.assertEqual(item['title'], 'root goal')
         self.assertEqual(item['latest_task_id'], root['id'])
@@ -116,14 +124,16 @@ class DashboardChainsTests(unittest.TestCase):
     def test_cycles_missing_links_and_root_ties_are_deterministic(self):
         a = self.create(parent_id='missing')
         b = self.create(parent_id=a['id'])
-        self.store.update(a['id'], parent_id=b['id'], review_of={'task_id': 'absent'})
+        self.store.update(a['id'], parent_id=b['id'])
         self.dates(a, 1)
         self.dates(b, 2)
         detail = self.chains.detail(b['id'])
         self.assertEqual(detail['chain']['id'], a['id'])
-        self.assertEqual(set(detail['warnings']), {'cycles', 'dangling_links'})
+        self.assertEqual(set(detail['warnings']), {'cycles'})
         self.assertEqual(len(detail['nodes']), 2)
-        standalone = self.create(parent_id=['malformed'], review_of='bad')
+        orphan = self.create(parent_id='absent')
+        self.assertIn('dangling_links', self.chains.detail(orphan['id'])['warnings'])
+        standalone = self.create(parent_id=['malformed'])
         self.assertEqual(self.chains.detail(standalone['id'])['chain']['task_count'], 1)
 
     def test_messages_keep_provenance_chronology_and_role_aware_redaction(self):
@@ -175,7 +185,8 @@ class DashboardChainsTests(unittest.TestCase):
     def test_continued_reviews_preserve_latest_implementation_status(self):
         root = self.create()
         self.store.finish(root['id'], 'succeeded', {'answer': 'done'})
-        review = self.create(review_of={'task_id': root['id']})
+        review = self.create()
+        self.link_review(root, review)
         continued_review = self.create(parent_id=review['id'], resume_session='review-session')
         self.store.update(continued_review['id'], state='failed')
         item = self.chains.chains()['items'][0]
@@ -200,7 +211,7 @@ class DashboardChainsTests(unittest.TestCase):
                             {'criterion_id': 'ui', 'outcome': 'pass'},
                             {'criterion_id': 'review', 'outcome': 'fail'},
                         ]})))
-        review = self.create('independent review', review_of={'task_id': dev['id']}, agent='reviewer')
+        review = self.create('independent review', agent='reviewer')
         self.dates(review, 2)
         self.store.finish(review['id'], 'succeeded', {'answer': 'needs rework'})
         work_items.attach(wid, review['id'], 'review', dev['id'], 'link-rev')

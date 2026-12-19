@@ -343,7 +343,7 @@ function renderDetail() {
     target.append(banner);
   }
   target.append(node('h2','','已记录关联'));
-  const relations = {continuation:'续接至',continued_from:'续接自',switch_executor:'换执行器至',switched_from:'换执行器自',review:'审核任务',review_of:'审核对象',rework:'返修',development:'开发',linked:'已关联'};
+  const relations = {continuation:'续接至',continued_from:'续接自',switch_executor:'换执行器至',switched_from:'换执行器自',review:'审核任务',rework:'返修',development:'开发',linked:'已关联'};
   for (const relation of state.detail.relations) {
     const item = node('div','relation'), button = node('button','',`${relations[relation.kind] || relation.kind} · ${relation.task_id}`);
     button.addEventListener('click',()=>state.chain?.nodes.some(n=>n.id===relation.task_id) ? selectNode(relation.task_id,true) : selectChain(relation.task_id,relation.task_id));

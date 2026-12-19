@@ -106,7 +106,7 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
     permissions 返回限制执行方及允许写入等信息。
-    acceptance.review={agent:执行器名称, timeout_seconds?} 显式开启 content_review 自动审核，审核端须支持 text_only 且不能自审核。
+    content_review 条件由总控审核后用 record_verification 登记（自动审核已移除，acceptance.review 会被拒绝）。
     迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。
     controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。"""
     arguments = dict(locals())

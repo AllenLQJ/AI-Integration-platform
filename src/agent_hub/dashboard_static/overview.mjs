@@ -17,7 +17,7 @@ export const WORK_BUCKETS = [
     statuses: ['needs_review', 'rework_required', 'waiting_for_user']},
   {key: 'failed', label: '失败', icon: '✕', color: 'var(--viz-fail)', statuses: ['failed', 'timed_out', 'rejected']},
   {key: 'active', label: '进行中', icon: '◐', color: 'var(--viz-active)',
-    statuses: ['queued', 'running', 'cancelling', 'pending', 'awaiting_verification', 'verifying', 'reviewing', 'dispatching']},
+    statuses: ['queued', 'running', 'cancelling', 'pending', 'awaiting_verification', 'verifying', 'dispatching']},
   {key: 'other', label: '其他', icon: '–', color: 'var(--viz-other)', statuses: []},
 ];
 

@@ -35,9 +35,6 @@ def _groups(store):
 
     for ident, task in tasks.items():
         join(ident, task.get('parent_id'))
-        review = task.get('review_of')
-        if isinstance(review, dict):
-            join(ident, review.get('task_id'))
     try:
         with store.connection() as db:
             members = db.execute('SELECT work_item_id, task_id FROM work_item_members').fetchall()

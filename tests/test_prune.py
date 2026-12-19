@@ -84,13 +84,12 @@ class PruneTests(unittest.TestCase):
 
     def test_related_tasks_are_pruned_together_or_not_at_all(self):
         parent = self.task('parent')
-        review = self.task('review', age_days=1, review_of={'task_id': parent})
+        self.task('follow-up', age_days=1, parent_id=parent)
         self.files(parent)
         report = self.prune(apply=True)
         self.assertEqual(report['groups'], [])
         self.assertTrue((self.root / 'results' / (parent + '.json')).exists())
         self.assertIn('最近仍有活动', report['skipped'][0]['reason'])
-        del review
 
     def test_unsettled_verification_keeps_the_group(self):
         ident = self.task('awaiting', acceptance={'criteria': [{'id': 'p', 'kind': 'file_exists', 'path': 'out.txt'}]})

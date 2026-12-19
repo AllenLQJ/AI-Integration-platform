@@ -75,12 +75,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         self.verification.adapters = self.adapters
         from .work_items import WorkItems
         self.work_items = WorkItems(self.store)
-        from .review import Reviewer
-        self.reviewer = Reviewer(self)
-        # 重启只恢复已持久化的审核：已建任务不重发，终态任务按收据幂等回写。
-        self.review_pending = set(self.reviewer.recover())
-        self.review_failures = {}
-        self.review_retry_at = {}
         self.recover_auto_rework()
         self._locked_tools = {
             'get_capabilities': self._tool_get_capabilities,
@@ -108,9 +102,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             if not isinstance(arguments, dict) or set(arguments) - {'task_id', 'after_seq', 'timeout_seconds'} or 'task_id' not in arguments:
                 raise HubError('INVALID_ARGUMENT', '等待参数不正确')
             return self.wait_for_task(**arguments)
-        if (tool in {'submit_task', 'continue_task', 'switch_executor'} and isinstance(arguments, dict)
-                and isinstance(arguments.get('request_id'), str) and arguments['request_id'].startswith('auto-review:')):
-            raise HubError('INVALID_ARGUMENT', 'auto-review: 请求键保留给内部审核服务')
         if tool == 'claim_controller' or tool in self.CONTROLLED_TOOLS:
             return self._call_controlled(tool, arguments)
         if tool == 'list_agents':
@@ -192,7 +183,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     def _tool_verify_task(self, args):
         result = self.verification.request(args['request_id'], dict(tool='verify_task', task_id=args['task_id']),
                                            lambda: self.verification.run(args['task_id'], args['request_id']))
-        self.reviewer.process(args['task_id'])
         self.auto_rework(args['task_id'])
         return result
 
@@ -516,8 +506,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             spec['node_id'] = node_id
         validate(acceptance)
         if acceptance is not None:
-            if acceptance.get('review') and acceptance['review']['agent'] == agent:
-                raise HubError('INVALID_ARGUMENT', '执行器不能审核自己的产物；请选择不同的审核端')
             spec['acceptance'] = acceptance
         self.gateway.context(context)
         if context is not None:
@@ -724,25 +712,16 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
 
     @staticmethod
     def auto_rework_ready(task, summary):
-        from .review import verifier_name
+        """Rework automatically only on failures the Hub itself determined (never a human content_review fail)."""
         checks = summary.get('checks', [])
         failed = [c for c in checks if c['outcome'] == 'fail']
         criteria = {c['id']: c for c in (task.get('acceptance') or {}).get('criteria', [])}
-        review = summary.get('review') or {}
         def trusted(c):
-            name = c.get('verifier', {}).get('name')
-            if criteria.get(c['criterion_id'], {}).get('kind') != 'content_review':
-                return name == 'hub-deterministic'
-            # 仅接受受信审核服务按本次审核 run 严格校验后写入的 fail。
-            mark = c.get('auto_review') or {}
-            return (name == verifier_name(review.get('agent')) and review.get('state') == 'failed'
-                    and (name == 'hub-claude-review' or c.get('verifier', {}).get('agent') == review.get('agent'))
-                    and bool(review.get('review_run_id')) and mark.get('review_run_id') == review['review_run_id'])
-        def deferred(c):
-            return c.get('review_deferred') and c.get('verifier', {}).get('name') == 'hub-deterministic'
+            return (criteria.get(c['criterion_id'], {}).get('kind') != 'content_review'
+                    and c.get('verifier', {}).get('name') == 'hub-deterministic')
         return (summary['state'] == 'rework_required' and bool(failed)
                 and bool(summary.get('verification_run_id'))
-                and not any(c['outcome'] == 'inconclusive' and not deferred(c) for c in checks)
+                and not any(c['outcome'] == 'inconclusive' for c in checks)
                 and all(trusted(c) for c in failed))
 
     def recover_auto_rework(self):
@@ -833,9 +812,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if task['state'] == 'queued':
             self.store.finish(task_id, 'cancelled', {'error': reason, 'remote_cancelled': False,
                                                     'cancel_scope': 'not_started'})
-            if isinstance(task.get('review_of'), dict) and task['review_of'].get('task_id'):
-                with self.lock:
-                    self.review_pending.add(task['review_of']['task_id'])
         elif task['state'] not in TERMINAL:
             self.store.update(task_id, state='cancelling', cancel_reason=reason)
             if task_id in self.active:
@@ -848,32 +824,17 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         response = {'contract_version': '1.0', 'task_id': task_id, 'state': self.store.get(task_id)['state'],
                     'remote_cancelled': result.get('remote_cancelled', False),
                     'cancel_scope': result.get('cancel_scope', scope)}
-        if task['state'] in TERMINAL and (task.get('acceptance') or {}).get('review'):
-            # 执行已结束时取消作用于进行中的自动审核；执行状态不变。
-            review = self.reviewer.cancel(task_id, '取消执行尝试，审核已停止：' + str(reason)[:200])
-            if review:
-                response['review'] = review
-                response.update(self.verification.fields(self.store.get(task_id)))
         self.scheduler_wakeup.set()
         return response
 
-    def verify(self, task_id, rework_only=False, review_only=False):
-        reworking = reviewing = False
+    def verify(self, task_id, rework_only=False):
+        reworking = False
         try:
             with self.lock:
                 if rework_only and self.auto_rework_failures.get(task_id, 0) >= 3:
                     return
-                if review_only:
-                    self.review_pending.discard(task_id)
-            if not rework_only and not review_only:
-                self.verification.run(task_id, automatic=True)
             if not rework_only:
-                reviewing = True
-                self.reviewer.process(task_id)
-                reviewing = False
-                with self.lock:
-                    self.review_failures.pop(task_id, None)
-                    self.review_retry_at.pop(task_id, None)
+                self.verification.run(task_id, automatic=True)
             reworking = True
             self.auto_rework(task_id)
             with self.lock:
@@ -881,22 +842,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 self.auto_rework_failures.pop(task_id, None)
                 self.auto_rework_retry_at.pop(task_id, None)
         except Exception as error:
-            if reviewing and not self.stopping.is_set():
-                with self.lock:
-                    failures = self.review_failures.get(task_id, 0) + 1
-                    self.review_failures[task_id] = failures
-                    if failures < 3:
-                        self.review_pending.add(task_id)
-                        self.review_retry_at[task_id] = time.monotonic() + 2 ** failures
-                if failures >= 3:
-                    # 有界失败后 fail closed，保留原因，等待人工接管。
-                    try:
-                        self.reviewer.abort(task_id, '审核处理连续失败：' + type(error).__name__)
-                    except Exception:
-                        logging.getLogger(__name__).exception('自动审核无法转人工')
-            elif reviewing:
-                with self.lock:
-                    self.review_pending.add(task_id)
             with self.lock:
                 if reworking:
                     failures = self.auto_rework_failures.get(task_id, 0) + 1
@@ -935,8 +880,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 with self.lock:
                     try:
                         self._quarantine_uncertain_workspace(task, state, evidence)
-                        if self.store.finish(task['id'], state, evidence):
-                            self._notify_review_parent(task)
+                        self.store.finish(task['id'], state, evidence)
                     finally:
                         self._release_execution_slot(task)
             except Exception:
@@ -947,21 +891,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             with self.lock:
                 if task['id'] in self.active:
                     self._release_execution_slot(task)
-
-    def _notify_review_parent(self, task):
-        """Wake the parent review after this subtask's terminal state has committed.
-
-        Idempotent and independent of whether the execution slot is still active.
-        Caller holds self.lock. Must not run before the terminal write commits.
-        """
-        origin = task.get('review_of')
-        if not isinstance(origin, dict):
-            return
-        parent_id = origin.get('task_id')
-        if not parent_id:
-            return
-        self.review_pending.add(parent_id)
-        self.scheduler_wakeup.set()
 
     @staticmethod
     def _failure_evidence(result):
@@ -1220,8 +1149,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 task_fields['ref_integrity'] = self.store.safe(ref_summary)
             if task_fields:
                 self.store.update(ident, **task_fields)
-            if self.store.finish(ident, state, stored_result):
-                self._notify_review_parent(task)
+            self.store.finish(ident, state, stored_result)
             try:
                 self.verification.track(self.store.get(ident))
                 self.verification.ensure(self.store.get(ident))

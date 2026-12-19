@@ -78,7 +78,6 @@ class DashboardChains:
             rows = db.execute("""SELECT id,state,created,updated,
                 json_extract(data,'$.agent') AS agent,
                 json_extract(data,'$.parent_id') AS parent_id,
-                json_extract(data,'$.review_of.task_id') AS review_id,
                 CASE WHEN json_extract(data,'$.resume_session') THEN 1
                      WHEN length(json_extract(data,'$.resume_session')) > 0 THEN 1 ELSE 0 END AS resumed,
                 ((? = '' OR id LIKE ? ESCAPE '\\' OR json_extract(data,'$.prompt') LIKE ? ESCAPE '\\')
@@ -104,21 +103,17 @@ class DashboardChains:
         reviews = set()
         parent_children = defaultdict(list)
         for ident, task in tasks.items():
-            if task['review_id']:
-                reviews.add(ident)
-            for field, kind in [('parent_id', 'continuation' if task['resumed'] else 'switch_executor'),
-                                ('review_id', 'review')]:
-                source = task[field]
-                if not source:
-                    continue
-                if source not in tasks:
-                    dangling.add(ident)
-                    continue
-                edges.append(dict(source=source, target=ident, kind=kind))
-                neighbors[source].add(ident)
-                neighbors[ident].add(source)
-                if field == 'parent_id':
-                    parent_children[source].append(ident)
+            source = task['parent_id']
+            if not source:
+                continue
+            if source not in tasks:
+                dangling.add(ident)
+                continue
+            edges.append(dict(source=source, target=ident,
+                              kind='continuation' if task['resumed'] else 'switch_executor'))
+            neighbors[source].add(ident)
+            neighbors[ident].add(source)
+            parent_children[source].append(ident)
         # Explicit work_item membership unifies develop/review/rework without guessing.
         relation_kind = {
             'review': 'review', 'rework': 'rework', 'continuation': 'continuation',

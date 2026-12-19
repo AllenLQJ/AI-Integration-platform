@@ -21,7 +21,7 @@
   },
   {
     "name": "submit_task",
-    "description": "提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。\n\n    必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。\n    审核/返修还须 relation=review|rework 与同一工作项内的 related_task_id。\n    Claude: text_only/read_only/edit_worktree；Codex: read_only/edit_worktree；Antigravity: read_only/edit_worktree/delegate。\n    Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。\n    插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。\n    permissions 返回限制执行方及允许写入等信息。\n    acceptance.review={agent:执行器名称, timeout_seconds?} 显式开启 content_review 自动审核，审核端须支持 text_only 且不能自审核。\n    迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。",
+    "description": "提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。\n\n    必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。\n    审核/返修还须 relation=review|rework 与同一工作项内的 related_task_id。\n    Claude: text_only/read_only/edit_worktree；Codex: read_only/edit_worktree；Antigravity: read_only/edit_worktree/delegate。\n    Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。\n    插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。\n    permissions 返回限制执行方及允许写入等信息。\n    content_review 条件由总控审核后用 record_verification 登记（自动审核已移除，acceptance.review 会被拒绝）。\n    迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。",
     "inputSchema": {
       "properties": {
         "request_id": {

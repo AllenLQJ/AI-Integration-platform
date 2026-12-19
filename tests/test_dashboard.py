@@ -179,16 +179,15 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(messages[2]['text'], 'record 5')
         self.assertEqual(len(self.dashboard.events(task['id'])['events']), 200)
 
-    def test_relations_distinguish_continuation_switch_and_review(self):
+    def test_relations_distinguish_continuation_and_switch(self):
         parent = self.create()
         child = self.create(parent_id=parent['id'], resume_session='native-session')
         switched = self.create(parent_id=parent['id'])
         self.store.update(switched['id'], agent='other')
-        review = self.create(review_of={'task_id': parent['id']})
         detail = self.dashboard.detail(parent['id'])
         kinds = {r['task_id']: r['kind'] for r in detail['relations']}
-        self.assertEqual(kinds, {child['id']: 'continuation', switched['id']: 'switch_executor', review['id']: 'review'})
-        self.assertEqual(self.dashboard.detail(review['id'])['relations'][0]['kind'], 'review_of')
+        self.assertEqual(kinds, {child['id']: 'continuation', switched['id']: 'switch_executor'})
+        self.assertEqual(self.dashboard.detail(switched['id'])['relations'][0]['kind'], 'switched_from')
         self.assertEqual(self.dashboard.detail(child['id'])['relations'][0]['kind'], 'continued_from')
         self.assertNotIn('delegat', json.dumps(detail))
 

@@ -12,8 +12,8 @@ from .models import HubError, TERMINAL, redact
 
 DEFAULT_BUSY_TIMEOUT_MS = max(0, int(os.environ.get('AGENT_HUB_SQLITE_BUSY_TIMEOUT_MS', '5000')))
 
-# States an execute() worker must still hold. verifying/reviewing are verification
-# rows owned by the review and verification workers, not task states.
+# States an execute() worker must still hold. verifying is a verification row owned
+# by the verification workers, not a task state.
 WORKER_HELD_STATES = frozenset({'running', 'waiting_for_user', 'cancelling'})
 
 
@@ -38,7 +38,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq);
                 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
                 CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(json_extract(data, '$.parent_id'));
-                CREATE INDEX IF NOT EXISTS tasks_review ON tasks(json_extract(data, '$.review_of.task_id'));
+                DROP INDEX IF EXISTS tasks_review;
                 CREATE TABLE IF NOT EXISTS activity_receipts (
                     request_id TEXT PRIMARY KEY, digest TEXT NOT NULL,
                     task_id TEXT NOT NULL, event_id TEXT NOT NULL,
@@ -283,18 +283,6 @@ class Store:
                 rows = db.execute(
                     f'SELECT * FROM tasks WHERE state IN ({placeholders}) ORDER BY created',
                     wanted).fetchall()
-            return [self.decode(r) for r in rows]
-
-    def review_tasks(self, task_id, states):
-        """Review tasks of task_id in the given states, via the tasks_review index."""
-        wanted = tuple(states)
-        if not wanted:
-            return []
-        placeholders = ','.join('?' * len(wanted))
-        with self.connection() as db:
-            rows = db.execute(
-                f"SELECT * FROM tasks WHERE json_extract(data, '$.review_of.task_id') = ? "
-                f"AND state IN ({placeholders}) ORDER BY created", (task_id, *wanted)).fetchall()
             return [self.decode(r) for r in rows]
 
     def has_children(self, task_id):

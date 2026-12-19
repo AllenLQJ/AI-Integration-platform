@@ -86,14 +86,13 @@ class SchedulerMixin:
         return {'running': len(self.active), 'verifying': len(self.verification_active)}
 
     def _dispatch_verification(self):
-        """Start verification/review/rework workers; discovery failures back off without blocking execution."""
+        """Start verification and auto-rework workers; discovery failures back off without blocking execution."""
         try:
             with self.lock:
                 rework_pending = [i for i in self.auto_rework_pending if time.monotonic() >= self.auto_rework_retry_at.get(i, 0)]
-                review_pending = [i for i in self.review_pending if time.monotonic() >= self.review_retry_at.get(i, 0)]
                 verification_room = len(self.verification_active) < self.concurrency
             # While draining, pending verification stays recorded for the next daemon to pick up.
-            pending = (self.verification.pending() + review_pending + rework_pending
+            pending = (self.verification.pending() + rework_pending
                        if verification_room and time.monotonic() >= self.verification_retry_at
                        and not self.draining.is_set() else [])
             with self.lock:
@@ -101,9 +100,8 @@ class SchedulerMixin:
                     if self.stopping.is_set() or len(self.verification_active) >= self.concurrency:
                         break
                     if ident not in self.verification_active:
-                        review_only = ident in self.review_pending
                         worker = threading.Thread(target=self.verify, args=(
-                            ident, not review_only and ident in self.auto_rework_pending, review_only), daemon=True)
+                            ident, ident in self.auto_rework_pending), daemon=True)
                         self.verification_active[ident] = worker
                         try:
                             worker.start()
@@ -210,22 +208,19 @@ class SchedulerMixin:
                 try:
                     actual_workspace = self._isolation_workspace(task)
                 except HubError as err:
-                    if self.store.finish(task['id'], 'failed', {
-                            'error_code': err.code, 'error': str(err)}):
-                        self._notify_review_parent(task)
+                    self.store.finish(task['id'], 'failed', {
+                            'error_code': err.code, 'error': str(err)})
                     continue
                 workspace_id = workspace_key(actual_workspace)
                 if workspace_id in quarantined:
                     self.store.update(task['id'], workspace=actual_workspace, workspace_quarantined=True)
-                    if self.store.finish(task['id'], 'interrupted', {
+                    self.store.finish(task['id'], 'interrupted', {
                             'error_code': 'WORKSPACE_UNCERTAIN',
-                            'error': '工作区旧执行状态不确定，排队任务未启动；请人工核对后使用新工作区'}):
-                        self._notify_review_parent(task)
+                            'error': '工作区旧执行状态不确定，排队任务未启动；请人工核对后使用新工作区'})
                     continue
                 if agent not in self.adapters:
-                    if self.store.finish(task['id'], 'failed', {
-                            'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'}):
-                        self._notify_review_parent(task)
+                    self.store.finish(task['id'], 'failed', {
+                            'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'})
                     continue
                 shared = self._shares_workspace(task)
                 if shared:
@@ -265,7 +260,7 @@ class SchedulerMixin:
     def _scheduler_delay(self):
         with self.lock:
             now = time.monotonic()
-            deadlines = [self.verification_retry_at, *self.review_retry_at.values(), *self.auto_rework_retry_at.values()]
+            deadlines = [self.verification_retry_at, *self.auto_rework_retry_at.values()]
             delays = [deadline - now for deadline in deadlines if deadline > now]
             retry_at = self.verification.next_retry_at
             if retry_at is not None and retry_at > time.time():
@@ -364,8 +359,7 @@ class SchedulerMixin:
             except Exception:
                 self._log_watchdog_failure_once(task, 'quarantine')
                 return
-            if self.store.finish(task['id'], 'failed', evidence):
-                self._notify_review_parent(task)
+            self.store.finish(task['id'], 'failed', evidence)
         finally:
             # The runner is already gone. Keeping its slot blocks every workspace
             # when concurrency is 1; occupancy stays with the in-flight row until

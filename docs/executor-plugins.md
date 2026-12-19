@@ -107,9 +107,9 @@ Pass device credentials by environment **reference**, not plaintext config:
 
 The source variable must exist in the daemon's environment. Values are resolved at execution time and are not returned by diagnostics. Restarting/reloading the daemon is needed if its inherited environment changes. `env_from` can also explicitly supply non-secret environment settings; unrelated environment variables are not automatically inherited.
 
-## Independent content review
+## Content review
 
-`acceptance.review.agent` may select any configured executor that supports `text_only`. The reviewer cannot be the task's executor. Missing/unavailable or unsuitable reviewers leave `needs_review`; malformed review output never becomes a passing result. Claude retains the legacy evidence identifier; other reviewers use `hub-content-review` with the configured agent recorded. The command bridge does not expose `text_only` and cannot be used for this by configuration alone.
+`content_review` criteria stay `needs_review` until the controller records a verdict with `record_verification`. Automatic content review (`acceptance.review`) was removed on 2026-12-19; submissions that still carry it are rejected with `INVALID_ARGUMENT`.
 
 ## Verification scope
 

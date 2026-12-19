@@ -148,13 +148,10 @@ class Dashboard:
     def _relations(self, task):
         related = []
         parent_id = task.get('parent_id')
-        review_id = (task.get('review_of') or {}).get('task_id') if isinstance(task.get('review_of'), dict) else None
         parent_id = parent_id if isinstance(parent_id, str) else None
-        review_id = review_id if isinstance(review_id, str) else None
         with self.store.connection() as db:
-            rows = db.execute("""SELECT * FROM tasks WHERE id IN (?, ?)
-                OR json_extract(data, '$.parent_id') = ? OR json_extract(data, '$.review_of.task_id') = ?
-                ORDER BY created, id LIMIT 200""", (parent_id, review_id, task['id'], task['id'])).fetchall()
+            rows = db.execute("""SELECT * FROM tasks WHERE id = ? OR json_extract(data, '$.parent_id') = ?
+                ORDER BY created, id LIMIT 200""", (parent_id, task['id'])).fetchall()
         for row in rows:
             other = self.store.decode(row)
             kinds = []
@@ -162,10 +159,6 @@ class Dashboard:
                 kinds.append('continued_from' if task.get('resume_session') else 'switched_from')
             if other.get('parent_id') == task['id']:
                 kinds.append('continuation' if other.get('resume_session') else 'switch_executor')
-            if other['id'] == review_id:
-                kinds.append('review_of')
-            if isinstance(other.get('review_of'), dict) and other['review_of'].get('task_id') == task['id']:
-                kinds.append('review')
             related.extend(dict(task_id=other['id'], kind=kind, agent=_text(other.get('agent', '')),
                                 state=_text(other['state'])) for kind in kinds)
         return related

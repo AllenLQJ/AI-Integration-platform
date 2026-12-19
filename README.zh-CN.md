@@ -282,7 +282,7 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 
 三个 CLI（Codex、Claude、Antigravity）使用结构化输出映射实际过程事件；进度自述不算验收证据。本机工作台地址为 `http://127.0.0.1:PORT/work/TASK_ID`（Bearer 签发会话 cookie，再访问 `/events` 与 `/snapshot`）。`hub_work_<端口>` cookie 有效期为 8 小时，工作台仍接受旧名称 `hub_work`。`/snapshot` 返回 `Cache-Control: no-store`，并省略会话数据、工作区路径与总控租约。不要把管理令牌放入命令行参数。
 
-总控通过 `claim_controller` 接管，并在后续变更调用中带 `controller_id`/`controller_epoch`；`switch_executor` 从已终止尝试交接，不复用原生会话。有界自动返工配置为 `{"verification":{"max_auto_rework":2}}`（0–5）。显式开启内容审核时在 `acceptance.review` 指定支持 `text_only` 的执行器，见 [内容审核设计](docs/2026-10-12-claude-content-review-design.md)。
+总控通过 `claim_controller` 接管，并在后续变更调用中带 `controller_id`/`controller_epoch`；`switch_executor` 从已终止尝试交接，不复用原生会话。有界自动返工配置为 `{"verification":{"max_auto_rework":2}}`（0–5）。`content_review` 条件保持 `needs_review`，由总控审核后用 `record_verification` 登记；自动内容审核（`acceptance.review`）因没有工作流使用，已于 2026-12-19 移除。
 
 通过本机已认证 RPC 提交外部检查时，运行 `python -m agent_hub rpc record_external_verification --data-dir DATA_DIR --arguments -`，从 stdin 传入下方 JSON。每项检查必须引用已有验收条件和该尝试已登记的产物。
 
@@ -306,7 +306,7 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 
 当前进度（2026-10-13）：Windows 与 Mac 分处不同网络，已用 Tailscale 加标准 SSH 实机验证 Windows 调用 Mac Hub，Codex、Claude、Muse、Grok、Cursor 成功。产品继续使用 SSH，Hub 不监听公网，也没有内置 Tailscale 管理。配置见「额外说明」。SSH 通用修复在 main `5ca9724`。
 
-当前进度（2026-10-12）：在 main 基线 `16110f2` 上完成 Claude content_review 自动审核阶段（每任务显式 `acceptance.review` 开启，见 [设计记录](docs/2026-10-12-claude-content-review-design.md)），经 Claude 独立终验通过后合入 main。任务验收第一至第三阶段为 `08f0542`、`b495f73`、`807ed0c`。当时 MCP 为 16 个工具，含 `verify_task`、`get_work_item`、`claim_controller`、`switch_executor`、`list_nodes`。RPC 访问说明见[人工裁决](#独立任务验收第一阶段)、[外部验收](#第二阶段工作台与总控)与[产物传输](#第三阶段节点与产物传输)。本阶段沙箱外完整回归 287 项通过（208.165 秒，1 项 Windows ACL 检查在 macOS 上跳过），其中自动审核专项 28 项。
+当前进度（2026-10-12）：在 main 基线 `16110f2` 上完成 Claude content_review 自动审核阶段（每任务显式 `acceptance.review` 开启，见 [设计记录](docs/2026-10-12-claude-content-review-design.md)；该功能已于 2026-12-19 移除），经 Claude 独立终验通过后合入 main。任务验收第一至第三阶段为 `08f0542`、`b495f73`、`807ed0c`。当时 MCP 为 16 个工具，含 `verify_task`、`get_work_item`、`claim_controller`、`switch_executor`、`list_nodes`。RPC 访问说明见[人工裁决](#独立任务验收第一阶段)、[外部验收](#第二阶段工作台与总控)与[产物传输](#第三阶段节点与产物传输)。本阶段沙箱外完整回归 287 项通过（208.165 秒，1 项 Windows ACL 检查在 macOS 上跳过），其中自动审核专项 28 项。
 
 真实 Cursor CLI 执行 + Claude CLI 审核闭环已验收：直接通过、审核 fail → 自动返工 → 通过、连续 fail 在 `max_auto_rework=1` 停止三条链路均符合预期，全程没有总控 continue_task 或 record_verification 介入；真实 headless Chrome 打开的工作台最终状态与接口一致。证据汇总在本机私有目录 `~/.agent-hub/auto-review-20261012/real-chain-summary.json`（直接通过链路来自 run-173812，返工与上限链路来自 run-174333）。此前的真实失败保留为历史证据、未被覆盖：run-172722 三条链路因审核登记 TypeError 失败；run-173812 中返工链路因 ECONNRESET 中断后在 run-174333 重跑。这些结果只说明本轮链路通过及非法输出按设计 fail closed，不代表模型总能输出合法结果。Windows 本机核心回归与六入口真实问候已通过，对应整合自动审核阶段之前的 259 项基线。新增自动审核闭环在 Windows 上的真实任务、Muse 验收回写、非 headless 的 GUI 浏览器工作台仍未验收。跨网络调用 Mac Hub 的后续实机见「额外说明」，该实机不覆盖本段自动审核闭环。
 

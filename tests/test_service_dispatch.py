@@ -92,11 +92,6 @@ class ServiceDispatchTests(unittest.TestCase):
         self.assertEqual(self.code('submit_task', dict(request_id='r', agent='fake', prompt='p',
                                                        cwd=str(self.root), mode='read_only')), 'WORK_ITEM_REQUIRED')
 
-    def test_auto_review_request_ids_are_reserved(self):
-        for tool in ('submit_task', 'continue_task', 'switch_executor'):
-            with self.subTest(tool=tool):
-                self.assertEqual(self.code(tool, {'request_id': 'auto-review:x', 'task_id': 'x'}), 'INVALID_ARGUMENT')
-
     def test_executors_cannot_record_verification_results(self):
         ident = self.finished()
         for tool in ('record_verification', 'record_external_verification'):

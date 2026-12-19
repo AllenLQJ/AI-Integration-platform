@@ -52,24 +52,15 @@ def validate(acceptance):
     policy = acceptance.get('policy')
     if policy == 'no_extra':
         if set(acceptance) - {'policy'}:
-            raise HubError('INVALID_ARGUMENT', 'policy=no_extra 不得附带 criteria/review')
+            raise HubError('INVALID_ARGUMENT', 'policy=no_extra 不得附带 criteria')
         return
     if policy is not None and not isinstance(policy, str):
         raise HubError('INVALID_ARGUMENT', 'acceptance.policy 无效')
-    if ('criteria' not in acceptance or set(acceptance) - {'criteria', 'review', 'policy'}
+    if 'review' in acceptance:
+        raise HubError('INVALID_ARGUMENT', 'acceptance.review（自动审核）已移除；content_review 条件由总控审核后用 record_verification 登记')
+    if ('criteria' not in acceptance or set(acceptance) - {'criteria', 'policy'}
             or not isinstance(acceptance['criteria'], list) or not 1 <= len(acceptance['criteria']) <= 100):
         raise HubError('INVALID_ARGUMENT', 'acceptance.criteria 需要 1–100 条检查')
-    if 'review' in acceptance:
-        review = acceptance['review']
-        if (not isinstance(review, dict) or 'agent' not in review or set(review) - {'agent', 'timeout_seconds'}
-                or not isinstance(review['agent'], str)
-                or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,199}', review['agent'])):
-            raise HubError('INVALID_ARGUMENT', 'acceptance.review requires {agent: executor_name, timeout_seconds?}')
-        if 'timeout_seconds' in review and (type(review['timeout_seconds']) is not int
-                                            or not 30 <= review['timeout_seconds'] <= 3600):
-            raise HubError('INVALID_ARGUMENT', 'acceptance.review.timeout_seconds 需要 30–3600 的整数')
-        if not any(isinstance(c, dict) and c.get('kind') == 'content_review' for c in acceptance['criteria']):
-            raise HubError('INVALID_ARGUMENT', 'acceptance.review 需要至少一条 content_review 条件')
     ids = set()
     for c in acceptance['criteria']:
         if not isinstance(c, dict):
@@ -474,9 +465,7 @@ class Verification:
         if kind in {'file_exists', 'sha256', 'artifact_required'} and self.remote_workspace(task):
             return 'inconclusive', '远端工作区不在本机验收范围，未检查本机 cwd 或判定远端产物缺失', {}
         if kind == 'content_review':
-            if task['acceptance'].get('review'):
-                return 'inconclusive', '等待自动审核', {}
-            return 'inconclusive', '没有配置审核端，请人工审核：' + criterion['description'], {}
+            return 'inconclusive', '请人工审核：' + criterion['description'], {}
         if kind in {'file_exists', 'sha256'}:
             evidence = self.file(task, criterion['path'])
             if kind == 'sha256' and criterion.get('expected') and evidence['sha256'] != criterion['expected'].lower():
@@ -563,30 +552,6 @@ class Verification:
         outcomes = [c['outcome'] for c in checks if c['criterion_id'] in required]
         return 'rework_required' if 'fail' in outcomes else 'needs_review' if 'inconclusive' in outcomes else 'passed'
 
-    def review_decision(self, task, checks, run_id):
-        """只有其他检查全部通过时才进入 reviewing；否则审核条件标为延后，不派发模型。"""
-        criteria = task['acceptance']['criteria']
-        config = task['acceptance'].get('review')
-        if not config:
-            return self.decision(criteria, checks), None
-        kinds = {c['id']: c['kind'] for c in criteria}
-        deferred = [c for c in checks if kinds.get(c['criterion_id']) == 'content_review' and c['outcome'] == 'inconclusive']
-        for c in deferred:
-            c['review_deferred'] = True
-        base = self.decision(criteria, [c for c in checks if not c.get('review_deferred')])
-        if base != 'passed' or not deferred:
-            for c in deferred:
-                c['reason'] = ('确定性检查未通过，暂不派发自动审核' if base == 'rework_required'
-                               else '其他检查需人工核对，未派发自动审核')
-            return self.decision(criteria, checks), None
-        for c in deferred:
-            c['reason'] = '等待 ' + config['agent'] + ' 自动审核'
-        lease = self.controller(self.root_id(task['id']))
-        review = dict(state='pending', review_run_id=uuid.uuid4().hex, verification_run_id=run_id,
-                      agent=config['agent'], timeout_seconds=config.get('timeout_seconds', 600),
-                      controller_epoch=lease['epoch'] if lease else None, task_id=None)
-        return 'reviewing', dict(review=review)
-
     def save(self, task_id, state, checks, run_id, request_id=None, history=None, extra=None, expected_run=None, data_extra=None):
         self.checkpoint()
         data = dict(checks=checks, verification_run_id=run_id, checked_at=time.time(), **(data_extra or {}))
@@ -644,10 +609,9 @@ class Verification:
                     checks.append(dict(criterion_id=c['id'], outcome=outcome, reason=reason, evidence=evidence,
                                        verifier={'name': 'hub-deterministic', 'version': '1'}, checked_at=time.time(), verification_run_id=run_id))
                 self.local.budget = None
-                state, data_extra = self.review_decision(task, checks, run_id)
+                state = self.decision(task['acceptance']['criteria'], checks)
                 with self.lock:
-                    return self.save(task_id, state, checks, run_id,
-                                     request_id, expected_run=run_id, data_extra=data_extra)
+                    return self.save(task_id, state, checks, run_id, request_id, expected_run=run_id)
             except VerificationStopped:
                 with self.lock, self.store.connection(write=True) as db:
                     row = db.execute('SELECT * FROM verifications WHERE task_id=?', (task_id,)).fetchone()
@@ -727,8 +691,6 @@ class Verification:
     def request(self, request_id, content, operation):
         if not isinstance(request_id, str) or not 0 < len(request_id) <= 200:
             raise HubError('INVALID_ARGUMENT', 'request_id 需要非空字符串，最多 200 字符')
-        if request_id.startswith('auto-review'):
-            raise HubError('INVALID_ARGUMENT', 'auto-review 请求键保留给内部审核服务')
         digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
         with self.lock:
             request_lock = self.request_locks.setdefault(request_id, threading.RLock())
@@ -810,13 +772,7 @@ class Verification:
         current = leaves[-1] if task.get('acceptance') else attempts[-1]
         status = current['work_status']
         actions = ['人工审核并调用 record_verification'] if status == 'needs_review' else ['调用 continue_task 续接返工'] if status == 'rework_required' else []
-        review = current['verification'].get('review') or {}
-        if status == 'reviewing':
-            actions = [f"等待 {review.get('agent', '审核端')} 自动审核（审核任务 {review.get('task_id') or '派发中'}）；"
-                       '需接管时可 record_verification 人工裁决或 verify_task 重验']
-        elif status == 'needs_review' and review.get('reason') and review.get('state') != 'passed':
-            actions.append(f"自动审核{review.get('state')}：{review['reason']}")
-        elif status == 'rework_required' and current['verification'].get('auto_rework_reason'):
+        if status == 'rework_required' and current['verification'].get('auto_rework_reason'):
             actions.append(current['verification']['auto_rework_reason'] + '，请人工决定是否 continue_task')
         return safe(dict(controller=controller, root_task_id=root, current_task_id=current['task_id'], work_status=status, attempts=attempts, pending_actions=actions))
 
@@ -925,8 +881,8 @@ class Verification:
                 raise HubError('INVALID_ARGUMENT', 'content_review 必须引用已登记 evidence 的 artifact_id')
             superseded = self.work_item(task_id)['current_task_id'] != task_id
             summary = self.summary(task)
-            if not superseded and summary['state'] not in {'needs_review', 'reviewing'}:
-                raise HubError('INVALID_STATE', '只有 needs_review 或审核中的尝试可以人工裁决')
+            if not superseded and summary['state'] != 'needs_review':
+                raise HubError('INVALID_STATE', '只有 needs_review 的尝试可以人工裁决')
             run_id = uuid.uuid4().hex
             check = dict(criterion_id=criterion_id, outcome=decision, reason=reason, evidence={'artifact_id': artifact_id} if artifact_id else {},
                          verifier={'name': verifier_id, 'version': 'human-1'}, checked_at=time.time(),
@@ -956,9 +912,6 @@ def render(item):
     lines = [f"工作项 {item['root_task_id']}  当前 {item['current_task_id']}  {item['work_status']}"]
     for attempt in item['attempts']:
         lines.append(f"尝试 {attempt['attempt']} {attempt['task_id']} 执行={attempt['state']} 验收={attempt['verification']['state']}")
-        review = attempt['verification'].get('review')
-        if review:
-            lines.append(f"  自动审核 {review.get('state')} 审核任务={review.get('task_id')} {review.get('reason', '')}".rstrip())
         for check in attempt['checks']:
             lines.append(f"  {check['criterion_id']}: {check['outcome']} {check['reason']}")
         for artifact in attempt['artifacts']:

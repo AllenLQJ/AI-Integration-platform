@@ -276,6 +276,16 @@ class VerificationTests(unittest.TestCase):
         child = self.service.call('continue_task', dict(request_id='new-next', task_id=ident, prompt='next', controller_id='b', controller_epoch=2))
         self.assertEqual(child['parent_id'], ident)
 
+    def test_acceptance_review_is_rejected_now_that_auto_review_is_gone(self):
+        from agent_hub.verification import validate
+        acceptance = {'criteria': [{'id': 'r', 'kind': 'content_review', 'description': 'review'}],
+                      'review': {'agent': 'claude'}}
+        with self.assertRaises(HubError) as error:
+            validate(acceptance)
+        self.assertEqual(error.exception.code, 'INVALID_ARGUMENT')
+        self.assertIn('record_verification', str(error.exception))
+        validate({'criteria': acceptance['criteria']})  # manual content_review stays valid
+
     def test_switch_executor_starts_fresh_session_and_handoff(self):
         ident = self.submit([{'id': 'f', 'kind': 'file_exists', 'path': 'missing.txt'}])
         self.wait(ident)

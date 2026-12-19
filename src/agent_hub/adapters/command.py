@@ -11,7 +11,18 @@ from .base import executable_available, resolve_executable
 from ..models import HubError
 from ..plugins import Executor, validate_result
 from ..processes import SpawnError, environment, run_process
-from ..review import strict_json
+
+
+def strict_json(text):
+    """json.loads that rejects duplicate keys and NaN/Infinity, so a bridge cannot smuggle ambiguous output."""
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(keys) != len(set(keys)):
+            raise ValueError('JSON 含重复键')
+        return dict(items)
+    def constant(name):
+        raise ValueError('JSON 含非标准常量 ' + name)
+    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
 
 SCHEMA = 'agent-hub.command.v1'
 MAX_RESPONSE_CHARS = 1024 * 1024
