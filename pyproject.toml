@@ -31,6 +31,7 @@ where = ["src"]
 agent_hub = [
     "skills/*/SKILL.md",
     "skills/*/templates/*.md",
+    "skills/*/references/*.md",
     "dashboard_static/*.html",
     "dashboard_static/*.css",
     "dashboard_static/*.mjs",
