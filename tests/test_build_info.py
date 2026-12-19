@@ -56,6 +56,23 @@ class BuildInfoTests(unittest.TestCase):
         report = build_info.compare(daemon={}, package_dir=self.package, repo=self.repo)
         self.assertEqual(report['stale'], ['daemon'])
 
+    def test_mcp_is_stale_only_when_a_module_it_loaded_changed(self):
+        from types import SimpleNamespace
+        (self.package / 'daemon.py').write_text('B = 1\n')
+        mcp = build_info.capture(self.package, self.repo)
+        loaded = {'agent_hub.service': SimpleNamespace(__file__=str(self.package / 'service.py')),
+                  'agent_hub.builtin': SimpleNamespace(__file__=None)}
+        check = lambda: build_info.compare(mcp=mcp, package_dir=self.package, repo=self.repo, loaded=loaded)
+        (self.package / 'daemon.py').write_text('B = 2\n')  # the MCP server never loads the daemon side
+        self.assertEqual(check()['stale'], [])
+        (self.package / 'service.py').write_text('A = 9\n')
+        report = check()
+        self.assertEqual(report['stale'], ['mcp'])
+        self.assertEqual(report['mcp']['changed'], ['service.py'])
+        # Another process's MCP build has no per-module record here: the whole digest decides.
+        other = dict(mcp, pid=mcp['pid'] + 1)
+        self.assertEqual(build_info.compare(mcp=other, package_dir=self.package, repo=self.repo)['stale'], ['mcp'])
+
     def test_not_a_git_checkout_still_has_a_digest(self):
         plain = Path(self.tmp.name) / 'plain' / 'agent_hub'
         plain.mkdir(parents=True)
