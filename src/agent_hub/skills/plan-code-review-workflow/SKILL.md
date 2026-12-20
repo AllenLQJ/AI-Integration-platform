@@ -42,7 +42,7 @@ description: Quota-aware Plan → Code → Review → Real-world Acceptance → 
 
 ## 3. 阶段 2：编码
 
-- **按依赖图派发**：一个任务的全部前置任务审核通过并合并到 main 后，才派发它（`edit_worktree` 从 main 的 HEAD 建工作区）。
+- **按依赖图派发**：一个任务的全部前置任务审核通过并合并到 main 后，才派发它（`edit_worktree` 默认从 main 的 HEAD 建工作区；批次模式传 `base_ref` 从 `stage/<batch>` 建）。
 - **单一写入方**：路由表、全局 store、依赖与构建配置、设计令牌等共享入口文件，在 plan 里指定唯一写入任务；其他任务需要改时登记，由该任务的执行器修改，总控不代写。
 - 编码者只拿 `SPEC.md` + 自己那条任务；完成后自行提交并报告 SHA。确实无法提交的执行器由代跑检查的备用执行器代为提交（见第 6 节），总控不代劳。派任务时，总控可判断「沙箱/权限/git/持久化」类任务直接从 `antigravity_claude` 起步（可，不是硬规则；见分工铁律 2）。
 - 单测用夹具数据；依赖真实产物的验收单列为门禁任务（`G-*`）。
@@ -62,7 +62,7 @@ description: Quota-aware Plan → Code → Review → Real-world Acceptance → 
 
 ## 6. 执行器限制与固定做法（设计时直接写进 plan）
 
-设计时读 `references/executor-limits.md`，把对应做法直接写进 plan。要点：默认不开沙箱，执行器自己跑测试并提交，总控本机重跑一次；`read_only` 只由提示词约束，`get_result` 出现 `workspace_modified` 时总控须核对；`merge_blocked=true` 时核对后才合并；审核快照和临时工作区放在仓库外。
+设计时读 `references/executor-limits.md`，把对应做法直接写进 plan。要点：默认不开沙箱（Antigravity 的 seatbelt 与当前 agy 不兼容，见该文件），执行器自己跑测试并提交，总控本机重跑一次；`read_only` 只由提示词约束，`get_result` 出现 `workspace_modified` 时总控须核对；`merge_blocked=true` 时核对后才合并；审核快照和临时工作区放在仓库外。
 
 ## 7. 按风险分三档（默认入口）
 
@@ -77,7 +77,7 @@ description: Quota-aware Plan → Code → Review → Real-world Acceptance → 
 通用规则：
 - **返工合并**：把一轮审核的所有意见合成一个返工任务，返工期间只跑相关测试文件，完整全量只在合并前跑一次。
 - **升级链**仍按分工铁律 2，但"连续 2 轮审核不过才升档"只适用于核心模块；小改动和普通功能测试不过两次就换执行器。
-- **批量**：同一大步内的多个相关任务打包成一个需求派出，合并到暂存分支，跑一次全量后再快进 `main`。
+- **批量**：用户一次批准一批目标后离开时，按 `references/batch-mode.md` 单会话推进：各条目从 `stage/<batch>` 建工作区，验过的候选用 `git update-ref` 带旧值快进 stage，不动 `main`、不推送；总控离线即停；批末全量通过后由用户裁决是否快进 `main`。
 - **路线检查点**：开始长路线（多个任务的计划）前，先向用户确认目标和前提是否仍成立；做到一半发现收益不明显，立即停下来问，不要把路线做完。
 
 ## 8. 阶段 5：合并与清理（总控）

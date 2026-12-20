@@ -22,7 +22,7 @@ Before the first task in a session, call `list_agents` to check which executors 
 Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least-privileged `mode` the target advertises:
 - `text_only`: only on executors that advertise it (for example `claude`). `codex` and `antigravity` do not; use `read_only` for their reviews.
 - `read_only`: local-repo research, plan review, code review, diagnosis.
-- `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD. Dispatch order: `plan-code-review-workflow` §3.
+- `edit_worktree`: any code change, with a valid Git repository `cwd`. The daemon creates `hub/<task_id>` from the current HEAD, or from `base_ref` (branch or SHA, `edit_worktree` only) when given; batch mode passes `stage/<batch>` (`plan-code-review-workflow` `references/batch-mode.md`). Dispatch order: `plan-code-review-workflow` §3.
 - `delegate`: browser backup (`muse`) or external research on `antigravity_hydrogen`. Limits: `plan-code-review-workflow` §6.
 - Prompts reference `SPEC.md` and the single task in `docs/plan.md`, and state the allowed file scope.
 - Call `record_activity` at each stage change, escalation and review verdict (`plan-code-review-workflow` §9).
@@ -37,7 +37,7 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 ### 5. Pin the SHA, Run Checks, Review
 Every review and check run targets one exact commit. Review materials and the empty-diff rule: `plan-code-review-workflow` §4.
 - **Executors that commit themselves** (`antigravity`, `antigravity_hydrogen`, `codex` / `codex_sol`; sandboxes are off by default) commit on `hub/<task_id>` and report the SHA. Verify it against `get_result` and the branch tip. The controller does not apply the diff by hand (分工铁律 5).
-- **Executors that truly cannot commit** (a re-enabled sandbox cannot write the git index): `antigravity_hydrogen`, not the controller, creates `review/<task_id>` from main, applies the diff and untracked files from `get_result`, and commits. Commit trailers: `plan-code-review-workflow` §9.
+- **Executors that truly cannot commit** (a re-enabled sandbox cannot write the git index; Antigravity under seatbelt cannot run any command at all): `antigravity_hydrogen`, not the controller, creates `review/<task_id>` from main, applies the diff and untracked files from `get_result`, and commits. Commit trailers: `plan-code-review-workflow` §9.
 - **Check run**: the controller runs it in its own terminal, not through a model. In a detached checkout of the SHA (`git checkout --detach <SHA>`), `git rev-parse HEAD` must equal it or the run fails; then typecheck / lint / test / build through local entry points (`npm run …`, `python -m …`). Read only the last lines and archive them with the SHA. `antigravity_hydrogen` is a backup only when the controller is absent. Which suite: `plan-code-review-workflow` §8.
 - **Review**: `submit_task` under the same `work_item_id` with `relation="review"`, `related_task_id=<target_task_id>`, the reviewer from the role table, and `read_only` (or `text_only` where supported). `related_task_id` does not mount the implementation worktree, so the prompt must carry the §4 materials. Reviewer reply rules: 分工铁律 4 and §11.
 - P0/P1 → `submit_task(..., relation="rework", related_task_id=<review_or_target_task_id>)`; the receiving role follows 分工铁律 2.
