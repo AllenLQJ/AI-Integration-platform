@@ -194,9 +194,11 @@ class WorkspaceIntegrityMixin:
         """Why another branch changed during this task, if Hub can tell; None otherwise.
 
         Only changes that cannot lose commits are attributed: an added branch, a
-        deleted branch whose tip is still on another branch, and a fast-forward
-        of another active Hub task's branch. Anything else, and any git error,
-        stays unexplained so it still blocks the merge.
+        deleted branch whose tip is still on another branch, a fast-forward of
+        another active Hub task's branch, and a fast-forward of a branch in the
+        controller namespaces (``controller_ref_prefixes``, e.g. review/ and
+        stage/). Any other move (rewind, jump to an unrelated commit), and any
+        git error, stays unexplained so it still blocks the merge.
         """
         ref, change = item.get('ref'), item.get('change')
         if not isinstance(ref, str) or not ref.startswith('refs/heads/'):
@@ -226,6 +228,8 @@ class WorkspaceIntegrityMixin:
                     return 'controller_namespace'
                 if change == 'deleted' and commit_reachable_from_branches(cwd, item.get('before')):
                     return 'controller_namespace'
+                if change == 'moved' and is_fast_forward(cwd, item.get('before'), item.get('after')):
+                    return 'controller_namespace'
             return None
         except (HubError, OSError, subprocess.SubprocessError):
             return None
@@ -246,7 +250,7 @@ class WorkspaceIntegrityMixin:
         if unexplained:
             return dict(info, changed=unexplained, attributed=attributed)
         return {'status': 'attributed', 'changed': [], 'attributed': attributed, 'merge_blocked': False,
-                'note': '其他分支的变化均来自 Hub 自身任务的分支或总控命名空间，未阻断合并'}
+                'note': '其他分支的变化均来自 Hub 自身任务的分支，或总控命名空间内的新增、可达删除与快进，未阻断合并'}
 
     @staticmethod
     def _ref_integrity_summary(result):

@@ -355,6 +355,82 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertTrue(result.get('merge_blocked'))
         self.assertTrue(task.get('workspace_quarantined'))
 
+    def _controller_move(self, branch, request_id, choose_target):
+        """Create `branch` at main, then during the task move it to choose_target(workspace, before)."""
+        service = Service(self.root / 'data', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+        git(self.repo, 'branch', branch)
+        before = git(self.repo, 'rev-parse', 'refs/heads/' + branch).decode().strip()
+
+        def move(task):
+            target = Path(task['workspace'])
+            after = choose_target(target, before)
+            git(target, 'update-ref', 'refs/heads/' + branch, after, before)
+
+        task, result, _ = self._run_edit_task(service, request_id, move)
+        return task, result
+
+    @staticmethod
+    def _descendant(target, before):
+        (target / 'tracked.txt').write_text('base\nstaged\n', encoding='utf-8')
+        git(target, 'commit', '-qam', 'candidate')
+        return git(target, 'rev-parse', 'HEAD').decode().strip()
+
+    def test_controller_fast_forward_of_stage_branch_is_attributed(self):
+        task, result = self._controller_move('stage/x', 'req-stage-ff', self._descendant)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'attributed', info)
+        self.assertEqual([(i['ref'], i['change'], i['attributed_to']) for i in info['attributed']],
+                         [('refs/heads/stage/x', 'moved', 'controller_namespace')])
+        self.assertIs(info.get('merge_blocked'), False)
+        self.assertIsNot(result.get('merge_blocked'), True)
+        self.assertFalse(task.get('workspace_quarantined'))
+
+    def test_controller_fast_forward_of_review_branch_is_attributed(self):
+        task, result = self._controller_move('review/x', 'req-review-ff', self._descendant)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'attributed', info)
+        self.assertEqual([(i['ref'], i['attributed_to']) for i in info['attributed']],
+                         [('refs/heads/review/x', 'controller_namespace')])
+        self.assertIs(info.get('merge_blocked'), False)
+        self.assertIsNot(result.get('merge_blocked'), True)
+        self.assertFalse(task.get('workspace_quarantined'))
+
+    def test_controller_branch_rewind_still_blocks(self):
+        # stage/x starts one commit ahead of the init commit, then is moved back to it.
+        git(self.repo, 'checkout', '-q', '-b', 'tmp-ahead')
+        (self.repo / 'tracked.txt').write_text('base\nahead\n', encoding='utf-8')
+        git(self.repo, 'commit', '-qam', 'ahead')
+        git(self.repo, 'checkout', '-q', 'main')
+        git(self.repo, 'branch', 'stage/x', 'tmp-ahead')
+        git(self.repo, 'branch', '-D', 'tmp-ahead')
+        before = git(self.repo, 'rev-parse', 'refs/heads/stage/x').decode().strip()
+        service = Service(self.root / 'data', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+
+        def rewind(task):
+            git(Path(task['workspace']), 'update-ref', 'refs/heads/stage/x', 'refs/heads/main', before)
+
+        task, result, _ = self._run_edit_task(service, 'req-stage-rewind', rewind)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'changed', info)
+        self.assertEqual([(i['ref'], i['change']) for i in info['changed']], [('refs/heads/stage/x', 'moved')])
+        self.assertFalse(info.get('attributed'))
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+
+    def test_controller_branch_moved_to_unrelated_commit_still_blocks(self):
+        def orphan(target, before):
+            return git(target, 'commit-tree', 'HEAD^{tree}', '-m', 'orphan').decode().strip()
+
+        task, result = self._controller_move('stage/x', 'req-stage-orphan', orphan)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'changed', info)
+        self.assertEqual([(i['ref'], i['change']) for i in info['changed']], [('refs/heads/stage/x', 'moved')])
+        self.assertFalse(info.get('attributed'))
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+
     def test_safe_config_and_env_prevent_hooks_fsmonitor_and_ext_diff(self):
         hook_marker = self.root / 'hook_triggered.txt'
         fsmon_marker = self.root / 'fsmon_triggered.txt'
