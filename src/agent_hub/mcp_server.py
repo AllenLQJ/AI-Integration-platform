@@ -97,7 +97,7 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 mode: str, timeout_seconds: int = 1800, context: dict | None = None, acceptance: dict | None = None,
                 node_id: str | None = None, work_item_id: str | None = None,
                 relation: str | None = None, related_task_id: str | None = None,
-                controller: str | None = None) -> dict:
+                controller: str | None = None, base_ref: str | None = None) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
@@ -108,8 +108,11 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     permissions 返回限制执行方及允许写入等信息。
     content_review 条件由总控审核后用 record_verification 登记（自动审核已移除，acceptance.review 会被拒绝）。
     迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。
-    controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。"""
+    controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。
+    base_ref：edit_worktree 可选，指定建工作区的基线 ref 或 SHA，默认 HEAD；其他模式与远程节点传入会报 INVALID_ARGUMENT。"""
     arguments = dict(locals())
+    if arguments['base_ref'] is None:
+        arguments.pop('base_ref')  # Unset: keep the request identical to older Hubs.
     automatic = controller is None
     if automatic:
         arguments['controller'] = default_controller()

@@ -128,5 +128,92 @@ class ServiceDispatchTests(unittest.TestCase):
                                                                'activity': {'kind': 'message', 'text': 'noted'}}), recorded)
 
 
+class SubmitBaseRefTests(unittest.TestCase):
+    def setUp(self):
+        from hub_fixtures import git
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'main')
+        git(self.repo, 'config', 'user.email', 'test@example.com')
+        git(self.repo, 'config', 'user.name', 'test')
+        (self.repo / 'tracked.txt').write_text('base\n', encoding='utf-8')
+        git(self.repo, 'add', 'tracked.txt')
+        git(self.repo, 'commit', '-m', 'init')
+        git(self.repo, 'checkout', '-q', '-b', 'stage/b')
+        (self.repo / 'tracked.txt').write_text('base\nstaged\n', encoding='utf-8')
+        git(self.repo, 'commit', '-qam', 'staged')
+        self.stage = git(self.repo, 'rev-parse', 'HEAD').decode().strip()
+        git(self.repo, 'checkout', '-q', 'main')
+        self.service = Service(self.root / 'data', {'fake': Fake()})
+        self.addCleanup(self.service.close)
+
+    def args(self, request_id, **extra):
+        from hub_fixtures import with_work_item
+        return with_work_item(self.service, dict(request_id=request_id, agent='fake', prompt='hi',
+                                                 cwd=str(self.repo), mode='edit_worktree', **extra))
+
+    def code(self, arguments):
+        with self.assertRaises(HubError) as error:
+            self.service.call('submit_task', arguments)
+        return error.exception.code
+
+    def wait(self, ident):
+        import time
+        for _ in range(250):
+            task = self.service.store.get(ident)
+            if self.service.call('get_result', {'task_id': ident})['ready']:
+                return task
+            time.sleep(.02)
+        self.fail('task did not finish')
+
+    def test_base_ref_only_for_edit_worktree(self):
+        arguments = self.args('ro', base_ref='stage/b')
+        arguments['mode'] = 'read_only'
+        self.assertEqual(self.code(arguments), 'INVALID_ARGUMENT')
+        self.assertIsNone(self.service.store.by_request('ro'))
+
+    def test_malformed_base_ref_rejected_at_submit(self):
+        for i, bad in enumerate(['', '-x', '--output=/tmp/x', 'a b', 'a..b', 'a~1', 'a^', 'a:b', 'a?', 'a*',
+                                 'a[', 'a\\b', 'a\x01', 'main@{1}', 'x' * 201, 7]):
+            with self.subTest(base_ref=bad):
+                self.assertEqual(self.code(self.args('bad%d' % i, base_ref=bad)), 'INVALID_ARGUMENT')
+                self.assertIsNone(self.service.store.by_request('bad%d' % i))
+
+    def test_base_ref_is_part_of_the_idempotency_digest(self):
+        first = self.service.call('submit_task', self.args('same', base_ref='stage/b'))
+        again = self.service.call('submit_task', self.args('same', base_ref='stage/b'))
+        self.assertEqual(first['id'], again['id'])
+        self.assertEqual(self.code(self.args('same', base_ref='main')), 'REQUEST_CONFLICT')
+        self.assertEqual(self.code(self.args('same')), 'REQUEST_CONFLICT')
+
+    def test_edit_worktree_starts_from_resolved_base_ref(self):
+        task = self.wait(self.service.call('submit_task', self.args('ok', base_ref='stage/b'))['id'])
+        self.assertEqual(task['state'], 'succeeded')
+        self.assertEqual(task['baseline'], self.stage)
+
+    def test_unresolvable_base_ref_fails_task_without_worktree(self):
+        task = self.wait(self.service.call('submit_task', self.args('missing', base_ref='stage/missing'))['id'])
+        result = self.service.call('get_result', {'task_id': task['id']})
+        self.assertEqual(task['state'], 'failed')
+        self.assertEqual(result['error_code'], 'INVALID_ARGUMENT')
+        self.assertFalse((self.root / 'data' / 'worktrees' / task['id']).exists())
+
+    def test_remote_node_or_executor_rejects_base_ref(self):
+        self.service.nodes.register('far', 'linux', 'far-host', {'fake': ['edit_worktree']}, 'ssh')
+        self.assertEqual(self.code(self.args('remote-node', base_ref='stage/b', node_id='far')), 'INVALID_ARGUMENT')
+        self.assertIsNone(self.service.store.by_request('remote-node'))
+
+        class RemoteLike(Fake):
+            cancel_scope = 'remote_hub_task'
+        self.service.adapters['remote'] = RemoteLike()
+        arguments = self.args('remote-agent', base_ref='stage/b')
+        arguments['agent'] = 'remote'
+        self.assertEqual(self.code(arguments), 'INVALID_ARGUMENT')
+        self.assertIsNone(self.service.store.by_request('remote-agent'))
+
+
 if __name__ == '__main__':
     unittest.main()

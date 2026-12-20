@@ -426,6 +426,30 @@ def is_fast_forward(cwd, old, new):
     return run_safe_git(cwd, 'merge-base', '--is-ancestor', old, new).returncode == 0
 
 
+_BASE_REF_FORBIDDEN = re.compile(r'[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{')
+
+
+def validate_base_ref(base_ref):
+    """Reject base_ref values that are not plain git ref names or SHAs (raises INVALID_ARGUMENT)."""
+    if (not isinstance(base_ref, str) or not base_ref or len(base_ref) > 200
+            or base_ref.startswith('-') or _BASE_REF_FORBIDDEN.search(base_ref)):
+        raise HubError('INVALID_ARGUMENT',
+                       'base_ref 须为 1–200 字符的 git ref 名或提交 SHA，不能以 - 开头，'
+                       '不能含空白、控制字符、..、@{ 或 ~^:?*[\\')
+    return base_ref
+
+
+def resolve_base_ref(cwd, base_ref):
+    """Resolve base_ref to a full commit SHA with hardened git; INVALID_ARGUMENT when it is not a commit."""
+    validate_base_ref(base_ref)
+    result = run_safe_git(cwd, 'rev-parse', '--verify', '--quiet', '--end-of-options', base_ref + '^{commit}')
+    sha = result.stdout.strip() if result.returncode == 0 else ''
+    if not _SHA_RE.fullmatch(sha):
+        raise HubError('INVALID_ARGUMENT', 'base_ref 无法解析为提交：' + base_ref,
+                       {'base_ref': base_ref})
+    return sha
+
+
 def git_common_dir(cwd):
     """Resolve the repository's git common directory using a hardened git call."""
     base = Path(cwd).resolve()
@@ -945,7 +969,11 @@ class WorktreeBackend(IsolationBackend):
         if git(cwd, 'status', '--porcelain', '--untracked-files=no').strip():
             raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
         excluded = list(filter(None, git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
-        baseline = git(cwd, 'rev-parse', 'HEAD').strip()
+        base_ref = task.get('base_ref')
+        if base_ref is None:
+            baseline = git(cwd, 'rev-parse', 'HEAD').strip()
+        else:
+            baseline = resolve_base_ref(cwd, base_ref)
         expected_commondir = git_common_dir(cwd)
         self.root.mkdir(parents=True, exist_ok=True)
         target = self.root / task['id']

@@ -171,6 +171,68 @@ class WorkspaceArtifactTests(unittest.TestCase):
         self.assertLess(len(artifacts.get("diff", "")), 40_000)
 
 
+class BaseRefTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / 'repo'
+        self.repo.mkdir()
+        git(self.repo, 'init', '-b', 'main')
+        git(self.repo, 'config', 'user.email', 'test@example.com')
+        git(self.repo, 'config', 'user.name', 'test')
+        (self.repo / 'tracked.txt').write_text('base\n', encoding='utf-8')
+        git(self.repo, 'add', 'tracked.txt')
+        git(self.repo, 'commit', '-m', 'init')
+        self.head = self._rev('HEAD')
+        # stage/b is one commit ahead of main; HEAD stays on main.
+        git(self.repo, 'checkout', '-q', '-b', 'stage/b')
+        (self.repo / 'tracked.txt').write_text('base\nstaged\n', encoding='utf-8')
+        git(self.repo, 'commit', '-qam', 'staged')
+        self.stage = self._rev('HEAD')
+        git(self.repo, 'checkout', '-q', 'main')
+        self.ws = Workspaces(self.root / 'data')
+
+    def _rev(self, ref, cwd=None):
+        return git(cwd or self.repo, 'rev-parse', ref).decode().strip()
+
+    def _branches(self):
+        return git(self.repo, 'for-each-ref', '--format=%(refname)', 'refs/heads').decode().split()
+
+    def test_without_base_ref_uses_head(self):
+        prepared = self.ws.prepare(dict(id='t-head', cwd=str(self.repo), mode='edit_worktree'))
+        self.assertEqual(prepared['baseline'], self.head)
+        self.assertEqual(self._rev('HEAD', prepared['workspace']), self.head)
+        self.assertEqual(prepared['workspace_branch'], 'hub/t-head')
+
+    def test_base_ref_branch_name_resolves_to_its_commit(self):
+        prepared = self.ws.prepare(dict(id='t-branch', cwd=str(self.repo), mode='edit_worktree',
+                                        base_ref='stage/b'))
+        self.assertEqual(prepared['baseline'], self.stage)
+        self.assertEqual(self._rev('HEAD', prepared['workspace']), self.stage)
+        self.assertEqual(self._rev('HEAD'), self.head, 'host checkout must not move')
+
+    def test_base_ref_full_sha(self):
+        prepared = self.ws.prepare(dict(id='t-sha', cwd=str(self.repo), mode='edit_worktree',
+                                        base_ref=self.stage))
+        self.assertEqual(prepared['baseline'], self.stage)
+        self.assertEqual(self._rev('HEAD', prepared['workspace']), self.stage)
+
+    def test_invalid_base_ref_is_rejected_without_leftovers(self):
+        from agent_hub.models import HubError
+        before = self._branches()
+        for i, bad in enumerate(['stage/missing', '-q', '--output=/tmp/x', 'main..stage/b', 'main^', 'a b',
+                                 'main@{1}', '', 'x' * 201]):
+            ident = 't-bad%d' % i
+            with self.subTest(base_ref=bad):
+                with self.assertRaises(HubError) as ctx:
+                    self.ws.prepare(dict(id=ident, cwd=str(self.repo), mode='edit_worktree', base_ref=bad))
+                self.assertEqual(ctx.exception.code, 'INVALID_ARGUMENT')
+                self.assertFalse((self.root / 'data' / 'worktrees' / ident).exists())
+        self.assertEqual(self._branches(), before)
+        self.assertEqual(len(git(self.repo, 'worktree', 'list').decode().strip().splitlines()), 1)
+
+
 class DiffStatTests(unittest.TestCase):
     def test_tracked_new_deleted_and_untracked_excerpts(self):
         from agent_hub.workspaces import diff_stat

@@ -11,7 +11,7 @@ from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError, TERMINAL, redact
 from . import quarantine
 from .store import Store
 from .gateway import Gateway, result_fields
-from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, workspace_key
+from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, validate_base_ref, workspace_key
 from .verification import Verification, validate
 from .scheduler import EXECUTION_LOST_GRACE_SECONDS, SchedulerMixin
 from .workspace_integrity import WorkspaceIntegrityMixin
@@ -223,7 +223,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
 
     def _tool_submit_task(self, arguments):
         allowed = {'request_id', 'agent', 'prompt', 'cwd', 'mode', 'timeout_seconds', 'context',
-                   'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id', 'controller'}
+                   'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id', 'controller',
+                   'base_ref'}
         if set(arguments) - allowed:
             raise HubError('INVALID_ARGUMENT', '不允许设置内部任务字段')
         args = dict(arguments)
@@ -479,7 +480,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         return result
 
     def submit(self, request_id, agent, prompt, cwd, mode, timeout_seconds=1800, context=None, acceptance=None, node_id=None,
-               controller=None, **internal):
+               controller=None, base_ref=None, **internal):
         if not isinstance(request_id, str) or not request_id or len(request_id) > 200:
             raise HubError('INVALID_ARGUMENT', 'request_id 需要非空字符串，最多 200 字符')
         if not isinstance(prompt, str) or not prompt or len(prompt) > 100000:
@@ -489,6 +490,10 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if controller is not None and (not isinstance(controller, str)
                                        or not re.fullmatch(r'[A-Za-z0-9._-]{1,64}', controller)):
             raise HubError('INVALID_ARGUMENT', 'controller 须为 1–64 位字母、数字、点、下划线或连字符')
+        if base_ref is not None:
+            if mode != 'edit_worktree':
+                raise HubError('INVALID_ARGUMENT', 'base_ref 仅适用于 edit_worktree 模式')
+            validate_base_ref(base_ref)
         work_item_id = internal.pop('work_item_id', None)
         work_relation = internal.pop('work_relation', None)
         work_related_task_id = internal.pop('work_related_task_id', None)
@@ -504,6 +509,9 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             spec['work_related_task_id'] = work_related_task_id
         if node_id is not None:
             spec['node_id'] = node_id
+        if base_ref is not None:
+            # Part of the idempotency digest: same request_id with another base_ref conflicts.
+            spec['base_ref'] = base_ref
         validate(acceptance)
         if acceptance is not None:
             spec['acceptance'] = acceptance
@@ -518,9 +526,13 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 raise HubError('NODE_UNAVAILABLE', '节点未声明对应执行器与模式')
             if node['transport'] == 'local' and node_id != self.nodes.local_id:
                 raise HubError('NODE_UNAVAILABLE', '接收节点没有本机任务执行路由')
+            if base_ref is not None and (node['transport'] != 'local' or node_id != self.nodes.local_id):
+                raise HubError('INVALID_ARGUMENT', '远程节点不支持 base_ref；仅本机 edit_worktree 可指定基线')
         if agent not in self.adapters:
             raise HubError('AGENT_UNAVAILABLE', '执行器未配置')
         adapter = self.adapters[agent]
+        if base_ref is not None and getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'}:
+            raise HubError('INVALID_ARGUMENT', '远程执行器不支持 base_ref；仅本机 edit_worktree 可指定基线')
         if mode == 'continue' or mode not in adapter.capabilities:
             raise HubError('UNSUPPORTED_MODE', '执行器不支持此模式；可提交模式：' +
                            ', '.join(m for m in adapter.capabilities if m != 'continue'))
