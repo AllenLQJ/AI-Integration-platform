@@ -531,7 +531,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if agent not in self.adapters:
             raise HubError('AGENT_UNAVAILABLE', '执行器未配置')
         adapter = self.adapters[agent]
-        if base_ref is not None and getattr(adapter, 'cancel_scope', None) in {'remote_session', 'remote_hub_task'}:
+        # cancel_scope='remote_session' 仅表示模型会话在云端，与工作区位置无关；只有转发到另一台 Hub 的 remote_hub_task 才不在本机建 worktree。
+        if base_ref is not None and getattr(adapter, 'cancel_scope', None) == 'remote_hub_task':
             raise HubError('INVALID_ARGUMENT', '远程执行器不支持 base_ref；仅本机 edit_worktree 可指定基线')
         if mode == 'continue' or mode not in adapter.capabilities:
             raise HubError('UNSUPPORTED_MODE', '执行器不支持此模式；可提交模式：' +

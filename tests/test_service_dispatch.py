@@ -201,6 +201,16 @@ class SubmitBaseRefTests(unittest.TestCase):
         self.assertEqual(result['error_code'], 'INVALID_ARGUMENT')
         self.assertFalse((self.root / 'data' / 'worktrees' / task['id']).exists())
 
+    def test_remote_session_local_executor_accepts_base_ref(self):
+        class RemoteSessionLocal(Fake):
+            cancel_scope = 'remote_session'
+        self.service.adapters['cloud_local'] = RemoteSessionLocal()
+        arguments = self.args('remote-session-ok', base_ref='stage/b')
+        arguments['agent'] = 'cloud_local'
+        task = self.wait(self.service.call('submit_task', arguments)['id'])
+        self.assertEqual(task['state'], 'succeeded')
+        self.assertEqual(task['baseline'], self.stage)
+
     def test_remote_node_or_executor_rejects_base_ref(self):
         self.service.nodes.register('far', 'linux', 'far-host', {'fake': ['edit_worktree']}, 'ssh')
         self.assertEqual(self.code(self.args('remote-node', base_ref='stage/b', node_id='far')), 'INVALID_ARGUMENT')

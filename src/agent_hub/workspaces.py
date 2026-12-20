@@ -967,7 +967,7 @@ class WorktreeBackend(IsolationBackend):
         if task['mode'] in {'read_only', 'text_only', 'delegate'}:
             return {'workspace': str(cwd), 'workspace_isolation': self.name}
         if git(cwd, 'status', '--porcelain', '--untracked-files=no').strip():
-            raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 使用 HEAD 基线，不复制本地修改')
+            raise HubError('DIRTY_WORKSPACE', '已跟踪文件存在未提交修改；edit_worktree 从 HEAD 或 base_ref 指定的提交建工作区，不复制本地修改')
         excluded = list(filter(None, git(cwd, 'ls-files', '--others', '--exclude-standard', '-z').split('\0')))
         base_ref = task.get('base_ref')
         if base_ref is None:
