@@ -1,11 +1,19 @@
 """Property-based tests for cross-platform command quoting and remote path validation."""
 import base64
 import json
+import os
 import re
 import shlex
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
+
+import hypothesis.configuration
+
+hypothesis.configuration.set_hypothesis_home_dir(
+    os.path.join(tempfile.gettempdir(), f'agent-hub-hypothesis-{os.getpid()}')
+)
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -25,12 +33,41 @@ _SHELL_TEXT = st.text(
     min_size=0,
     max_size=60,
 )
+_DANGEROUS_CHARS = "$`\\\"'! \n*~;|&é中文🚀"
+_DANGEROUS_SHELL_TEXT = st.one_of(
+    st.text(alphabet=st.sampled_from(list(_DANGEROUS_CHARS)), min_size=0, max_size=30),
+    st.builds(
+        lambda prefix, mid, suffix: f'{prefix}{mid}{suffix}',
+        st.sampled_from(['', '$HOME', '`id`', '$(echo x)', '~/', 'a\\b', '"x"', "'y'", '!$', '*']),
+        st.text(alphabet=st.sampled_from(list(_DANGEROUS_CHARS)), min_size=0, max_size=12),
+        st.sampled_from(['', '$PATH', '\n', ' ; | &', '中文', '']),
+    ),
+    _SHELL_TEXT,
+)
 _NONEMPTY_NO_CTRL = st.text(
     alphabet=st.characters(blacklist_categories=('Cc', 'Cs')),
     min_size=1,
     max_size=40,
 )
+_DANGEROUS_PATH_CHARS = "$`\\\"'! *~;|&é中文🚀"
+_DANGEROUS_PATH_SEGMENT = st.one_of(
+    st.text(alphabet=st.sampled_from(list(_DANGEROUS_PATH_CHARS)), min_size=1, max_size=24),
+    st.sampled_from(['$HOME', '`id`', '$(pwd)', '~user', 'a\\b', '"q"', "'s'", '!x', '*;&|', '中文 dir']),
+    _NONEMPTY_NO_CTRL.filter(lambda s: '/' not in s),
+)
 _PS_QUOTES = frozenset("'\u2018\u2019\u201a\u201b")
+
+
+def _run_posix_shell_roundtrip(command_str: str) -> list[bytes]:
+    """Execute a POSIX shell-quoted command string via /bin/sh and return raw argv bytes."""
+    proc = subprocess.run(
+        ['/bin/sh', '-c', f'set -- {command_str}; printf "%s\\0" "$@"'],
+        capture_output=True,
+        check=True,
+    )
+    if not proc.stdout.endswith(b'\x00'):
+        raise AssertionError(f'Expected NUL-terminated output from /bin/sh, got {proc.stdout!r}')
+    return proc.stdout[:-1].split(b'\x00')
 
 
 def _unescape_ps_single_quoted(literal: str) -> str:
@@ -110,10 +147,10 @@ def _extract_ps_process_fields(script: str) -> tuple[str, str]:
 
 class CommandQuotingPropertyTests(unittest.TestCase):
     @settings(max_examples=80, deadline=None, derandomize=True, database=None)
-    @given(argv=st.lists(_SHELL_TEXT, min_size=1, max_size=8))
+    @given(argv=st.lists(_DANGEROUS_SHELL_TEXT, min_size=1, max_size=8))
     def test_posix_shlex_join_round_trips(self, argv):
         joined = shlex.join(argv)
-        self.assertEqual(shlex.split(joined), argv)
+        self.assertEqual(_run_posix_shell_roundtrip(joined), [arg.encode('utf-8') for arg in argv])
 
     @settings(max_examples=80, deadline=None, derandomize=True, database=None)
     @given(value=_SHELL_TEXT)
@@ -124,6 +161,7 @@ class CommandQuotingPropertyTests(unittest.TestCase):
     @settings(max_examples=80, deadline=None, derandomize=True, database=None)
     @given(argv=st.lists(_SHELL_TEXT, min_size=1, max_size=8))
     def test_windows_list2cmdline_round_trips(self, argv):
+        """Verify Windows cmdline quoting via CommandLineToArgvW parser (native cmd.exe unavailable on macOS/POSIX)."""
         # Empty string in list2cmdline becomes '""' which parses back to ''.
         cmdline = subprocess.list2cmdline(argv)
         self.assertEqual(_parse_windows_cmdline(cmdline), argv)
@@ -135,6 +173,7 @@ class CommandQuotingPropertyTests(unittest.TestCase):
         shell=st.sampled_from(['cmd', 'powershell']),
     )
     def test_powershell_command_preserves_argv_without_unescaped_metachars(self, exe, args, shell):
+        """Verify Windows launcher & UTF-16LE EncodedCommand structurally (native PowerShell unavailable on macOS/POSIX)."""
         argv = [exe, *args]
         cmd = powershell_command(argv, shell)
         self.assertLessEqual(len(cmd), 8000)
@@ -161,10 +200,10 @@ class CommandQuotingPropertyTests(unittest.TestCase):
         self.assertEqual(inner_exe, exe)
         self.assertEqual(_parse_windows_cmdline(inner_args), args)
 
-    @settings(max_examples=30, deadline=None, derandomize=True, database=None)
+    @settings(max_examples=40, deadline=None, derandomize=True, database=None)
     @given(
-        seg1=_NONEMPTY_NO_CTRL.filter(lambda s: '/' not in s),
-        seg2=_NONEMPTY_NO_CTRL.filter(lambda s: '/' not in s),
+        seg1=_DANGEROUS_PATH_SEGMENT,
+        seg2=_DANGEROUS_PATH_SEGMENT,
     )
     def test_ssh_client_posix_command_round_trips_special_paths(self, seg1, seg2):
         py_path = f'/{seg1}/python3'
@@ -180,10 +219,11 @@ class CommandQuotingPropertyTests(unittest.TestCase):
             res = client.call('list_agents', {'filter': 'all'})
         self.assertEqual(res, {'ok': True})
         remote_cmd = captured['argv'][-1]
-        self.assertEqual(
-            shlex.split(remote_cmd),
-            [py_path, '-X', 'utf8', '-m', 'agent_hub', 'rpc', 'list_agents', '--arguments', '-', '--data-dir', data_dir],
-        )
+        expected_argv = [
+            py_path, '-X', 'utf8', '-m', 'agent_hub', 'rpc',
+            'list_agents', '--arguments', '-', '--data-dir', data_dir,
+        ]
+        self.assertEqual(_run_posix_shell_roundtrip(remote_cmd), [arg.encode('utf-8') for arg in expected_argv])
 
     @settings(max_examples=40, deadline=None, derandomize=True, database=None)
     @given(

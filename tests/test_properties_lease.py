@@ -1,8 +1,15 @@
 """Property-based tests for controller lease fencing, epoch monotonicity, and idempotency."""
+import os
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+
+import hypothesis.configuration
+
+hypothesis.configuration.set_hypothesis_home_dir(
+    os.path.join(tempfile.gettempdir(), f'agent-hub-hypothesis-{os.getpid()}')
+)
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -275,6 +282,7 @@ class ControllerLeasePropertyTests(unittest.TestCase):
                     t.start()
                 for t in threads:
                     t.join(timeout=15)
+                    self.assertFalse(t.is_alive(), 'worker thread did not exit within timeout')
 
                 self.assertEqual(errors, [])
                 self.assertGreater(len(claimed_epochs), 0)

@@ -5,6 +5,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import hypothesis.configuration
+
+hypothesis.configuration.set_hypothesis_home_dir(
+    os.path.join(tempfile.gettempdir(), f'agent-hub-hypothesis-{os.getpid()}')
+)
+
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
