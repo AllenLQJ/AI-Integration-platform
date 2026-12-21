@@ -17,6 +17,6 @@
 3. **符号引用约定**：反引号中以 `agent_hub.<module>.<symbol>`、`agent_hub.<module>.<Class>.<method>` 或 `scripts.<module>.<symbol>` 形式书写的引用（如 `agent_hub.store.Store.recover`），必须能在对应源文件中通过 AST 解析找到定义。
 4. **防过期测试（`tests/test_architecture_docs.py`）**：
    - 解析 `docs/architecture/task-state-machine.md` 中 `stateDiagram-v2` 的状态集合，与代码中的 `queued`、`agent_hub.store.WORKER_HELD_STATES`、`agent_hub.models.TERMINAL` 及 `agent_hub.gateway.result_fields` 做双向比对，缺状态或出现不存在的状态均会失败。
-   - 解析 `stateDiagram-v2` 的迁移边集合，校验 `REQUIRED_STATE_TRANSITIONS` 中的关键迁移边均存在，且不存在终态回流或非法跃迁；若源码新增/变更状态迁移，需同步更新 `docs/architecture/task-state-machine.md` 与 `tests/test_architecture_docs.py` 中的 `REQUIRED_STATE_TRANSITIONS` 清单。
+   - 解析 `stateDiagram-v2` 的迁移边集合，与 `tests/test_architecture_docs.py` 中经源码核实的完整允许迁移边集合 `ALLOWED_STATE_TRANSITIONS` 做双向完全比对（多出或缺少任意一条均会失败）；代码新增或删除状态迁移时，必须同步更新 `docs/architecture/task-state-machine.md` 的状态图与 `ALLOWED_STATE_TRANSITIONS`。
    - 校验 `docs/architecture/` 下所有文档中的路径引用与符号引用是否有效。
    - 校验本索引列出的文档均存在，且 `docs/architecture/` 下每篇文档（除 `README.md` 外）均已在本索引列出。

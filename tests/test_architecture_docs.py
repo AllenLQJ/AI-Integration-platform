@@ -71,37 +71,42 @@ def _extract_result_fields_states(gateway_path: Path) -> set[str]:
     raise AssertionError(f'无法在 {gateway_path.relative_to(REPO_ROOT)} 的 result_fields 中解析状态集合')
 
 
-# 按 src/agent_hub/{scheduler,service,store}.py 核实的关键状态迁移边清单；
-# 增删核心状态流转时需同步更新此处与 docs/architecture/task-state-machine.md。
-REQUIRED_STATE_TRANSITIONS = {
-    ('[*]', 'queued'),
-    ('queued', 'running'),
-    ('running', 'queued'),
-    ('queued', 'cancelled'),
-    ('queued', 'failed'),
-    ('queued', 'interrupted'),
-    ('running', 'waiting_for_user'),
-    ('waiting_for_user', 'running'),
-    ('running', 'cancelling'),
-    ('waiting_for_user', 'cancelling'),
-    ('running', 'succeeded'),
-    ('running', 'failed'),
-    ('running', 'timed_out'),
-    ('running', 'cancelled'),
-    ('running', 'delivery_unknown'),
-    ('running', 'interrupted'),
-    ('waiting_for_user', 'timed_out'),
-    ('waiting_for_user', 'cancelled'),
-    ('waiting_for_user', 'failed'),
-    ('waiting_for_user', 'interrupted'),
-    ('waiting_for_user', 'delivery_unknown'),
-    ('cancelling', 'cancelled'),
-    ('cancelling', 'timed_out'),
-    ('cancelling', 'failed'),
-    ('cancelling', 'interrupted'),
-    ('cancelling', 'delivery_unknown'),
-    ('interrupted', 'succeeded'),
-    ('delivery_unknown', 'succeeded'),
+# 经源码核实的完整允许状态迁移边集合（含终态收敛到 [*]）；
+# 代码新增或删除状态迁移时，必须同步更新 docs/architecture/task-state-machine.md 与此集合。
+ALLOWED_STATE_TRANSITIONS = {
+    ('[*]', 'queued'),  # store.py:264 Store.create
+    ('queued', 'running'),  # scheduler.py:249 _dispatch_tasks
+    ('running', 'queued'),  # scheduler.py:255 _dispatch_tasks 线程启动失败回退
+    ('queued', 'cancelled'),  # service.py:926 Service.cancel
+    ('queued', 'failed'),  # scheduler.py:211,222 隔离不支持 / AGENT_UNAVAILABLE
+    ('queued', 'interrupted'),  # scheduler.py:217 WORKSPACE_UNCERTAIN
+    ('running', 'waiting_for_user'),  # service.py:1071 _execute_task waiting_for_user 事件
+    ('waiting_for_user', 'running'),  # service.py:917,1071 / adapters/muse_wait.py:87
+    ('running', 'cancelling'),  # service.py:929 Service.cancel
+    ('waiting_for_user', 'cancelling'),  # service.py:929 Service.cancel
+    ('running', 'succeeded'),  # service.py:1107,1274 _execute_task / _finish_execution
+    ('running', 'failed'),  # service.py:996,1114,1135,1254,1274 / scheduler.py:362
+    ('running', 'timed_out'),  # service.py:1107,1114,1117,1274
+    ('running', 'cancelled'),  # service.py:1107,1114,1274
+    ('running', 'delivery_unknown'),  # service.py:1114,1274 DELIVERY_UNKNOWN
+    ('running', 'interrupted'),  # store.py:664 Store.recover / service.py:1114,1124,1274
+    ('waiting_for_user', 'timed_out'),  # adapters/muse_wait.py:84 / service.py:1107,1114,1117,1274
+    ('waiting_for_user', 'cancelled'),  # service.py:1107,1114,1274
+    ('waiting_for_user', 'failed'),  # scheduler.py:362 / service.py:1135,1274
+    ('waiting_for_user', 'interrupted'),  # store.py:664 Store.recover / service.py:1114,1124,1274
+    ('cancelling', 'cancelled'),  # service.py:1107,1114,1262-1263,1274
+    ('cancelling', 'timed_out'),  # service.py:1107,1114,1117,1262-1263,1274
+    ('cancelling', 'failed'),  # scheduler.py:362 / service.py:1135,1274
+    ('cancelling', 'interrupted'),  # store.py:664 Store.recover / service.py:1114,1124,1274
+    ('cancelling', 'delivery_unknown'),  # service.py:1114,1274 DELIVERY_UNKNOWN
+    ('interrupted', 'succeeded'),  # service.py:426,463 / store.py:586 apply_reconcile
+    ('delivery_unknown', 'succeeded'),  # service.py:426,463 / store.py:586 apply_reconcile
+    ('interrupted', '[*]'),  # models.py TERMINAL
+    ('delivery_unknown', '[*]'),  # models.py TERMINAL
+    ('succeeded', '[*]'),  # models.py TERMINAL
+    ('failed', '[*]'),  # models.py TERMINAL
+    ('timed_out', '[*]'),  # models.py TERMINAL
+    ('cancelled', '[*]'),  # models.py TERMINAL
 }
 
 
@@ -169,27 +174,15 @@ class ArchitectureDocsTests(unittest.TestCase):
             f'文档缺失状态={missing}，文档多出不存在的状态={extra}',
         )
 
-        missing_edges = sorted(REQUIRED_STATE_TRANSITIONS - doc_edges)
+        missing_edges = sorted(ALLOWED_STATE_TRANSITIONS - doc_edges)
+        extra_edges = sorted(doc_edges - ALLOWED_STATE_TRANSITIONS)
         self.assertEqual(
-            missing_edges,
-            [],
-            f'docs/architecture/task-state-machine.md 缺少关键状态迁移边：{missing_edges}',
-        )
-
-        reconcile_allowed = {('interrupted', 'succeeded'), ('delivery_unknown', 'succeeded')}
-        forbidden_edges = sorted(
-            (src, dst)
-            for (src, dst) in doc_edges
-            if (
-                (src in terminal and dst != '[*]' and (src, dst) not in reconcile_allowed)
-                or (src == 'queued' and dst in {'succeeded', 'waiting_for_user', 'cancelling', 'timed_out', 'delivery_unknown'})
-                or (dst == 'queued' and src not in {'[*]', 'running'})
-            )
-        )
-        self.assertEqual(
-            forbidden_edges,
-            [],
-            f'docs/architecture/task-state-machine.md 出现不可能的状态迁移边：{forbidden_edges}',
+            (missing_edges, extra_edges),
+            ([], []),
+            f'docs/architecture/task-state-machine.md 的 stateDiagram-v2 迁移边与 '
+            f'tests/test_architecture_docs.py 中的 ALLOWED_STATE_TRANSITIONS 不一致；'
+            f'若源码有真实变更请同步更新文档与 ALLOWED_STATE_TRANSITIONS，否则请修正文档状态图：'
+            f'文档缺少迁移边={missing_edges}，文档多出非法迁移边={extra_edges}',
         )
 
     def test_backtick_paths_and_symbols_exist(self):

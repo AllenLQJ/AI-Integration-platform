@@ -26,7 +26,6 @@ stateDiagram-v2
     waiting_for_user --> timed_out : 等待超时或执行超时
     waiting_for_user --> cancelled : 服务停机取消 (Service.close / SERVICE_STOPPED)
     waiting_for_user --> interrupted : 服务重启 recover / 远端状态未知
-    waiting_for_user --> delivery_unknown : 远端投递状态未知 (DELIVERY_UNKNOWN)
     waiting_for_user --> failed : 执行线程丢失 (EXECUTION_LOST) / 执行异常
 
     cancelling --> cancelled : 执行器停止确认 / 取消收尾
