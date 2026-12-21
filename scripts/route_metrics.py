@@ -14,11 +14,14 @@ import json
 import math
 import os
 import re
+import shutil
 import sqlite3
 import statistics
 import sys
+import tempfile
 from collections import Counter, defaultdict
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +29,19 @@ UNKNOWN = "unknown"
 MIN_SAMPLE_SIZE = 5
 TERMINAL_STATES = frozenset({"succeeded", "failed", "timed_out", "interrupted", "cancelled"})
 TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+DB_SNAPSHOT_FILES = ("tasks.db", "tasks.db-wal", "tasks.db-shm")
+DB_COPY_MAX_RETRIES = 3
+
+# Configurable executor tier order for escalation detection (higher value = higher tier).
+AGENT_TIER_RANK: dict[str, int] = {
+    "antigravity_hydrogen": 1,
+    "antigravity": 2,
+    "codex_sol": 3,
+    "codex": 4,
+    "antigravity_claude": 4,
+    "claude": 4,
+    "cursor_claude": 4,
+}
 
 # Batch request_id patterns:
 #   <batch>:<wave>:<item>:<dev|review|rework|continuation>:<round>
@@ -37,9 +53,59 @@ REQ_5PART_RE = re.compile(
 REQ_4PART_RE = re.compile(r"^([^:]+):([^:]+):(dev|review|rework|continuation):(\d+)$")
 REQ_3PART_RE = re.compile(r"^([^:]+):(dev|review|rework|continuation):(\d+)$")
 
-VERDICT_RE = re.compile(r"^(?:\*\*)?(PASS|FAIL)(?:\*\*)?(?:$|[：:\s（(])")
+STANDALONE_VERDICT_RE = re.compile(
+    r"^(?:(?:[-*•]|\d+[.)])\s*)?(?:\*\*|__)?(PASS|FAIL)(?:\*\*|__)?$"
+)
 P01_RE = re.compile(
-    r"^(?:[-*•]|\d+[.)]|#{1,4})?\s*(?:\*\*|\[)?(P[01])(?:-[A-Za-z0-9]+)?(?:\*\*|\])?(?=[\s：:—\-`(\[（]|$)"
+    r"^(?:[-*•]|\d+[.)]|#{1,4})?\s*(?:\*\*|\[)?(?:(?:新增|新发现|遗留)\s*)?(P[01])(?:-[A-Za-z0-9]+)?(?:\*\*|\])?(?=[\s：:—\-`(\[（\u4e00-\u9fff]|$)"
+)
+PRIOR_ISSUE_CONFIRM_RE = re.compile(
+    r"(?<![未没不])(?:已修复|已修好|已解决|已闭环|已关闭|已修(?=$|[。，,；;\s）)]))|"
+    r"第\s*[0-9一二三四五六七八九十]+\s*条.*(?:已修|修复|解决|通过|确认)|"
+    r"无回退|未回退|确认修复|修复有效|不再复现|不单列\s*P[01]|非\s*P[01]|无新增\s*P[01]"
+)
+FIXED_CONFIRM_RE = re.compile(r"(?<![未没不])(?:已修复|已修好)")
+REVIEWER_WAIT_RE = re.compile(r"等待审核|审核者?额度|等审核")
+
+REVIEW_BLOCKER_QUOTA_PATTERNS = (
+    "http 429",
+    "429 ",
+    "429\n",
+    "rate limit",
+    "usage limit",
+    "too many requests",
+    "quota reached",
+    "quota exceeded",
+    "额度耗尽",
+    "额度不足",
+    "无额度",
+    "限流",
+)
+REVIEW_BLOCKER_PERMISSION_PATTERNS = (
+    "permission denied",
+    "eperm",
+    "eacces",
+    "operation not permitted",
+    "无权限读取",
+    "无权限访问",
+    "权限不足",
+    "无法访问工作区",
+    "沙箱限制",
+)
+REVIEW_BLOCKER_ENV_PATTERNS = (
+    "head 不一致",
+    "head不一致",
+    "head 不匹配",
+    "head不匹配",
+    "head mismatch",
+    "无法运行",
+    "无法执行",
+    "环境不可用",
+    "环境异常",
+    "找不到工作区",
+    "工作区不存在",
+    "无法核对 head",
+    "无法完成审核",
 )
 
 QUOTA_PATTERNS = (
@@ -107,30 +173,61 @@ CODE_PATTERNS = (
     "pytest",
     "unittest",
 )
-ESCALATION_KEYWORDS = (
-    "429",
-    "quota",
-    "额度",
-    "升档",
-    "改派",
-    "切换",
-    "换",
-    "fallback",
-    "escalat",
-    "不可用",
-    "无额度",
-    "降级",
-)
+ESCALATION_REASON_KEYWORDS = ("升档", "改派")
 
 
-def _open_db_ro(data_dir: Path) -> sqlite3.Connection:
+def _stat_db_snapshot(data_dir: Path) -> dict[str, tuple[int, int] | None]:
+    snap: dict[str, tuple[int, int] | None] = {}
+    for name in DB_SNAPSHOT_FILES:
+        p = data_dir / name
+        try:
+            st = p.stat()
+            snap[name] = (st.st_size, st.st_mtime_ns)
+        except FileNotFoundError:
+            snap[name] = None
+    return snap
+
+
+@contextmanager
+def _open_db_ro(data_dir: Path) -> Iterator[sqlite3.Connection]:
+    """Copy tasks.db (and -wal/-shm if present) to a temp dir and open read-only.
+
+    Guarantees zero writes (including -wal/-shm creation or mtime updates) in data_dir.
+    """
     db_path = data_dir / "tasks.db"
     if not db_path.exists():
         raise FileNotFoundError(f"tasks.db not found in {data_dir}")
-    uri = db_path.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
-    conn.row_factory = sqlite3.Row
-    return conn
+
+    with tempfile.TemporaryDirectory(prefix="route_metrics_db_") as tmp:
+        tmp_dir = Path(tmp)
+        copied = False
+        for _ in range(DB_COPY_MAX_RETRIES):
+            before = _stat_db_snapshot(data_dir)
+            for name in DB_SNAPSHOT_FILES:
+                dst = tmp_dir / name
+                if dst.exists():
+                    dst.unlink()
+                src = data_dir / name
+                if before[name] is not None and src.exists():
+                    with src.open("rb") as fsrc, dst.open("wb") as fdst:
+                        shutil.copyfileobj(fsrc, fdst)
+            after = _stat_db_snapshot(data_dir)
+            if before == after:
+                copied = True
+                break
+        if not copied:
+            raise OSError(
+                f"tasks.db 在连续 {DB_COPY_MAX_RETRIES} 次复制期间均发生变化，无法获取一致快照"
+            )
+
+        copy_db = tmp_dir / "tasks.db"
+        uri = copy_db.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+        finally:
+            conn.close()
 
 
 def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
@@ -150,26 +247,12 @@ def _parse_since(value: str | None) -> float | None:
     return _dt.datetime(day.year, day.month, day.day, 0, 0, 0).timestamp()
 
 
-def _load_models(data_dir: Path) -> dict[str, str]:
-    cfg_path = data_dir / "config.json"
-    if not cfg_path.exists():
-        return {}
-    try:
-        cfg = json.loads(cfg_path.read_text(encoding="utf-8", errors="replace"))
-    except (OSError, ValueError):
-        return {}
-    if not isinstance(cfg, dict):
-        return {}
-    agents = cfg.get("agents")
-    if not isinstance(agents, dict):
-        return {}
-    models: dict[str, str] = {}
-    for name, entry in agents.items():
-        if isinstance(entry, dict):
-            model = entry.get("model")
-            if isinstance(model, str) and model.strip():
-                models[name] = model.strip()
-    return models
+def _extract_model_from_dict(obj: dict[str, Any]) -> str | None:
+    for key in ("model", "model_name", "model_id"):
+        val = obj.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def _parse_request_id(request_id: str | None) -> tuple[str | None, str | None, str | None, int | None]:
@@ -269,82 +352,101 @@ def _normalize_usage_dict(raw: dict[str, Any]) -> dict[str, int | None] | None:
     }
 
 
-def _extract_usage(
-    data_dir: Path, task_id: str, result_json: dict[str, Any]
-) -> dict[str, int | None] | None:
+def _extract_usage_and_model(
+    data_dir: Path,
+    task_id: str,
+    task_data: dict[str, Any],
+    result_json: dict[str, Any],
+) -> tuple[dict[str, int | None] | None, str]:
+    usage: dict[str, int | None] | None = None
     res_usage = result_json.get("usage")
     if isinstance(res_usage, dict):
-        norm = _normalize_usage_dict(res_usage)
-        if norm is not None:
-            return norm
+        usage = _normalize_usage_dict(res_usage)
 
-    if not TASK_ID_RE.fullmatch(task_id):
-        return None
-    log_path = data_dir / "logs" / task_id / "stdout.log"
-    if not log_path.is_file():
-        return None
+    model = _extract_model_from_dict(task_data) or _extract_model_from_dict(result_json)
 
-    totals: dict[str, int | None] = {
-        "input": None,
-        "cached_input": None,
-        "output": None,
-        "reasoning": None,
-    }
-    found = False
-    try:
-        with log_path.open(encoding="utf-8", errors="replace") as stream:
-            for line in stream:
-                if "usage" not in line:
-                    continue
-                try:
-                    ev = json.loads(line)
-                except (ValueError, RecursionError):
-                    continue
-                if not isinstance(ev, dict) or not isinstance(ev.get("usage"), dict):
-                    continue
-                if ev.get("type") not in ("turn.completed", "result"):
-                    continue
-                norm = _normalize_usage_dict(ev["usage"])
-                if norm is None:
-                    continue
-                found = True
-                for key, val in norm.items():
-                    if val is not None:
-                        totals[key] = (totals[key] or 0) + val
-    except OSError:
-        return None
-    return totals if found else None
+    need_usage = usage is None
+    need_model = model is None
+    if (need_usage or need_model) and TASK_ID_RE.fullmatch(task_id):
+        log_path = data_dir / "logs" / task_id / "stdout.log"
+        if log_path.is_file():
+            totals: dict[str, int | None] = {
+                "input": None,
+                "cached_input": None,
+                "output": None,
+                "reasoning": None,
+            }
+            found_usage = False
+            try:
+                with log_path.open(encoding="utf-8", errors="replace") as stream:
+                    for line in stream:
+                        has_usage_kw = need_usage and ("usage" in line)
+                        has_model_kw = need_model and ("model" in line)
+                        if not (has_usage_kw or has_model_kw):
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except (ValueError, RecursionError):
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        if has_model_kw and model is None:
+                            found_m = _extract_model_from_dict(ev)
+                            if found_m is None and isinstance(ev.get("session"), dict):
+                                found_m = _extract_model_from_dict(ev["session"])
+                            if found_m is not None:
+                                model = found_m
+                                need_model = False
+                        if (
+                            has_usage_kw
+                            and isinstance(ev.get("usage"), dict)
+                            and ev.get("type") in ("turn.completed", "result")
+                        ):
+                            norm = _normalize_usage_dict(ev["usage"])
+                            if norm is not None:
+                                found_usage = True
+                                for key, val in norm.items():
+                                    if val is not None:
+                                        totals[key] = (totals[key] or 0) + val
+            except OSError:
+                pass
+            if need_usage and found_usage:
+                usage = totals
+
+    return usage, (model or UNKNOWN)
 
 
 def _parse_verdict(answer: str) -> str:
     if not isinstance(answer, str) or not answer.strip():
         return UNKNOWN
-    lines = [ln.strip() for ln in answer.splitlines() if ln.strip()]
-    if not lines:
-        return UNKNOWN
-    # Check first non-empty line first.
-    m = VERDICT_RE.match(lines[0])
-    if m:
-        return m.group(1)
-    # Codex adapters often prepend 1-2 progress/preamble lines before a standalone PASS/FAIL line.
-    for ln in lines[1:]:
-        m = VERDICT_RE.match(ln)
+    for raw_line in answer.splitlines():
+        ln = raw_line.strip()
+        if not ln:
+            continue
+        m = STANDALONE_VERDICT_RE.match(ln)
         if m:
             return m.group(1)
+        if P01_RE.match(ln):
+            return UNKNOWN
     return UNKNOWN
 
 
 def _count_p0_p1(answer: str) -> tuple[int, int]:
     if not isinstance(answer, str) or not answer:
         return 0, 0
+    lines = [raw_line.strip() for raw_line in answer.splitlines() if raw_line.strip()]
+    start_idx = 0
+    for idx, ln in enumerate(lines):
+        if STANDALONE_VERDICT_RE.match(ln):
+            start_idx = idx + 1
+            break
     p0 = 0
     p1 = 0
-    for raw_line in answer.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
+    for line in lines[start_idx:]:
         m = P01_RE.match(line)
         if not m:
+            continue
+        if PRIOR_ISSUE_CONFIRM_RE.search(line):
             continue
         if m.group(1) == "P0":
             p0 += 1
@@ -356,6 +458,13 @@ def _count_p0_p1(answer: str) -> tuple[int, int]:
 def _classify_failure(task: dict[str, Any], result_json: dict[str, Any], verdict: str) -> str:
     state = task["state"]
     if state == "succeeded" and verdict == "FAIL":
+        ans_lower = str(task.get("answer") or "").lower()
+        if any(pat in ans_lower for pat in REVIEW_BLOCKER_QUOTA_PATTERNS):
+            return "quota"
+        if any(pat in ans_lower for pat in REVIEW_BLOCKER_PERMISSION_PATTERNS):
+            return "permission"
+        if any(pat in ans_lower for pat in REVIEW_BLOCKER_ENV_PATTERNS):
+            return "env"
         return "code"
 
     parts = [
@@ -399,8 +508,8 @@ def _load_checkpoints(
     tier_by_batch_item: dict[tuple[str, str], str] = {}
     tier_by_wi_item: dict[tuple[str, str], str] = {}
     tier_by_task: dict[str, str] = {}
-    landed_batch_items: set[tuple[str, str]] = set()
-    landed_wi_items: set[tuple[str, str]] = set()
+    status_by_batch_item: dict[tuple[str, str], str] = {}
+    status_by_wi_item: dict[tuple[str, str], str] = {}
     checkpoints_by_wi: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
     if not _table_exists(conn, "events"):
@@ -408,8 +517,10 @@ def _load_checkpoints(
             "tier_by_batch_item": tier_by_batch_item,
             "tier_by_wi_item": tier_by_wi_item,
             "tier_by_task": tier_by_task,
-            "landed_batch_items": landed_batch_items,
-            "landed_wi_items": landed_wi_items,
+            "landed_batch_items": set(),
+            "landed_wi_items": set(),
+            "withdrawn_batch_items": set(),
+            "withdrawn_wi_items": set(),
             "checkpoints_by_wi": checkpoints_by_wi,
         }
 
@@ -477,11 +588,17 @@ def _load_checkpoints(
             for k, v in items_field.items():
                 if not isinstance(v, str):
                     continue
-                if "landed" in v.lower() or "integrated" in v.lower():
+                v_lower = v.lower()
+                if "landed" in v_lower or "integrated" in v_lower:
                     if isinstance(batch, str) and batch:
-                        landed_batch_items.add((batch, str(k)))
+                        status_by_batch_item[(batch, str(k))] = "landed"
                     if isinstance(wi, str) and wi:
-                        landed_wi_items.add((wi, str(k)))
+                        status_by_wi_item[(wi, str(k))] = "landed"
+                elif "withdrawn" in v_lower or "撤下" in v:
+                    if isinstance(batch, str) and batch:
+                        status_by_batch_item[(batch, str(k))] = "withdrawn"
+                    if isinstance(wi, str) and wi:
+                        status_by_wi_item[(wi, str(k))] = "withdrawn"
                 tier = _normalize_tier(v)
                 if tier != UNKNOWN:
                     if isinstance(batch, str) and batch:
@@ -500,14 +617,15 @@ def _load_checkpoints(
                     if isinstance(wi, str) and wi:
                         tier_by_wi_item[(wi, str(k))] = tier
 
-        # Check landed/integrated checkpoint title: batch-checkpoint:<item>:landed
+        # Check landed/integrated/withdrawn checkpoint title: batch-checkpoint:<item>:landed
         parts = title.split(":")
-        if len(parts) >= 3 and parts[-1] in ("landed", "integrated"):
+        if len(parts) >= 3 and parts[-1] in ("landed", "integrated", "withdrawn"):
             item_str = str(text_obj.get("item") or parts[1])
+            st_val = "withdrawn" if parts[-1] == "withdrawn" else "landed"
             if isinstance(batch, str) and batch:
-                landed_batch_items.add((batch, item_str))
+                status_by_batch_item[(batch, item_str)] = st_val
             if isinstance(wi, str) and wi:
-                landed_wi_items.add((wi, item_str))
+                status_by_wi_item[(wi, item_str)] = st_val
 
         # Check task mapping inside manifest
         tasks_map = text_obj.get("tasks")
@@ -523,41 +641,91 @@ def _load_checkpoints(
                     if t_tier != UNKNOWN:
                         tier_by_task[tid] = t_tier
 
+    landed_batch_items = {k for k, v in status_by_batch_item.items() if v == "landed"}
+    landed_wi_items = {k for k, v in status_by_wi_item.items() if v == "landed"}
+    withdrawn_batch_items = {k for k, v in status_by_batch_item.items() if v == "withdrawn"}
+    withdrawn_wi_items = {k for k, v in status_by_wi_item.items() if v == "withdrawn"}
+
     return {
         "tier_by_batch_item": tier_by_batch_item,
         "tier_by_wi_item": tier_by_wi_item,
         "tier_by_task": tier_by_task,
         "landed_batch_items": landed_batch_items,
         "landed_wi_items": landed_wi_items,
+        "withdrawn_batch_items": withdrawn_batch_items,
+        "withdrawn_wi_items": withdrawn_wi_items,
         "checkpoints_by_wi": checkpoints_by_wi,
     }
 
 
-def _find_escalation_reason(
-    checkpoints: list[dict[str, Any]], item_id: str | None, task_ids: set[str]
+def _classify_switch(
+    from_agent: str, to_agent: str, tier_rank: dict[str, int]
 ) -> str:
+    r_from = tier_rank.get(from_agent)
+    r_to = tier_rank.get(to_agent)
+    if r_from is None or r_to is None:
+        return UNKNOWN
+    if r_to > r_from:
+        return "escalation"
+    if r_to == r_from:
+        return "same_tier"
+    return "downgrade"
+
+
+def _find_escalation_reason(
+    checkpoints: list[dict[str, Any]],
+    item_id: str | None,
+    task_ids: set[str],
+    *,
+    switch_ts: float | None,
+    from_agent: str,
+    to_agent: str,
+) -> str:
+    eligible: list[dict[str, Any]] = []
     for ckpt in checkpoints:
+        ts = ckpt.get("timestamp")
+        if switch_ts is not None and (ts is None or float(ts) > float(switch_ts)):
+            continue
         text = ckpt.get("text") or ""
         title = ckpt.get("title") or ""
         obj = ckpt.get("obj")
-        relevant = False
-        if item_id and (f":{item_id}:" in title or (isinstance(obj, dict) and str(obj.get("item")) == item_id)):
-            relevant = True
-        if any(tid[:8] in text for tid in task_ids):
-            relevant = True
-        if not relevant and item_id is not None:
-            continue
-        lower = text.lower()
-        if any(kw in lower for kw in ESCALATION_KEYWORDS):
-            if isinstance(obj, dict):
-                for field in ("reason", "note", "user_decision", "escalation_reason"):
-                    val = obj.get(field)
-                    if isinstance(val, str) and val.strip():
-                        return val.strip()[:120]
-                    if isinstance(val, dict):
-                        return json.dumps(val, ensure_ascii=False)[:120]
-            return f"{title}: {text[:100]}"
-    return UNKNOWN
+        same_item = (
+            item_id is None
+            or f":{item_id}:" in title
+            or (isinstance(obj, dict) and str(obj.get("item")) == item_id)
+            or any(tid[:8] in text for tid in task_ids)
+        )
+        if same_item:
+            eligible.append(ckpt)
+
+    if not eligible:
+        return UNKNOWN
+
+    # Only inspect the nearest checkpoint before the reassignment for this item.
+    nearest = max(eligible, key=lambda c: float(c["timestamp"]) if c.get("timestamp") is not None else -1.0)
+    text = nearest.get("text") or ""
+    title = nearest.get("title") or ""
+    obj = nearest.get("obj")
+    lower = text.lower()
+
+    mentions_agent = (
+        (from_agent != UNKNOWN and from_agent.lower() in lower)
+        or (to_agent != UNKNOWN and to_agent.lower() in lower)
+    )
+    mentions_switch = any(kw in text for kw in ESCALATION_REASON_KEYWORDS)
+    mentions_quota = ("额度" in text) and not REVIEWER_WAIT_RE.search(text)
+
+    if not (mentions_agent or mentions_switch or mentions_quota):
+        return UNKNOWN
+
+    if isinstance(obj, dict):
+        for field in ("reason", "note", "user_decision", "escalation_reason"):
+            val = obj.get(field)
+            if isinstance(val, str) and val.strip():
+                return val.strip()[:120]
+            if isinstance(val, dict):
+                return json.dumps(val, ensure_ascii=False)[:120]
+    return f"{title}: {text[:100]}"
 
 
 def _build_recommendations(report: dict[str, Any]) -> list[dict[str, Any]]:
@@ -673,12 +841,13 @@ def analyze(
     *,
     since: str | None = None,
     work_items: list[str] | None = None,
+    agent_tier_rank: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     since_ts = _parse_since(since)
     wi_filter = set(work_items) if work_items else None
-    models = _load_models(data_dir)
+    tier_rank = AGENT_TIER_RANK if agent_tier_rank is None else agent_tier_rank
 
-    with closing(_open_db_ro(data_dir)) as conn:
+    with _open_db_ro(data_dir) as conn:
         # Load work_item_members mapping if table exists.
         member_wi: dict[str, str] = {}
         member_rel: dict[str, str] = {}
@@ -718,7 +887,6 @@ def analyze(
             batch, item_id, req_role, req_round = _parse_request_id(req_id)
             relation = data.get("work_relation") or member_rel.get(tid) or UNKNOWN
             agent = data.get("agent") or UNKNOWN
-            model = models.get(agent, UNKNOWN)
 
             is_review = relation == "review" or req_role == "review"
             is_rework = (
@@ -743,7 +911,7 @@ def analyze(
             if not isinstance(answer, str):
                 answer = ""
             verdict = _parse_verdict(answer) if is_review and row["state"] == "succeeded" else UNKNOWN
-            usage = _extract_usage(data_dir, tid, result_json)
+            usage, model = _extract_usage_and_model(data_dir, tid, data, result_json)
 
             parsed_tasks.append(
                 {
@@ -818,6 +986,7 @@ def analyze(
         item_tier[ikey] = tier
 
     # Metric 1: First-review pass rate grouped by (author_agent, author_model, tier).
+    # First review is strictly the item's first review task; if its verdict is unknown, count as unknown.
     fr_groups: dict[tuple[str, str, str], dict[str, int]] = defaultdict(
         lambda: {"passed": 0, "total": 0}
     )
@@ -827,14 +996,13 @@ def analyze(
         reviews = [t for t in tasks if t["is_review"]]
         if not reviews:
             continue
-        verdict_reviews = [t for t in reviews if t["verdict"] in ("PASS", "FAIL")]
-        if not verdict_reviews:
+        first_rev = reviews[0]
+        if first_rev["verdict"] not in ("PASS", "FAIL"):
             fr_unknown_verdict_items += 1
             continue
-        first_rev = verdict_reviews[0]
         dev_tasks = [t for t in tasks if t["is_dev"]]
         author_agent = dev_tasks[0]["agent"] if dev_tasks else UNKNOWN
-        author_model = models.get(author_agent, UNKNOWN) if author_agent != UNKNOWN else UNKNOWN
+        author_model = dev_tasks[0]["model"] if dev_tasks else UNKNOWN
         tier = item_tier[ikey]
         grp = fr_groups[(author_agent, author_model, tier)]
         grp["total"] += 1
@@ -874,24 +1042,52 @@ def analyze(
         if bucket["items"] > 0:
             bucket["avg_reworks"] = round(bucket["total_reworks"] / bucket["items"], 4)
 
-    # Metric 3: Escalation rate (executor change across dev/rework tasks of the same item).
+    # Metric 3: Escalation rate (strictly higher-tier switch across dev/rework tasks).
+    # Same-tier reassignments, downgrades, and unknown-tier switches are counted separately.
     escalation_cases: list[dict[str, Any]] = []
+    same_tier_items = 0
+    downgrade_items = 0
+    unknown_switch_items = 0
     for ikey in dev_item_keys:
         tasks = items_map[ikey]
         exec_tasks = [t for t in tasks if t["is_dev"] or t["is_rework"]]
+        switches: list[tuple[dict[str, Any], dict[str, Any], str]] = []
         agents_seq: list[str] = []
+        prev_exec: dict[str, Any] | None = None
         for t in exec_tasks:
             if not agents_seq or agents_seq[-1] != t["agent"]:
                 agents_seq.append(t["agent"])
-        if len(agents_seq) <= 1:
+            if prev_exec is not None and prev_exec["agent"] != t["agent"]:
+                kind = _classify_switch(prev_exec["agent"], t["agent"], tier_rank)
+                switches.append((prev_exec, t, kind))
+            prev_exec = t
+        if not switches:
+            continue
+
+        switch_kinds = {kind for _, _, kind in switches}
+        if "same_tier" in switch_kinds:
+            same_tier_items += 1
+        if "downgrade" in switch_kinds:
+            downgrade_items += 1
+        if UNKNOWN in switch_kinds:
+            unknown_switch_items += 1
+
+        esc_switches = [(p, c) for p, c, k in switches if k == "escalation"]
+        if not esc_switches:
             continue
 
         wi = next((t["work_item_id"] for t in tasks if t["work_item_id"]), None)
         batch = next((t["batch"] for t in tasks if t["batch"]), None)
         item_id = next((t["item_id"] for t in tasks if t["item_id"]), None)
         tids = {t["id"] for t in tasks}
+        first_esc_prev, first_esc_curr = esc_switches[0]
         reason = _find_escalation_reason(
-            ckpts["checkpoints_by_wi"].get(wi, []) if wi else [], item_id, tids
+            ckpts["checkpoints_by_wi"].get(wi, []) if wi else [],
+            item_id,
+            tids,
+            switch_ts=first_esc_curr.get("created"),
+            from_agent=first_esc_prev["agent"],
+            to_agent=first_esc_curr["agent"],
         )
         rev_verdicts = [t["verdict"] for t in tasks if t["is_review"] and t["verdict"] in ("PASS", "FAIL")]
         last_verdict = rev_verdicts[-1] if rev_verdicts else None
@@ -973,6 +1169,7 @@ def analyze(
         lambda: {
             "total_tasks": 0,
             "covered_tasks": 0,
+            "models": set(),
             "input": None,
             "cached_input": None,
             "output": None,
@@ -982,6 +1179,8 @@ def analyze(
     for t in parsed_tasks:
         g = tok_groups[t["agent"]]
         g["total_tasks"] += 1
+        if t["model"] != UNKNOWN:
+            g["models"].add(t["model"])
         usage = t["usage"]
         if usage is not None:
             g["covered_tasks"] += 1
@@ -993,7 +1192,7 @@ def analyze(
     token_by_agent = [
         {
             "agent": ag,
-            "model": models.get(ag, UNKNOWN),
+            "model": ", ".join(sorted(g["models"])) if g["models"] else UNKNOWN,
             "covered_tasks": g["covered_tasks"],
             "total_tasks": g["total_tasks"],
             "coverage_rate": round(g["covered_tasks"] / g["total_tasks"], 4)
@@ -1028,27 +1227,53 @@ def analyze(
         for entry in fail_cats.values():
             entry["ratio"] = round(entry["count"] / fail_total, 4)
 
-    # Metric 7: Review effectiveness (FAIL reviews: P0/P1 count + rework & next review PASS).
+    # Metric 7: Review effectiveness (per-round attribution for FAIL reviews).
+    # If rework follows a FAIL review and any subsequent review concludes PASS or explicitly confirms "已修复",
+    # attribute as "discovered_and_fixed"; else if item is withdrawn -> "withdrawn"; else "discovered_unfixed".
     fail_review_details: list[dict[str, Any]] = []
     by_reviewer: dict[str, dict[str, int]] = defaultdict(
-        lambda: {"fail_reviews": 0, "p0": 0, "p1": 0, "with_rework": 0, "discovered_and_fixed": 0}
+        lambda: {
+            "fail_reviews": 0,
+            "p0": 0,
+            "p1": 0,
+            "with_rework": 0,
+            "discovered_and_fixed": 0,
+            "discovered_unfixed": 0,
+            "withdrawn": 0,
+        }
     )
     for ikey, tasks in items_map.items():
+        wi = next((t["work_item_id"] for t in tasks if t["work_item_id"]), None)
+        batch = next((t["batch"] for t in tasks if t["batch"]), None)
+        item_id = next((t["item_id"] for t in tasks if t["item_id"]), None)
+        is_withdrawn = (
+            (batch is not None and item_id is not None and (batch, item_id) in ckpts["withdrawn_batch_items"])
+            or (wi is not None and item_id is not None and (wi, item_id) in ckpts["withdrawn_wi_items"])
+        )
         for idx, t in enumerate(tasks):
             if not (t["is_review"] and t["state"] == "succeeded" and t["verdict"] == "FAIL"):
                 continue
             p0, p1 = _count_p0_p1(t["answer"])
             subsequent = tasks[idx + 1 :]
-            next_review_idx = next(
-                (i for i, st in enumerate(subsequent) if st["is_review"] and st["verdict"] in ("PASS", "FAIL")),
-                None,
-            )
-            between = subsequent[:next_review_idx] if next_review_idx is not None else subsequent
-            has_rework = any(st["is_rework"] for st in between)
-            next_pass = (
-                next_review_idx is not None and subsequent[next_review_idx]["verdict"] == "PASS"
-            )
-            fixed = has_rework and next_pass
+            has_rework = any(st["is_rework"] for st in subsequent)
+
+            fixed = False
+            for r_pos, st in enumerate(subsequent):
+                if not (st["is_review"] and st["state"] == "succeeded"):
+                    continue
+                rework_before_this_rev = any(mid["is_rework"] for mid in subsequent[:r_pos])
+                if not rework_before_this_rev:
+                    continue
+                if st["verdict"] == "PASS" or FIXED_CONFIRM_RE.search(st["answer"]):
+                    fixed = True
+                    break
+
+            if fixed:
+                status = "discovered_and_fixed"
+            elif is_withdrawn:
+                status = "withdrawn"
+            else:
+                status = "discovered_unfixed"
 
             fail_review_details.append(
                 {
@@ -1058,7 +1283,7 @@ def analyze(
                     "p0": p0,
                     "p1": p1,
                     "has_rework": has_rework,
-                    "next_review_pass": next_pass,
+                    "status": status,
                     "discovered_and_fixed": fixed,
                 }
             )
@@ -1067,13 +1292,15 @@ def analyze(
             rv["p0"] += p0
             rv["p1"] += p1
             rv["with_rework"] += int(has_rework)
-            rv["discovered_and_fixed"] += int(fixed)
+            rv[status] += 1
 
     rev_fail_cnt = len(fail_review_details)
     total_p0 = sum(d["p0"] for d in fail_review_details)
     total_p1 = sum(d["p1"] for d in fail_review_details)
     with_rework_cnt = sum(int(d["has_rework"]) for d in fail_review_details)
-    fixed_cnt = sum(int(d["discovered_and_fixed"]) for d in fail_review_details)
+    fixed_cnt = sum(1 for d in fail_review_details if d["status"] == "discovered_and_fixed")
+    unfixed_cnt = sum(1 for d in fail_review_details if d["status"] == "discovered_unfixed")
+    withdrawn_cnt = sum(1 for d in fail_review_details if d["status"] == "withdrawn")
 
     report: dict[str, Any] = {
         "meta": {
@@ -1099,6 +1326,9 @@ def analyze(
             "denominator": "含开发或返工任务的条目数",
             "sample_size": esc_denom,
             "escalated_count": len(escalation_cases),
+            "same_tier_count": same_tier_items,
+            "downgrade_count": downgrade_items,
+            "unknown_count": unknown_switch_items,
             "rate": esc_rate,
             "cases": escalation_cases,
         },
@@ -1126,6 +1356,8 @@ def analyze(
             "total_p0_p1": total_p0 + total_p1,
             "with_rework": with_rework_cnt,
             "discovered_and_fixed": fixed_cnt,
+            "discovered_unfixed": unfixed_cnt,
+            "withdrawn": withdrawn_cnt,
             "fix_rate": round(fixed_cnt / rev_fail_cnt, 4) if rev_fail_cnt > 0 else None,
             "by_reviewer": dict(sorted(by_reviewer.items())),
             "details": fail_review_details,
@@ -1200,8 +1432,9 @@ def format_report(report: dict[str, Any]) -> str:
     # 3. 升档率
     esc = report["escalation_rate"]
     out.append(
-        f"\n[3] 升档/执行器变更率（分母：{esc['denominator']}，n={esc['sample_size']}，"
-        f"变更条目={esc['escalated_count']}，比例={_fmt_pct(esc['rate'])}）"
+        f"\n[3] 升档率（分母：{esc['denominator']}，n={esc['sample_size']}，"
+        f"升档条目={esc['escalated_count']}，升档率={_fmt_pct(esc['rate'])}；"
+        f"同档改派={esc['same_tier_count']}，降档={esc['downgrade_count']}，未知档位={esc['unknown_count']}）"
     )
     out.append(
         _fmt_table(
@@ -1280,11 +1513,12 @@ def format_report(report: dict[str, Any]) -> str:
     out.append(
         f"\n[7] 审核有效性（分母：{rev['denominator']}，n={rev['sample_size']}，"
         f"P0={rev['total_p0']}，P1={rev['total_p1']}，有返工={rev['with_rework']}，"
-        f"发现并修复={rev['discovered_and_fixed']}，修复率={_fmt_pct(rev['fix_rate'])}）"
+        f"发现并修复={rev['discovered_and_fixed']}，发现未修复={rev['discovered_unfixed']}，"
+        f"撤下={rev['withdrawn']}，修复率={_fmt_pct(rev['fix_rate'])}）"
     )
     out.append(
         _fmt_table(
-            ["审核执行器", "FAIL数(n)", "P0", "P1", "有返工", "发现并修复"],
+            ["审核执行器", "FAIL数(n)", "P0", "P1", "有返工", "发现并修复", "发现未修复", "撤下"],
             [
                 [
                     ag,
@@ -1293,6 +1527,8 @@ def format_report(report: dict[str, Any]) -> str:
                     str(v["p1"]),
                     str(v["with_rework"]),
                     str(v["discovered_and_fixed"]),
+                    str(v["discovered_unfixed"]),
+                    str(v["withdrawn"]),
                 ]
                 for ag, v in rev["by_reviewer"].items()
             ],
@@ -1307,9 +1543,19 @@ def format_report(report: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+def _format_tier_order_help() -> str:
+    by_rank: dict[int, list[str]] = defaultdict(list)
+    for ag, rk in AGENT_TIER_RANK.items():
+        by_rank[rk].append(ag)
+    chain = " < ".join("/".join(sorted(ags)) for _, ags in sorted(by_rank.items()))
+    return f"升档判定档位顺序（AGENT_TIER_RANK）：{chain}（同档改派、降档与未定义执行器单独计数，不计入升档）。"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="只读统计 Agent Hub 各执行器/模型/档位的路由效能，不修改任何 Hub 数据或配置。"
+        description="只读统计 Agent Hub 各执行器/模型/档位的路由效能，不修改任何 Hub 数据或配置。",
+        epilog=_format_tier_order_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "--data-dir",
