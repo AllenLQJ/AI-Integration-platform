@@ -333,3 +333,52 @@ the full default agent blocks):
 - 无沙箱模式下，执行器拥有与当前用户终端相同的权限（可通过绝对路径读写工作区外文件），**仅用于可信代码**，切勿对不受信任仓库启用。
 - 各适配器的 `permission_policy()` 如实报告 `os_sandbox: False`、`enforced: False`（Codex / Cursor 在 `edit_worktree` 无沙箱时 `enforced_by: "none"`）。
 - **兜底机制仍在**：总控审核提交 SHA 与 diff 后才合并，且 Hub 的 `ref_integrity` 分支引用完整性校验仍会对越界修改分支引用触发 `merge_blocked=true` 与工作区隔离。
+
+## Post-Edit Quick Check (`quick_check`) & Optional Pre-Commit Hook
+
+To give executors and controllers immediate feedback on Python syntax and lint issues
+without blocking normal development:
+
+- **Hub-side completion check (`src/agent_hub/quick_check.py`)**: runs automatically after
+  a local `edit_worktree` task finishes with `state="succeeded"` and artifact collection
+  completes. `read_only` / `delegate` tasks, remote tasks, quarantined/uncertain stops,
+  and tampered workspaces are skipped.
+  - **Scope**: only `.py` files changed relative to the task's `baseline` plus new
+    untracked `.py` files (excluding `excluded_untracked_files`), collected via hardened
+    `run_safe_git`. Every path is validated against `realpath(workspace)` with symlink and
+    non-regular-file rejection.
+  - **Checks**: runs `python -I -X pycache_prefix=<private tempdir> -m py_compile` (syntax)
+    and `ruff check --no-cache --no-fix --output-format json` (if available and enabled).
+  - **Report-only**: writes `result["quick_check"]` (`status` in `pass|fail|skipped|error`,
+    `checked_files`, bounded `findings`, `duration_ms`, `tool_versions`, `note` with fix
+    hints) and emits a `system` event (`event="quick_check"`) visible in the dashboard.
+    Never changes task `state`, never sets `merge_blocked`, and never fails task
+    finalization on timeout, missing tools, or unexpected errors.
+  - **Security**: invoked as argv lists (no shell) with sanitized `processes.environment()`,
+    shared timeout deadline, bounded output capture, and process-tree termination on timeout.
+    Python `-I` prevents importing workspace modules; private `pycache_prefix` and Ruff
+    `--no-cache --no-fix` prevent cross-task cache pollution or workspace modification.
+    Ruff configuration (`pyproject.toml` / `ruff.toml`) is declarative TOML only and cannot
+    specify external executables or plugins; if a workspace config file is a symlink, Hub
+    falls back to `--isolated`.
+  - **Configuration (`config.json`)**:
+    ```json
+    "quick_check": {
+      "enabled": true,
+      "timeout_seconds": 60,
+      "ruff": true
+    }
+    ```
+    `enabled` (bool, default `true`), `timeout_seconds` (int 1–600, default `60`),
+    `ruff` (bool, default `true`). Unknown keys or invalid types fail closed with
+    `INVALID_CONFIG`.
+- **Optional repository pre-commit hook (`scripts/install_hooks.py`)**:
+  - `python scripts/install_hooks.py --install | --uninstall | --status [--repo PATH]`
+    installs a managed `pre-commit` hook into the repository's git common dir `hooks/`
+    (shared by worktrees). Refuses to overwrite or remove hooks not managed by this tool
+    or symlinked hooks.
+  - Checks only staged `.py` blobs (`git show :<path>` extracted to a private temp dir)
+    with `py_compile` and `ruff --no-cache --no-fix`. Blocks commit with actionable fix
+    hints on failure; set `AGENT_HUB_SKIP_PRECOMMIT=1` to bypass temporarily.
+  - Hub's own host-side git invocations pass `-c core.hooksPath=/dev/null` and never
+    trigger repository hooks.

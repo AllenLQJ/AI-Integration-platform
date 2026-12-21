@@ -359,3 +359,26 @@ def artifact_transfer_options(root):
             raise HubError('INVALID_CONFIG', 'artifact_transfer.' + key + ' 必须为范围内整数')
         result[key] = value
     return result
+
+
+DEFAULT_QUICK_CHECK = {'enabled': True, 'timeout_seconds': 60, 'ruff': True}
+
+
+def quick_check_options(root):
+    """quick_check: post-edit Python syntax (py_compile) and ruff static check (report-only)."""
+    path = Path(root) / 'config.json'
+    config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    values = config.get('quick_check', {})
+    allowed = {'enabled', 'timeout_seconds', 'ruff'}
+    if not isinstance(values, dict) or set(values) - allowed:
+        raise HubError('INVALID_CONFIG', 'quick_check 必须为对象，且仅含 enabled、timeout_seconds、ruff')
+    enabled = values.get('enabled', DEFAULT_QUICK_CHECK['enabled'])
+    if type(enabled) is not bool:
+        raise HubError('INVALID_CONFIG', 'quick_check.enabled 必须为布尔值')
+    timeout_seconds = values.get('timeout_seconds', DEFAULT_QUICK_CHECK['timeout_seconds'])
+    if type(timeout_seconds) is not int or not 1 <= timeout_seconds <= 600:
+        raise HubError('INVALID_CONFIG', 'quick_check.timeout_seconds 必须为 1–600 的整数')
+    ruff = values.get('ruff', DEFAULT_QUICK_CHECK['ruff'])
+    if type(ruff) is not bool:
+        raise HubError('INVALID_CONFIG', 'quick_check.ruff 必须为布尔值')
+    return {'enabled': enabled, 'timeout_seconds': timeout_seconds, 'ruff': ruff}

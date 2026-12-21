@@ -25,9 +25,10 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         self.root.mkdir(parents=True, exist_ok=True)
         # Set by the daemon at start-up (build_info.capture): the code this process loaded.
         self.build = None
-        from .config import ref_integrity_options, verification_options
+        from .config import quick_check_options, ref_integrity_options, verification_options
         verification_config = verification_options(self.root)
         self.controller_ref_prefixes = ref_integrity_options(self.root)['controller_ref_prefixes']
+        self.quick_check_config = quick_check_options(self.root)
         self.stall_warn_default, self.stall_warn_seconds = self._load_stall_warn_seconds()
         self.store = Store(self.root / 'tasks.db')
         self.event_condition = self.store.event_condition
@@ -1228,6 +1229,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                             **({'note': ref_integrity['note']} if 'note' in ref_integrity else {}),
                             **({'error': ref_integrity['error']} if 'error' in ref_integrity else {}),
                         })
+            if state == 'succeeded':
+                self._run_quick_check(task, result)
         if result.get('cancel_scope') == 'not_started':
             pass
         elif not self.adapters[task['agent']].remote_cancel and state in {'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:
@@ -1281,6 +1284,48 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 # Public RPC reads use this same lock: terminal publication and
                 # slot release must be observed together, before execute returns.
                 self._release_execution_slot(task)
+
+    def _run_quick_check(self, task, result):
+        """Run report-only Python quick_check on succeeded local edit_worktree tasks."""
+        if task.get('mode') != 'edit_worktree' or not task.get('workspace') or task.get('node_id'):
+            return
+        if not self.quick_check_config.get('enabled', True):
+            return
+        if (result.get('error_code') == 'WORKSPACE_GIT_TAMPERED'
+                or result.get('artifact_error_code') == 'WORKSPACE_GIT_TAMPERED'):
+            return
+        adapter = self.adapters.get(task.get('agent'))
+        if getattr(adapter, 'cancel_scope', None) == 'remote_hub_task':
+            return
+        from .quick_check import run_quick_check
+        try:
+            qc = run_quick_check(
+                task['workspace'],
+                task.get('baseline'),
+                timeout_seconds=self.quick_check_config.get('timeout_seconds', 60),
+                enable_ruff=self.quick_check_config.get('ruff', True),
+                expected_gitdir=task.get('workspace_gitdir'),
+                expected_commondir=task.get('workspace_commondir'),
+                excluded_untracked=task.get('excluded_untracked_files', ()),
+            )
+        except Exception as error:
+            logging.getLogger(__name__).exception('代码快检意外失败：%s', task['id'])
+            qc = {
+                'status': 'error',
+                'checked_files': [],
+                'findings': [],
+                'duration_ms': 0,
+                'tool_versions': {},
+                'note': f'代码快检执行异常（不影响任务状态）：{type(error).__name__}',
+            }
+        qc = self.store.safe(qc)
+        result['quick_check'] = qc
+        self.store.event(task['id'], 'system', {
+            'event': 'quick_check',
+            'status': qc.get('status'),
+            'message': f"代码快检（{qc.get('status')}）：{qc.get('note', '')}",
+            'quick_check': qc,
+        })
 
     def close(self):
         with self.verification.lock:

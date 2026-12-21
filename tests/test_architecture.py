@@ -99,6 +99,8 @@ ALLOWED_DYNAMIC_COMMANDS: dict[tuple[str, str], str] = {
         '调用 ORCA_CLI_COMMAND 环境变量指向的 orca CLI（非 git）',
     ('src/agent_hub/processes.py', 'spawn_process'):
         '通用子进程启动封装，供各 CLI 适配器运行被调度 Agent',
+    ('src/agent_hub/quick_check.py', '_run_bounded'):
+        '仅运行 sys.executable（py_compile / -m ruff）及工作区外解析的 ruff 可执行文件（非 git、无任务可控命令来源）',
     ('src/agent_hub/ssh_client.py', 'SshClient.call'):
         '调用 ssh 客户端执行远端 agent_hub rpc 转发（非 git）',
     ('src/agent_hub/workspaces.py', 'run_safe_git'):
