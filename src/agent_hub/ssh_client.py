@@ -117,7 +117,11 @@ class SshClient:
             completed = subprocess.run(argv, input=payload.encode('utf-8'), capture_output=True,
                                        timeout=max(.1, timeout))
             response = json.loads(completed.stdout.decode('utf-8'))
-        except (OSError, subprocess.TimeoutExpired, ValueError):
+        except subprocess.TimeoutExpired:
+            code = 'DELIVERY_UNKNOWN' if delivery else 'REMOTE_UNAVAILABLE'
+            raise HubError(code, 'SSH 响应未确认；未自动重发，请核对目标机任务',
+                           {'transport_timeout': True}) from None
+        except (OSError, ValueError):
             code = 'DELIVERY_UNKNOWN' if delivery else 'REMOTE_UNAVAILABLE'
             raise HubError(code, 'SSH 响应未确认；未自动重发，请核对目标机任务') from None
         if not isinstance(response, dict):

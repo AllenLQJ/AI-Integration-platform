@@ -13,8 +13,9 @@ from pathlib import Path
 from unittest import mock
 
 from agent_hub.__main__ import main as cli_main
-from agent_hub.client import wait_for_tasks
+from agent_hub.client import Client, wait_for_tasks
 from agent_hub.models import HubError
+from agent_hub.ssh_client import SshClient
 
 
 class FakeClient:
@@ -228,6 +229,173 @@ class WaitForTasksTests(unittest.TestCase):
         self.assertEqual(client.get_task_calls, ['a', 'missing'])
         self.assertEqual(client.calls, [])
 
+    def test_preflight_cumulative_timeout_stops_at_deadline_and_caps_transport_timeout(self):
+        now = [0.0]
+
+        def clock():
+            return now[0]
+
+        class SlowPreflightClient:
+            def __init__(self):
+                self.get_calls = []
+                self.wait_calls = []
+
+            def call(self, tool, arguments, timeout=None):
+                if tool == 'get_task':
+                    self.get_calls.append((arguments['task_id'], timeout))
+                    now[0] = round(now[0] + 0.2, 6)
+                    return {'id': arguments['task_id'], 'state': 'running'}
+                self.wait_calls.append((arguments['task_id'], timeout))
+                return {'state': 'running', 'next_seq': 1}
+
+        client = SlowPreflightClient()
+        task_ids = [f't{i}' for i in range(10)]
+        outcome, tasks = wait_for_tasks(client, task_ids, 1.0, clock=clock)
+        self.assertEqual(outcome, 'timeout')
+        self.assertAlmostEqual(now[0], 1.0, places=6)
+        self.assertEqual([c[0] for c in client.get_calls], ['t0', 't1', 't2', 't3', 't4'])
+        for actual, expected in zip([c[1] for c in client.get_calls], [1.0, 0.8, 0.6, 0.4, 0.2]):
+            self.assertAlmostEqual(actual, expected, places=6)
+        self.assertEqual(client.wait_calls, [])
+        self.assertEqual(len(tasks), 10)
+
+    def test_already_polled_task_entering_needs_user_before_deadline_is_collected(self):
+        now = [0.0]
+
+        def clock():
+            return now[0]
+
+        class LateNeedsUserClient:
+            def __init__(self):
+                self.wait_calls = []
+                self.a_polls = 0
+
+            def call(self, tool, arguments, timeout=None):
+                if tool == 'get_task':
+                    return {'id': arguments['task_id'], 'state': 'running'}
+                tid = arguments['task_id']
+                self.wait_calls.append((tid, arguments['timeout_seconds'], timeout))
+                if tid == 'a':
+                    self.a_polls += 1
+                    if self.a_polls == 1:
+                        now[0] = 0.2
+                        return {'state': 'running', 'next_seq': 1}
+                    # 'a' transitioned to waiting_for_user while 'b' was being polled.
+                    now[0] = round(now[0] + 0.05, 6)
+                    return {'state': 'waiting_for_user', 'needs_user': True, 'next_seq': 2}
+                if tid == 'b':
+                    if arguments['timeout_seconds'] > 0:
+                        now[0] = 1.05
+                    else:
+                        now[0] = round(now[0] + 0.05, 6)
+                    return {'state': 'running', 'next_seq': 1}
+                raise AssertionError(f'unexpected task: {tid}')
+
+        client = LateNeedsUserClient()
+        outcome, tasks = wait_for_tasks(client, ['a', 'b'], 1.0, clock=clock)
+        self.assertEqual(outcome, 'needs_user')
+        self.assertEqual(tasks, [
+            {'task_id': 'a', 'state': 'waiting_for_user', 'needs_user': True},
+            {'task_id': 'b', 'state': 'running', 'needs_user': False},
+        ])
+        # Final collection polled both non-terminal tasks with timeout_seconds=0 within grace.
+        zero_calls = [(tid, t_out) for tid, slice_s, t_out in client.wait_calls if slice_s == 0]
+        self.assertEqual([tid for tid, _ in zero_calls], ['a', 'b'])
+        self.assertTrue(all(0 < t_out <= 0.5 for _, t_out in zero_calls))
+
+    def test_ensure_respects_timeout_budget_and_preserves_default_behavior(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = Client(tmp)
+            now = [10.0]
+            recorded = []
+
+            def fake_monotonic():
+                return now[0]
+
+            def fake_request(path, body=None, timeout=15):
+                recorded.append((path, timeout))
+                if path == '/health':
+                    now[0] += 0.2
+                    return {'ok': True}
+                if path == '/rpc':
+                    return {'result': {'state': 'running', 'next_seq': 1}}
+                raise AssertionError(path)
+
+            with mock.patch.object(client, 'request', side_effect=fake_request), \
+                 mock.patch('agent_hub.client.time.monotonic', side_effect=fake_monotonic):
+                # Budgeted call constrains ensure() and passes remaining budget to /rpc.
+                client.call('wait_for_task', {'task_id': 't1'}, timeout=0.6)
+                self.assertEqual(recorded[0][0], '/health')
+                self.assertAlmostEqual(recorded[0][1], 0.6, places=6)
+                self.assertEqual(recorded[1][0], '/rpc')
+                self.assertAlmostEqual(recorded[1][1], 0.4, places=6)
+
+                # Unbudgeted callers keep original 15s /health and 45s reconcile_task timeouts.
+                recorded.clear()
+                client.call('reconcile_task', {'task_id': 't1'})
+                self.assertEqual(recorded, [('/health', 15), ('/rpc', 45)])
+
+            # Slow /health timeout does not spawn a daemon and surfaces as wait timeout.
+            def timeout_health(path, body=None, timeout=15):
+                raise TimeoutError('health timed out')
+
+            with mock.patch.object(client, 'request', side_effect=timeout_health), \
+                 mock.patch('agent_hub.client.subprocess.Popen') as popen_mock:
+                outcome, tasks = wait_for_tasks(client, ['t1'], 0.5, clock=lambda: 0.0)
+            self.assertEqual(outcome, 'timeout')
+            self.assertEqual(tasks, [{'task_id': 't1', 'state': None, 'needs_user': False}])
+            popen_mock.assert_not_called()
+
+    def test_ssh_transport_timeout_exits_2_while_connection_failure_exits_1(self):
+        ssh = SshClient('example-host', '/usr/bin/python3', '/tmp/hub')
+        # subprocess.TimeoutExpired is classified with transport_timeout=True.
+        with mock.patch('agent_hub.ssh_client.subprocess.run',
+                        side_effect=subprocess.TimeoutExpired(['ssh'], 0.5)):
+            with self.assertRaises(HubError) as ctx:
+                ssh.call('wait_for_task', {'task_id': 't1'}, timeout=0.5)
+        self.assertEqual(ctx.exception.code, 'REMOTE_UNAVAILABLE')
+        self.assertEqual(ctx.exception.details, {'transport_timeout': True})
+
+        # Mutating delivery tools still report DELIVERY_UNKNOWN.
+        with mock.patch('agent_hub.ssh_client.subprocess.run',
+                        side_effect=subprocess.TimeoutExpired(['ssh'], 0.5)):
+            with self.assertRaises(HubError) as ctx:
+                ssh.call('submit_task', {'request_id': 'r1'}, timeout=0.5)
+        self.assertEqual(ctx.exception.code, 'DELIVERY_UNKNOWN')
+        self.assertEqual(ctx.exception.details, {'transport_timeout': True})
+
+        # CLI wait exits 2 on SSH transport timeout even while clock is before deadline.
+        buf = io.StringIO()
+        with mock.patch.object(sys, 'argv', [
+                'agent_hub', 'wait', 't1', '--timeout', '10',
+                '--ssh-host', 'example-host',
+                '--remote-python', '/usr/bin/python3',
+                '--remote-data-dir', '/tmp/hub',
+             ]), \
+             mock.patch('agent_hub.ssh_client.subprocess.run',
+                        side_effect=subprocess.TimeoutExpired(['ssh'], 10)), \
+             mock.patch('agent_hub.client.time.monotonic', return_value=0.0), \
+             redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                cli_main()
+        self.assertEqual(ctx.exception.code, 2)
+        self.assertEqual(json.loads(buf.getvalue())['outcome'], 'timeout')
+
+        # Real SSH connection failure (OSError / non-zero exit) still exits 1.
+        buf = io.StringIO()
+        with mock.patch.object(sys, 'argv', [
+                'agent_hub', 'wait', 't1', '--timeout', '10',
+                '--ssh-host', 'example-host',
+                '--remote-python', '/usr/bin/python3',
+                '--remote-data-dir', '/tmp/hub',
+             ]), \
+             mock.patch('agent_hub.ssh_client.subprocess.run', side_effect=OSError('connection refused')), \
+             redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                cli_main()
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(json.loads(buf.getvalue())['error']['code'], 'REMOTE_UNAVAILABLE')
+
     def test_subprocess_exits_promptly_after_timeout_even_when_server_is_slow(self):
         def handle_rpc(tool, arguments):
             if tool == 'get_task':
@@ -300,7 +468,7 @@ class WaitCliTests(unittest.TestCase):
         ])
 
     def test_cli_timeout_exit_code_beats_done_for_mixed_tasks(self):
-        with mock.patch('agent_hub.client.time.monotonic', Clock(step=6.0)):
+        with mock.patch('agent_hub.client.time.monotonic', Clock(step=3.0)):
             code, payload, _ = self._run_cli(
                 ['wait', 't1', 't2', '--timeout', '10'],
                 {
