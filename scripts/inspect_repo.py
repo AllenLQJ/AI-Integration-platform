@@ -96,6 +96,7 @@ _PATH_EXACT = {'README.md', 'README.zh-CN.md', 'pyproject.toml', 'config.example
 _EXT_RE = re.compile(r'\.(?:py|md|json|toml|mjs|html|css|sh|ya?ml)$')
 _SYMBOL_RE = re.compile(r'\b(agent_hub(?:\.[A-Za-z_][A-Za-z0-9_]*){1,5})\b')
 _BACKTICK_RE = re.compile(r'`([^`\n]+)`')
+_GENERATED_PATH_HINT_RE = re.compile(r'(?:scaffold|template|templates|初始化|模板|待生成|生成)', re.IGNORECASE)
 
 
 def _collect_doc_files(repo: Path) -> list[Path]:
@@ -264,12 +265,17 @@ def check_docs(repo: Path) -> list[Finding]:
                     key = ('path', f'{rel_doc}:{lineno}:{repo_path}')
                     if key not in seen:
                         seen.add(key)
+                        is_generated_hint = bool(_GENERATED_PATH_HINT_RE.search(line))
                         findings.append(Finding(
                             category='docs',
                             finding=f'文档引用的路径不存在: `{repo_path}`',
                             evidence=f'{rel_doc}:{lineno}',
-                            suggestion=f'核实 `{repo_path}` 是否已重命名或删除，并更新文档',
-                            severity='medium',
+                            suggestion=(
+                                '该路径疑似模板/待生成文件，核实是否为按需生成产物'
+                                if is_generated_hint
+                                else f'核实 `{repo_path}` 是否已重命名或删除，并更新文档'
+                            ),
+                            severity='info' if is_generated_hint else 'medium',
                         ))
 
                 # 1b. agent_hub.<module>.<symbol> reference
@@ -521,7 +527,10 @@ def check_dup(repo: Path, skipped: dict[str, str],
     else:
         targets = [d for d in ('src', 'scripts', 'tests') if (repo / d).exists()]
         if targets:
-            proc = _run_cmd([ruff, 'check', '--select', 'F401,F841', '--output-format', 'json', *targets], cwd=repo)
+            proc = _run_cmd(
+                [ruff, 'check', '--no-cache', '--no-fix', '--select', 'F401,F841', '--output-format', 'json', *targets],
+                cwd=repo,
+            )
             try:
                 items = json.loads(proc.stdout or '[]')
             except json.JSONDecodeError:
@@ -630,13 +639,26 @@ def check_coverage(repo: Path, use_coverage: bool, skipped: dict[str, str]) -> l
     findings: list[Finding] = []
     with tempfile.TemporaryDirectory(prefix='inspect_cov_') as tmp:
         tmp_path = Path(tmp)
+        copy_repo = tmp_path / 'repo'
+        shutil.copytree(
+            repo,
+            copy_repo,
+            symlinks=True,
+            ignore=shutil.ignore_patterns(
+                '.git', '__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache', '.venv', '.coverage*',
+            ),
+        )
         cov_file = tmp_path / '.coverage'
         cov_json = tmp_path / 'coverage.json'
-        env = {'COVERAGE_FILE': str(cov_file), 'PYTHONPATH': str(repo / 'src')}
+        env = {
+            'COVERAGE_FILE': str(cov_file),
+            'PYTHONPATH': str(copy_repo / 'src'),
+            'PYTHONDONTWRITEBYTECODE': '1',
+        }
         run_proc = _run_cmd(
-            [sys.executable, '-m', 'coverage', 'run', f'--source={repo / "src"}',
+            [sys.executable, '-m', 'coverage', 'run', f'--source={copy_repo / "src"}',
              '-m', 'unittest', 'discover', '-s', 'tests'],
-            cwd=repo,
+            cwd=copy_repo,
             env=env,
             timeout=600,
         )
@@ -644,7 +666,7 @@ def check_coverage(repo: Path, use_coverage: bool, skipped: dict[str, str]) -> l
             skipped['coverage.runtime'] = f'coverage run failed (exit {run_proc.returncode})'
             return _static_coverage_blindspots(repo)
 
-        json_proc = _run_cmd([sys.executable, '-m', 'coverage', 'json', '-o', str(cov_json)], cwd=repo, env=env)
+        json_proc = _run_cmd([sys.executable, '-m', 'coverage', 'json', '-o', str(cov_json)], cwd=copy_repo, env=env)
         if json_proc.returncode != 0 or not cov_json.is_file():
             skipped['coverage.runtime'] = 'coverage json generation failed'
             return _static_coverage_blindspots(repo)
@@ -656,18 +678,21 @@ def check_coverage(repo: Path, use_coverage: bool, skipped: dict[str, str]) -> l
              for path, info in files_data.items()),
             key=lambda x: x[0],
         )
+        copy_root_resolved = copy_repo.resolve()
         for pct, path_str, info in ranked[:10]:
             if pct >= 80.0:
                 continue
             p = Path(path_str)
-            abs_p = p if p.is_absolute() else (repo / p)
+            abs_p = p if p.is_absolute() else (copy_repo / p)
             try:
-                rel = abs_p.resolve().relative_to(repo.resolve()).as_posix()
+                rel = abs_p.resolve().relative_to(copy_root_resolved).as_posix()
+                parse_target = repo / rel
             except ValueError:
                 rel = path_str
+                parse_target = abs_p
             missing = set(info.get('missing_lines', []))
             uncovered_fns: list[str] = []
-            tree = _parse_ast(abs_p)
+            tree = _parse_ast(parse_target)
             if tree is not None:
                 for node in tree.body:
                     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno:
@@ -752,7 +777,10 @@ def check_config(repo: Path, skipped: dict[str, str]) -> list[Finding]:
     else:
         targets = [d for d in ('src', 'scripts', 'tests') if (repo / d).exists()]
         if targets:
-            proc = _run_cmd([ruff, 'check', '--select', 'RUF100', '--output-format', 'json', *targets], cwd=repo)
+            proc = _run_cmd(
+                [ruff, 'check', '--no-cache', '--no-fix', '--select', 'RUF100', '--output-format', 'json', *targets],
+                cwd=repo,
+            )
             try:
                 items = json.loads(proc.stdout or '[]')
             except json.JSONDecodeError:
@@ -844,6 +872,25 @@ def _open_readonly_db_copy(db_path: Path, tmp_dir: Path) -> sqlite3.Connection:
     return sqlite3.connect(f'file:{copied_db}?mode=ro', uri=True)
 
 
+def _append_merged_branch_findings(
+    findings: list[Finding],
+    merged_hub_branches: list[tuple[str, str]],
+    tasks_by_id: dict[str, tuple[str, float, str]],
+) -> None:
+    for br, base_branch in merged_hub_branches:
+        tid = br.removeprefix('hub/')
+        task_info = tasks_by_id.get(tid)
+        if task_info is not None and task_info[0] not in TERMINAL_STATES:
+            continue
+        findings.append(Finding(
+            category='workspace',
+            finding=f'已合入 `{base_branch}` 但未删除的分支: `{br}`',
+            evidence=br,
+            suggestion=f'确认无未合入改动后删除分支: `git branch -d {br}`',
+            severity='low',
+        ))
+
+
 def check_workspace(repo: Path, data_dir: Path, skipped: dict[str, str],
                     now: float | None = None,
                     stale_task_seconds: int = DEFAULT_STALE_TASK_SECONDS,
@@ -853,6 +900,7 @@ def check_workspace(repo: Path, data_dir: Path, skipped: dict[str, str],
 
     # 5a. Git branches & worktrees in repo
     hub_branches: set[str] = set()
+    merged_hub_branches: list[tuple[str, str]] = []
     if (repo / '.git').exists():
         br_proc = _run_cmd(['git', 'for-each-ref', '--format=%(refname:short)', 'refs/heads/hub/'], cwd=repo)
         if br_proc.returncode == 0:
@@ -873,7 +921,8 @@ def check_workspace(repo: Path, data_dir: Path, skipped: dict[str, str],
                             severity='medium',
                         ))
 
-        # Merged hub/ branches into main (or master)
+        # Merged hub/ branches into main (or master); filtered against task state after DB load
+        merged_hub_branches: list[tuple[str, str]] = []
         base_branch = None
         for candidate in ('main', 'master'):
             chk = _run_cmd(['git', 'rev-parse', '--verify', f'refs/heads/{candidate}'], cwd=repo)
@@ -888,18 +937,13 @@ def check_workspace(repo: Path, data_dir: Path, skipped: dict[str, str],
                 for line in merged_proc.stdout.splitlines():
                     br = line.lstrip('*+ ').strip()
                     if br and br != cur_branch:
-                        findings.append(Finding(
-                            category='workspace',
-                            finding=f'已合入 `{base_branch}` 但未删除的分支: `{br}`',
-                            evidence=br,
-                            suggestion=f'确认无未合入改动后删除分支: `git branch -d {br}`',
-                            severity='low',
-                        ))
+                        merged_hub_branches.append((br, base_branch))
 
     # 5b. Data dir tasks.db (copied to temp dir, read-only)
     tasks_by_id: dict[str, tuple[str, float, str]] = {}
     db_path = data_dir / 'tasks.db'
     if not data_dir.exists():
+        _append_merged_branch_findings(findings, merged_hub_branches, tasks_by_id)
         skipped['workspace.data_dir'] = f'data_dir does not exist: {data_dir}'
         return findings
 
@@ -947,6 +991,8 @@ def check_workspace(repo: Path, data_dir: Path, skipped: dict[str, str],
                 conn.close()
     else:
         skipped['workspace.db'] = f'tasks.db not found in {data_dir}'
+
+    _append_merged_branch_findings(findings, merged_hub_branches, tasks_by_id)
 
     # 5c. worktrees/ directory under data_dir
     wt_root = data_dir / 'worktrees'

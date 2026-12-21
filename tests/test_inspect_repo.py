@@ -284,6 +284,116 @@ class InspectRepoTests(unittest.TestCase):
             proc_bad_only = _run_cli('--repo', str(repo), '--only', 'invalid_cat')
             self.assertEqual(proc_bad_only.returncode, 2)
 
+    def test_ruff_checks_do_not_write_ruff_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            _make_min_repo(repo)
+            before = _snapshot_dir(repo)
+            proc = _run_cli('--repo', str(repo), '--only', 'dup,config', '--json')
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
+            self.assertFalse((repo / '.ruff_cache').exists(), '.ruff_cache should not be created in target repo')
+            self.assertEqual(before, _snapshot_dir(repo))
+
+    def test_coverage_runs_in_isolated_copy_without_pycache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            _make_min_repo(repo)
+            before = _snapshot_dir(repo)
+            proc = _run_cli('--repo', str(repo), '--only', 'coverage', '--coverage', '--json')
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
+            pycache_dirs = list(repo.rglob('__pycache__'))
+            self.assertEqual(pycache_dirs, [], f'__pycache__ created in target repo: {pycache_dirs}')
+            self.assertEqual(before, _snapshot_dir(repo))
+
+    def test_workspace_excludes_non_terminal_merged_branches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / 'repo'
+            data_dir = tmp_path / 'data'
+            _make_min_repo(repo)
+            data_dir.mkdir()
+
+            _git(repo, 'init', '-b', 'main')
+            _git(repo, 'config', 'user.email', 'test@example.com')
+            _git(repo, 'config', 'user.name', 'Test')
+            _git(repo, 'add', '.')
+            _git(repo, 'commit', '-m', 'init')
+
+            _git(repo, 'checkout', '-b', 'hub/active-task')
+            _git(repo, 'checkout', 'main')
+            _git(repo, 'checkout', '-b', 'hub/finished-task')
+            _git(repo, 'checkout', 'main')
+
+            db_path = data_dir / 'tasks.db'
+            now = time.time()
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                'CREATE TABLE tasks (id TEXT PRIMARY KEY, request_id TEXT, digest TEXT, '
+                'state TEXT, data TEXT, created REAL, updated REAL)'
+            )
+            conn.execute(
+                'INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('active-task', 'r1', 'd1', 'running', '{}', now - 10, now - 10),
+            )
+            conn.execute(
+                'INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?)',
+                ('finished-task', 'r2', 'd2', 'succeeded', '{}', now - 100, now - 100),
+            )
+            conn.commit()
+            conn.close()
+
+            proc = _run_cli('--repo', str(repo), '--data-dir', str(data_dir), '--only', 'workspace', '--json')
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            report = json.loads(proc.stdout)
+            findings = [f['finding'] for f in report['findings']]
+            self.assertFalse(any('hub/active-task' in x for x in findings))
+            self.assertTrue(any('hub/finished-task' in x for x in findings))
+
+    def test_docs_downgrades_scaffold_path_to_info(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp) / 'repo'
+            _make_min_repo(repo)
+            (repo / 'README.md').write_text(
+                "To scaffold `docs/plan.md` from template, run init.\n",
+                encoding='utf-8',
+            )
+            proc = _run_cli('--repo', str(repo), '--only', 'docs', '--json')
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            report = json.loads(proc.stdout)
+            plan_findings = [f for f in report['findings'] if 'docs/plan.md' in f['finding']]
+            self.assertEqual(len(plan_findings), 1)
+            self.assertEqual(plan_findings[0]['severity'], 'info')
+
+    def test_full_inspection_preserves_repo_git_status_and_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / 'repo'
+            data_dir = tmp_path / 'data'
+            _make_min_repo(repo)
+            data_dir.mkdir()
+
+            _git(repo, 'init', '-b', 'main')
+            _git(repo, 'config', 'user.email', 'test@example.com')
+            _git(repo, 'config', 'user.name', 'Test')
+            _git(repo, 'add', '.')
+            _git(repo, 'commit', '-m', 'init')
+
+            before_status = _git(repo, 'status', '--porcelain')
+            self.assertEqual(before_status, '')
+            before_repo = {k: v for k, v in _snapshot_dir(repo).items() if not k.startswith('.git/')}
+
+            proc = _run_cli(
+                '--repo', str(repo),
+                '--data-dir', str(data_dir),
+                '--only', 'docs,dup,coverage,config,workspace',
+                '--coverage',
+                '--json',
+            )
+            self.assertIn(proc.returncode, (0, 1), proc.stderr)
+            self.assertEqual(_git(repo, 'status', '--porcelain'), '')
+            after_repo = {k: v for k, v in _snapshot_dir(repo).items() if not k.startswith('.git/')}
+            self.assertEqual(before_repo, after_repo)
+
 
 if __name__ == '__main__':
     unittest.main()
