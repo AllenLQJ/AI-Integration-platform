@@ -139,10 +139,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             if not isinstance(arguments, dict):
                 raise HubError('INVALID_ARGUMENT', 'submit_task 参数不正确')
             wid = arguments.get('work_item_id')
-            if isinstance(wid, str) and wid:
-                with self.verification.task_lock('wi:' + wid), self.lock:
-                    return self._tool_submit_task(arguments)
-            with self.lock:
+            with self.verification.lease_locks(
+                    lambda: self.verification.lease_lock_keys(work_item_id=wid)), self.lock:
                 return self._tool_submit_task(arguments)
         handler = self._locked_tools.get(tool)
         if handler is None:
@@ -160,12 +158,12 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             raise HubError('INVALID_ARGUMENT', 'task_id 需要非空字符串')
 
         def resolve_keys():
-            keys = [self.verification.lease_lock_key(task_key, allow_work_item=(tool == 'claim_controller'))]
-            if tool == 'link_task':
-                wid = arguments.get('work_item_id')
-                if isinstance(wid, str) and wid:
-                    keys.append('wi:' + wid)
-            return keys
+            return self.verification.lease_lock_keys(
+                task_key,
+                work_item_id=arguments.get('work_item_id') if tool == 'link_task' else None,
+                allow_work_item=(tool == 'claim_controller'),
+                for_claim=(tool == 'claim_controller'),
+            )
 
         # reconcile_task: auth/lease under lock, network I/O outside the global Service lock
         # and outside the long-held verification lock.
@@ -416,7 +414,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         adapter = self.adapters[prepared['agent']]
         # Bounded probe longer than a single slow GET round-trip; client timeout must exceed this.
         observation = adapter.reconcile(task, timeout_seconds=24)
-        with self.verification.lease_locks(lambda: [self.verification.lease_lock_key(prepared['task_id'])]):
+        with self.verification.lease_locks(lambda: self.verification.lease_lock_keys(prepared['task_id'])):
             self.verification.check_controller(prepared['task_id'], controller_id, controller_epoch)
             fresh = self.store.get(prepared['task_id'])
             try:
@@ -674,11 +672,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         work_relation = 'rework' if _auto_rework_run_id is not None else 'continuation'
         lease_check = None
         on_create = None
+        if _auto_rework_run_id is None:
+            def lease_check(db):
+                self.verification.check_controller_db(db, task_id, _controller_id, _controller_epoch)
         if wid:
             workspace_metadata['work_item_id'] = wid
-            if _auto_rework_run_id is None:
-                def lease_check(db):
-                    self.verification.check_work_item_controller_db(db, wid, _controller_id, _controller_epoch)
 
             def on_create(db, child_id):
                 self.work_items._attach_db(db, wid, child_id, work_relation, related, request_id)
@@ -771,14 +769,13 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 raise HubError('WORK_ITEM_CONFLICT', '任务工作项归属记录不一致，已拒绝操作')
             if not wid and chain_wid:
                 wid, related = chain_wid, None
-            lease_check = None
+            def lease_check(db):
+                self.verification.check_controller_db(db, task_id, _controller_id, _controller_epoch)
+
             on_create = None
             if wid:
                 workspace_metadata['work_item_id'] = wid
                 rel = work_relation or 'switch'
-
-                def lease_check(db):
-                    self.verification.check_work_item_controller_db(db, wid, _controller_id, _controller_epoch)
 
                 def on_create(db, child_id):
                     self.work_items._attach_db(db, wid, child_id, rel, related, request_id)
@@ -857,7 +854,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                     self.auto_rework_pending.add(task['id'])
 
     def auto_rework(self, task_id):
-        with self.verification.lease_locks(lambda: [self.verification.lease_lock_key(task_id)]), self.verification.task_lock(task_id), self.lock:
+        with self.verification.lease_locks(lambda: self.verification.lease_lock_keys(task_id)), self.verification.task_lock(task_id), self.lock:
             task = self.store.get(task_id)
             summary = self.verification.summary(task)
             checks = summary.get('checks', [])

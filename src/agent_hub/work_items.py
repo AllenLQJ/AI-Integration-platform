@@ -1,6 +1,7 @@
 """Stable collaboration work-item containers, independent of verification attempts."""
 from __future__ import annotations
 
+from collections import deque
 import hashlib
 import json
 import time
@@ -140,6 +141,42 @@ class WorkItems:
             current = row['related_task_id'] if row and row['related_task_id'] else None
         return False
 
+    def _check_lineage_work_item_conflict_db(self, db, task_id, work_item_id):
+        """Reject attaching task_id to work_item_id if any ancestor or descendant belongs to another work item."""
+        lineage = {}
+        cur = task_id
+        while cur and cur not in lineage:
+            row = db.execute('SELECT id, data FROM tasks WHERE id=?', (cur,)).fetchone()
+            if not row:
+                break
+            data = json.loads(row['data']) if row['data'] else {}
+            lineage[row['id']] = data
+            cur = data.get('parent_id')
+        queue = deque([task_id])
+        while queue:
+            parent = queue.popleft()
+            for row in db.execute(
+                    "SELECT id, data FROM tasks WHERE json_extract(data, '$.parent_id') = ?",
+                    (parent,)):
+                cid = row['id']
+                if cid not in lineage:
+                    lineage[cid] = json.loads(row['data']) if row['data'] else {}
+                    queue.append(cid)
+        for data in lineage.values():
+            raw_wid = data.get('work_item_id')
+            if raw_wid is not None:
+                if not isinstance(raw_wid, str) or not raw_wid or raw_wid != work_item_id:
+                    raise HubError('WORK_ITEM_CONFLICT', '任务祖先链或后代已归属另一工作项，禁止跨工作项关联')
+        tids = list(lineage)
+        for offset in range(0, len(tids), 400):
+            group = tids[offset:offset + 400]
+            marks = ','.join('?' for _ in group)
+            for row in db.execute(
+                    f'SELECT work_item_id FROM work_item_members WHERE task_id IN ({marks})',
+                    group):
+                if row['work_item_id'] and row['work_item_id'] != work_item_id:
+                    raise HubError('WORK_ITEM_CONFLICT', '任务祖先链或后代已归属另一工作项，禁止跨工作项关联')
+
     def _attach_db(self, db, work_item_id, task_id, relation, related_task_id=None, request_id=None,
                    *, audit=False):
         """Validate and insert membership inside an open IMMEDIATE transaction. No nested connections."""
@@ -162,11 +199,7 @@ class WorkItems:
                 raise HubError('REQUEST_CONFLICT', '任务已关联且 relation/related_task_id 与请求不一致')
             return dict(work_item_id=work_item_id, task_id=task_id, relation=existing['relation'],
                         related_task_id=existing['related_task_id'], already_linked=True)
-        task_data = json.loads(task_row['data']) if task_row['data'] else {}
-        task_wid = task_data.get('work_item_id')
-        if task_wid is not None:
-            if not isinstance(task_wid, str) or not task_wid or task_wid != work_item_id:
-                raise HubError('WORK_ITEM_CONFLICT', '任务数据已记录另一工作项，禁止跨工作项关联')
+        self._check_lineage_work_item_conflict_db(db, task_id, work_item_id)
         if related_task_id is not None:
             if not isinstance(related_task_id, str) or not related_task_id:
                 raise HubError('INVALID_ARGUMENT', 'related_task_id 无效')

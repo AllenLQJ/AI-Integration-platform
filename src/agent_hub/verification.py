@@ -886,26 +886,83 @@ class Verification:
             return 'work_item', wid, root
         return 'root', None, root
 
-    def lease_lock_key(self, target_id, *, allow_work_item=False):
-        with self.store.connection() as db:
-            kind, wid, root = self._resolve_lease_target_db(db, target_id, allow_work_item=allow_work_item)
-        return ('wi:' + wid) if kind == 'work_item' else ('task:' + root)
-
-    def _max_member_legacy_epoch_db(self, db, work_item_id):
-        rows = db.execute('SELECT task_id FROM work_item_members WHERE work_item_id=?', (work_item_id,)).fetchall()
-        task_ids = {row['task_id'] for row in rows}
-        for row in db.execute("SELECT id FROM tasks WHERE json_extract(data, '$.work_item_id')=?", (work_item_id,)):
-            task_ids.add(row['id'])
-        if not task_ids:
-            return 0
+    def _work_item_member_roots_db(self, db, work_item_id):
+        """Resolve deduplicated root task IDs for all members of work_item_id with memoized parent walks."""
+        rows = db.execute(
+            'SELECT task_id FROM work_item_members WHERE work_item_id=?',
+            (work_item_id,)).fetchall()
+        root_cache = {}
         roots = set()
-        for tid in task_ids:
-            roots.add(tid)
-            try:
-                roots.add(self._root_id_db(db, tid))
-            except HubError as error:
-                if error.code != 'TASK_NOT_FOUND':
-                    raise
+        for row in rows:
+            tid = row['task_id']
+            if tid in root_cache:
+                roots.add(root_cache[tid])
+                continue
+            path = []
+            seen = set()
+            cur = tid
+            resolved_root = None
+            while cur:
+                if cur in root_cache:
+                    resolved_root = root_cache[cur]
+                    break
+                if cur in seen:
+                    raise HubError('INVALID_TASK_GRAPH', '任务祖先缺失或存在循环，请核对历史数据')
+                seen.add(cur)
+                trow = db.execute(
+                    "SELECT id, json_extract(data, '$.parent_id') AS parent_id FROM tasks WHERE id=?",
+                    (cur,)).fetchone()
+                if not trow:
+                    resolved_root = tid
+                    break
+                path.append(trow['id'])
+                parent_id = trow['parent_id']
+                if not parent_id:
+                    resolved_root = trow['id']
+                    break
+                cur = parent_id
+            if resolved_root is None:
+                resolved_root = path[-1] if path else tid
+            for node in path:
+                root_cache[node] = resolved_root
+            roots.add(resolved_root)
+        return roots
+
+    def _lease_lock_keys_db(self, db, target_id=None, *, work_item_id=None,
+                            allow_work_item=False, for_claim=False):
+        """Unified lease lock-set computation: covers every lease that will be checked or updated."""
+        keys = set()
+        if isinstance(work_item_id, str) and work_item_id:
+            keys.add('wi:' + work_item_id)
+        if target_id is not None:
+            kind, wid, root = self._resolve_lease_target_db(
+                db, target_id, allow_work_item=allow_work_item)
+            if wid:
+                keys.add('wi:' + wid)
+            if kind == 'work_item':
+                if for_claim:
+                    for member_root in self._work_item_member_roots_db(db, wid):
+                        keys.add('task:' + member_root)
+                if root != wid:
+                    keys.add('task:' + root)
+            else:
+                keys.add('task:' + root)
+        return tuple(sorted(keys))
+
+    def lease_lock_keys(self, target_id=None, *, work_item_id=None,
+                        allow_work_item=False, for_claim=False):
+        with self.store.connection() as db:
+            return self._lease_lock_keys_db(
+                db, target_id, work_item_id=work_item_id,
+                allow_work_item=allow_work_item, for_claim=for_claim)
+
+    def _max_member_legacy_epoch_db(self, db, work_item_id, *, extra_roots=()):
+        roots = self._work_item_member_roots_db(db, work_item_id)
+        for root in extra_roots:
+            if root:
+                roots.add(root)
+        if not roots:
+            return 0
         max_epoch = 0
         root_list = list(roots)
         for offset in range(0, len(root_list), 400):
@@ -983,7 +1040,8 @@ class Verification:
                 if kind == 'work_item':
                     row = db.execute('SELECT epoch FROM work_item_controllers WHERE work_item_id=?', (wid,)).fetchone()
                     current_epoch = row['epoch'] if row else 0
-                    legacy_max = self._max_member_legacy_epoch_db(db, wid)
+                    legacy_max = self._max_member_legacy_epoch_db(
+                        db, wid, extra_roots=(root,) if root != wid else ())
                     epoch = max(current_epoch, legacy_max) + 1
                     db.execute(
                         'INSERT INTO work_item_controllers(work_item_id,controller_id,epoch) VALUES (?,?,?) '

@@ -500,7 +500,7 @@ class ControllerLeaseTests(unittest.TestCase):
         link_holding = threading.Event()
         caller_resolved = threading.Event()
         orig_attach_db = self.service.work_items._attach_db
-        orig_lease_lock_key = self.service.verification.lease_lock_key
+        orig_lease_lock_keys = self.service.verification.lease_lock_keys
         caller_tid = []
         resolve_calls = [0]
 
@@ -510,14 +510,14 @@ class ControllerLeaseTests(unittest.TestCase):
             time.sleep(0.05)  # Let controlled thread enter task_lock('task:<orphan>') and block.
             return orig_attach_db(*args, **kwargs)
 
-        def wrapped_lease_lock_key(target_id, *, allow_work_item=False):
-            key = orig_lease_lock_key(target_id, allow_work_item=allow_work_item)
+        def wrapped_lease_lock_keys(*args, **kwargs):
+            keys = orig_lease_lock_keys(*args, **kwargs)
             if caller_tid and threading.get_ident() == caller_tid[0]:
                 resolve_calls[0] += 1
                 if resolve_calls[0] == 1:
-                    self.assertEqual(key, 'task:' + orphan['id'])
+                    self.assertEqual(keys, ('task:' + orphan['id'],))
                     caller_resolved.set()
-            return key
+            return keys
 
         results = {}
 
@@ -546,7 +546,7 @@ class ControllerLeaseTests(unittest.TestCase):
                 results['activity_error'] = err.code
 
         with patch.object(self.service.work_items, '_attach_db', side_effect=wrapped_attach_db), \
-             patch.object(self.service.verification, 'lease_lock_key', side_effect=wrapped_lease_lock_key):
+             patch.object(self.service.verification, 'lease_lock_keys', side_effect=wrapped_lease_lock_keys):
             t_link = threading.Thread(target=run_link)
             t_ctrl = threading.Thread(target=run_controlled)
             t_link.start(); t_ctrl.start()
@@ -754,6 +754,288 @@ class ControllerLeaseTests(unittest.TestCase):
                 request_id='conf-act', task_id=conflict_task['id'], event_id='ec2', activity=activity,
                 controller_id='leg-owner', controller_epoch=lease['controller_epoch']))
         self.assertEqual(err.exception.code, 'WORK_ITEM_CONFLICT')
+
+    def test_child_in_unclaimed_work_item_serialized_with_root_claim(self):
+        """P1-A: child c in unclaimed work item A falls back to root r's legacy lease;
+        concurrent claim_controller(r) must serialize on task:r so stale epoch cannot write."""
+        wid_a = ensure_work_item(self.service, 'wi-p1a-unclaimed')
+        root = self.service.store.create('p1a-root', dict(
+            agent='fake', prompt='root', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        child = self.service.store.create('p1a-child', dict(
+            agent='fake', prompt='child', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=root['id']))
+        # Root holds legacy per-root lease epoch 1; work item A is unclaimed.
+        lease1 = self.service.call('claim_controller', dict(
+            request_id='p1a-claim-1', task_id=root['id'], controller_id='ctrl-old'))
+        self.assertEqual(lease1['controller_epoch'], 1)
+        self.assertIsNone(lease1['work_item_id'])
+        # Link child c into unclaimed work item A (requires root's lease epoch 1).
+        self.service.call('link_task', dict(
+            request_id='p1a-link-c', work_item_id=wid_a, task_id=child['id'],
+            relation='linked', controller_id='ctrl-old', controller_epoch=1))
+        # Verify unified lock set for c includes BOTH task:root and wi:A.
+        self.assertEqual(
+            self.service.verification.lease_lock_keys(child['id']),
+            tuple(sorted(('task:' + root['id'], 'wi:' + wid_a))),
+        )
+        # Barrier test 1: force claim_controller(r) to hold task:r and bump epoch to 2
+        # while record_activity(c, epoch=1) arrives concurrently; stale write must be rejected
+        # with zero activity residue.
+        barrier = threading.Barrier(2)
+        orig_claim = self.service.verification.claim
+        out = {}
+
+        def wrapped_claim(request_id, task_id, controller_id):
+            barrier.wait(3)
+            time.sleep(0.05)  # Hold task:r while record_activity waits for {task:r, wi:A}.
+            return orig_claim(request_id, task_id, controller_id)
+
+        def do_claim_root():
+            out['claim'] = self.service.call('claim_controller', dict(
+                request_id='p1a-claim-2', task_id=root['id'], controller_id='ctrl-new'))
+
+        def do_stale_write():
+            barrier.wait(3)
+            try:
+                out['activity'] = self.service.call('record_activity', dict(
+                    request_id='p1a-act-stale', task_id=child['id'], event_id='ev-stale',
+                    activity={'kind': 'system', 'title': 'stale', 'text': 'must fail'},
+                    controller_id='ctrl-old', controller_epoch=1))
+            except HubError as err:
+                out['activity_error'] = err.code
+
+        with patch.object(self.service.verification, 'claim', side_effect=wrapped_claim):
+            t1 = threading.Thread(target=do_claim_root)
+            t2 = threading.Thread(target=do_stale_write)
+            t1.start(); t2.start()
+            t1.join(5); t2.join(5)
+
+        self.assertEqual(out['claim']['controller_epoch'], 2)
+        self.assertEqual(out.get('activity_error'), 'CONTROLLER_STALE')
+        self.assertNotIn('activity', out)
+        events = self.service.store.events(child['id'])['events']
+        self.assertFalse(any(e['kind'] == 'activity' for e in events))
+
+        # Barrier test 2: controlled op on c enters check_controller first; claim_controller(r)
+        # must block on task:r until record_activity finishes (no interleaving between check and write).
+        barrier2 = threading.Barrier(2)
+        claim_finished = threading.Event()
+        write_finished = threading.Event()
+        orig_record = self.service.record_activity
+        out2 = {}
+
+        def wrapped_record(*args, **kwargs):
+            barrier2.wait(3)
+            time.sleep(0.05)  # If claim_controller wasn't blocked on task:r, it would finish here.
+            out2['claim_finished_during_write'] = claim_finished.is_set()
+            res = orig_record(*args, **kwargs)
+            write_finished.set()
+            return res
+
+        def do_valid_write():
+            out2['activity'] = self.service.call('record_activity', dict(
+                request_id='p1a-act-ok', task_id=child['id'], event_id='ev-ok',
+                activity={'kind': 'system', 'title': 'valid', 'text': 'epoch 2'},
+                controller_id='ctrl-new', controller_epoch=2))
+
+        def do_claim_3():
+            barrier2.wait(3)
+            out2['claim'] = self.service.call('claim_controller', dict(
+                request_id='p1a-claim-3', task_id=root['id'], controller_id='ctrl-3'))
+            claim_finished.set()
+
+        with patch.object(self.service, 'record_activity', side_effect=wrapped_record):
+            t1 = threading.Thread(target=do_valid_write)
+            t2 = threading.Thread(target=do_claim_3)
+            t1.start(); t2.start()
+            t1.join(5); t2.join(5)
+
+        self.assertFalse(out2.get('claim_finished_during_write'))
+        self.assertEqual(out2['activity']['event_id'], 'ev-ok')
+        self.assertEqual(out2['claim']['controller_epoch'], 3)
+
+    def test_concurrent_work_item_claim_and_member_root_claim_strictly_increasing_epoch(self):
+        """P1-A: concurrent claim_controller on work item X and on member root r
+        must serialize and produce strictly increasing epochs."""
+        # Case 1: member root r is directly in X with a legacy root lease.
+        wid = ensure_work_item(self.service, 'wi-p1a-epoch-race')
+        r1 = self.service.call('submit_task', dict(
+            request_id='p1a-er-1', agent='fake', prompt='r1', cwd=str(self.root),
+            mode='read_only', work_item_id=wid))
+        with self.service.store.connection(write=True) as db:
+            db.execute('INSERT INTO controllers(root_task_id, controller_id, epoch) VALUES (?,?,?)',
+                       (r1['id'], 'legacy', 4))
+        self.assertIn('task:' + r1['id'],
+                      self.service.verification.lease_lock_keys(wid, allow_work_item=True, for_claim=True))
+        self.assertIn('wi:' + wid,
+                      self.service.verification.lease_lock_keys(wid, allow_work_item=True, for_claim=True))
+
+        barrier = threading.Barrier(2)
+        res = {}
+
+        def claim_wi():
+            barrier.wait(3)
+            res['wi'] = self.service.call('claim_controller', dict(
+                request_id='p1a-er-cwi', task_id=wid, controller_id='ctrl-wi'))
+
+        def claim_root():
+            barrier.wait(3)
+            res['root'] = self.service.call('claim_controller', dict(
+                request_id='p1a-er-cr', task_id=r1['id'], controller_id='ctrl-r'))
+
+        t1, t2 = threading.Thread(target=claim_wi), threading.Thread(target=claim_root)
+        t1.start(); t2.start()
+        t1.join(5); t2.join(5)
+        epochs = sorted([res['wi']['controller_epoch'], res['root']['controller_epoch']])
+        self.assertEqual(epochs, [5, 6])
+
+        # Case 2: child c is in X, parent root r is NOT in X; root claim enters first and holds task:r
+        # while work-item claim waits on {task:r, wi:X}, ensuring X's epoch > r's new epoch.
+        wid2 = ensure_work_item(self.service, 'wi-p1a-epoch-race-2')
+        r2 = self.service.store.create('p1a-er2-root', dict(
+            agent='fake', prompt='r2', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        c2 = self.service.store.create('p1a-er2-child', dict(
+            agent='fake', prompt='c2', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=r2['id']))
+        self.service.call('link_task', dict(
+            request_id='p1a-er2-link', work_item_id=wid2, task_id=c2['id'], relation='linked'))
+        self.assertEqual(
+            self.service.verification.lease_lock_keys(wid2, allow_work_item=True, for_claim=True),
+            tuple(sorted(('task:' + r2['id'], 'wi:' + wid2))),
+        )
+        barrier2 = threading.Barrier(2)
+        orig_claim = self.service.verification.claim
+        res2 = {}
+
+        def wrapped_claim2(request_id, task_id, controller_id):
+            if task_id == r2['id']:
+                barrier2.wait(3)
+                time.sleep(0.05)  # Hold task:r while claim(wid2) waits on {task:r, wi:wid2}.
+            return orig_claim(request_id, task_id, controller_id)
+
+        def claim_r2():
+            res2['root'] = self.service.call('claim_controller', dict(
+                request_id='p1a-er2-cr', task_id=r2['id'], controller_id='ctrl-r2'))
+
+        def claim_wi2():
+            barrier2.wait(3)
+            res2['wi'] = self.service.call('claim_controller', dict(
+                request_id='p1a-er2-cwi', task_id=wid2, controller_id='ctrl-wi2'))
+
+        with patch.object(self.service.verification, 'claim', side_effect=wrapped_claim2):
+            t1, t2 = threading.Thread(target=claim_r2), threading.Thread(target=claim_wi2)
+            t1.start(); t2.start()
+            t1.join(5); t2.join(5)
+        self.assertEqual(res2['root']['controller_epoch'], 1)
+        self.assertEqual(res2['wi']['controller_epoch'], 2)
+        self.assertGreater(res2['wi']['controller_epoch'], res2['root']['controller_epoch'])
+
+    def test_link_task_rejects_cross_work_item_lineage_conflict_at_write_time(self):
+        """P1-B: linking parent and child into different work items must fail at write time
+        with WORK_ITEM_CONFLICT and zero residue, in both child-first and parent-first orders."""
+        wid_a = ensure_work_item(self.service, 'wi-p1b-a')
+        wid_b = ensure_work_item(self.service, 'wi-p1b-b')
+
+        # Sequence 1 (child first, then parent into different work item).
+        p1 = self.service.store.create('p1b-p1', dict(
+            agent='fake', prompt='p1', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        m1 = self.service.store.create('p1b-m1', dict(
+            agent='fake', prompt='m1', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=p1['id']))
+        c1 = self.service.store.create('p1b-c1', dict(
+            agent='fake', prompt='c1', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=m1['id']))
+        self.service.call('link_task', dict(
+            request_id='p1b-link-c1-a', work_item_id=wid_a, task_id=c1['id'], relation='linked'))
+
+        counts_before = self._counts()
+        with self.assertRaises(HubError) as err:
+            self.service.call('link_task', dict(
+                request_id='p1b-link-p1-b', work_item_id=wid_b, task_id=p1['id'], relation='linked'))
+        self.assertEqual(err.exception.code, 'WORK_ITEM_CONFLICT')
+        self.assertEqual(self._counts(), counts_before)
+        self.assertIsNone(self.service.work_items.membership(p1['id']))
+        with self.service.store.connection() as db:
+            self.assertIsNone(db.execute(
+                'SELECT * FROM work_item_requests WHERE request_id=?', ('p1b-link-p1-b',)).fetchone())
+        # c1 is NOT wedged: controlled operations on c1 still work normally.
+        act = self.service.call('record_activity', dict(
+            request_id='p1b-c1-act', task_id=c1['id'], event_id='ev-c1',
+            activity={'kind': 'system', 'title': 'ok', 'text': 'not wedged'}))
+        self.assertEqual(act['event_id'], 'ev-c1')
+
+        # Sequence 2 (reverse order: parent first into A, then child into B).
+        p2 = self.service.store.create('p1b-p2', dict(
+            agent='fake', prompt='p2', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        c2 = self.service.store.create('p1b-c2', dict(
+            agent='fake', prompt='c2', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=p2['id']))
+        self.service.call('link_task', dict(
+            request_id='p1b-link-p2-a', work_item_id=wid_a, task_id=p2['id'], relation='linked'))
+        counts_before2 = self._counts()
+        with self.assertRaises(HubError) as err:
+            self.service.call('link_task', dict(
+                request_id='p1b-link-c2-b', work_item_id=wid_b, task_id=c2['id'], relation='linked'))
+        self.assertEqual(err.exception.code, 'WORK_ITEM_CONFLICT')
+        self.assertEqual(self._counts(), counts_before2)
+        self.assertIsNone(self.service.work_items.membership(c2['id']))
+
+        # Sequence 3 (legacy data.work_item_id on descendant blocks parent link into another work item).
+        p3 = self.service.store.create('p1b-p3', dict(
+            agent='fake', prompt='p3', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        c3 = self.service.store.create('p1b-c3', dict(
+            agent='fake', prompt='c3', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=p3['id'], work_item_id=wid_a))
+        self.assertIsNone(self.service.work_items.membership(c3['id']))
+        with self.assertRaises(HubError) as err:
+            self.service.call('link_task', dict(
+                request_id='p1b-link-p3-b', work_item_id=wid_b, task_id=p3['id'], relation='linked'))
+        self.assertEqual(err.exception.code, 'WORK_ITEM_CONFLICT')
+        self.assertIsNone(self.service.work_items.membership(p3['id']))
+
+        # Same work item: repeated link (same or new request_id) is idempotent, and linking
+        # parent + child into the same work item succeeds.
+        same_replay = self.service.call('link_task', dict(
+            request_id='p1b-link-c1-a', work_item_id=wid_a, task_id=c1['id'], relation='linked'))
+        self.assertEqual(same_replay['work_item_id'], wid_a)
+        same_new_req = self.service.call('link_task', dict(
+            request_id='p1b-link-c1-a-2', work_item_id=wid_a, task_id=c1['id'], relation='linked'))
+        self.assertTrue(same_new_req['already_linked'])
+        parent_same = self.service.call('link_task', dict(
+            request_id='p1b-link-p1-a', work_item_id=wid_a, task_id=p1['id'], relation='linked'))
+        self.assertEqual(parent_same['work_item_id'], wid_a)
+
+    def test_work_item_member_roots_memoizes_deep_chain_without_full_table_scan(self):
+        """Performance: claiming a work item with a deep member chain resolves roots via
+        work_item_members + memoization without scanning unrelated tasks."""
+        wid = ensure_work_item(self.service, 'wi-deep-chain')
+        other_wid = ensure_work_item(self.service, 'wi-unrelated')
+        # Create unrelated tasks that must not be scanned.
+        for i in range(10):
+            self.service.store.create(f'unrel-{i}', dict(
+                agent='fake', prompt='u', cwd=str(self.root), mode='read_only',
+                timeout_seconds=60, work_item_id=other_wid))
+        # Build a 25-node parent chain and attach all nodes to wid.
+        prev = None
+        chain_ids = []
+        for i in range(25):
+            spec = dict(agent='fake', prompt=f'n{i}', cwd=str(self.root),
+                        mode='read_only', timeout_seconds=60)
+            if prev is not None:
+                spec['parent_id'] = prev
+            node = self.service.store.create(f'chain-{i}', spec)
+            self.service.work_items.attach(wid, node['id'], 'linked', request_id=f'att-{i}')
+            chain_ids.append(node['id'])
+            prev = node['id']
+        with self.service.store.connection(write=True) as db:
+            db.execute('INSERT INTO controllers(root_task_id, controller_id, epoch) VALUES (?,?,?)',
+                       (chain_ids[0], 'old-c', 7))
+        with self.service.store.connection() as db:
+            roots = self.service.verification._work_item_member_roots_db(db, wid)
+        self.assertEqual(roots, {chain_ids[0]})
+        lease = self.service.call('claim_controller', dict(
+            request_id='claim-deep', task_id=wid, controller_id='new-c'))
+        self.assertEqual(lease['controller_epoch'], 8)
 
 
 if __name__ == '__main__':
