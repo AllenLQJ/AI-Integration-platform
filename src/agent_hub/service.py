@@ -1318,14 +1318,21 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 'tool_versions': {},
                 'note': f'代码快检执行异常（不影响任务状态）：{type(error).__name__}',
             }
-        qc = self.store.safe(qc)
-        result['quick_check'] = qc
-        self.store.event(task['id'], 'system', {
-            'event': 'quick_check',
-            'status': qc.get('status'),
-            'message': f"代码快检（{qc.get('status')}）：{qc.get('note', '')}",
-            'quick_check': qc,
-        })
+        try:
+            qc = self.store.safe(qc)
+            result['quick_check'] = qc
+        except Exception:
+            logging.getLogger(__name__).exception('代码快检结果序列化失败：%s', task['id'])
+            return
+        try:
+            self.store.event(task['id'], 'system', {
+                'event': 'quick_check',
+                'status': qc.get('status'),
+                'message': f"代码快检（{qc.get('status')}）：{qc.get('note', '')}",
+                'quick_check': qc,
+            })
+        except Exception:
+            logging.getLogger(__name__).exception('代码快检事件写入失败：%s', task['id'])
 
     def close(self):
         with self.verification.lock:

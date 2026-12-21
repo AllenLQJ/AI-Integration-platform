@@ -154,6 +154,59 @@ class QuickCheckUnitTests(unittest.TestCase):
         self.assertEqual(qc['status'], 'skipped')
         self.assertEqual(qc['checked_files'], [])
 
+    def test_ruff_isolated_ignores_pyproject_fix_only_and_extend(self):
+        (self.repo / 'pyproject.toml').write_text(
+            '[tool.ruff]\n'
+            'extend = "/nonexistent/agent-hub-forbidden-extend.toml"\n'
+            'fix-only = true\n',
+            encoding='utf-8',
+        )
+        original = 'import os\n\nx = 1\n'
+        sample = self.repo / 'sample.py'
+        sample.write_text(original, encoding='utf-8')
+        qc = run_quick_check(self.repo, self.baseline)
+        self.assertEqual(qc['status'], 'fail')
+        self.assertEqual(qc['checked_files'], ['sample.py'])
+        self.assertIn('F401', [f['code'] for f in qc['findings']])
+        self.assertEqual(sample.read_text(encoding='utf-8'), original)
+        self.assertNotIn('forbidden-extend', qc['note'])
+
+    def test_at_prefixed_filename_checked_as_source_not_argfile(self):
+        at_file = self.repo / '@x.py'
+        at_file.write_text('import os\n\nx = 1\n', encoding='utf-8')
+        qc = run_quick_check(self.repo, self.baseline)
+        self.assertEqual(qc['status'], 'fail')
+        self.assertEqual(qc['checked_files'], ['@x.py'])
+        self.assertIn('F401', [f['code'] for f in qc['findings']])
+        self.assertEqual(qc['findings'][0]['file'], '@x.py')
+
+        at_file.write_text('x = 1\n', encoding='utf-8')
+        qc_ok = run_quick_check(self.repo, self.baseline)
+        self.assertEqual(qc_ok['status'], 'pass')
+        self.assertEqual(qc_ok['checked_files'], ['@x.py'])
+
+    def test_single_deadline_budget_shared_across_git_calls(self):
+        (self.repo / 'clean.py').write_text('x = 1\n', encoding='utf-8')
+        calls = []
+        clock = [100.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_run_safe_git(*args, **kwargs):
+            calls.append((args[1], kwargs.get('timeout')))
+            # First git call consumes the entire 1s budget.
+            clock[0] += 2.0
+            return subprocess.CompletedProcess(args, 0, stdout='clean.py\0', stderr='')
+
+        with patch('agent_hub.quick_check.time.monotonic', side_effect=fake_monotonic), \
+             patch('agent_hub.quick_check.run_safe_git', side_effect=fake_run_safe_git):
+            qc = run_quick_check(self.repo, self.baseline, timeout_seconds=1)
+        self.assertEqual(qc['status'], 'error')
+        self.assertIn('超时', qc['note'])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][0], 'diff')
+
 
 class QuickCheckServiceTests(unittest.TestCase):
     def setUp(self):
@@ -250,6 +303,29 @@ class QuickCheckServiceTests(unittest.TestCase):
         self.assertEqual(task['state'], 'succeeded')
         result = self.service.call('get_result', {'task_id': task['id']})
         self.assertNotIn('quick_check', result)
+
+    def test_quick_check_event_write_failure_does_not_fail_task(self):
+        def writer(task, cancel, event):
+            (Path(task['workspace']) / 'ok.py').write_text('x = 1\n', encoding='utf-8')
+            return {'answer': 'done'}
+
+        self._start_service(writer)
+        real_event = self.service.store.event
+
+        def flaky_event(task_id, kind, data):
+            if kind == 'system' and isinstance(data, dict) and data.get('event') == 'quick_check':
+                raise RuntimeError('simulated event write failure')
+            return real_event(task_id, kind, data)
+
+        with patch.object(self.service.store, 'event', side_effect=flaky_event):
+            task = self._submit_and_wait('qc-event-fail', mode='edit_worktree')
+        self.assertEqual(task['state'], 'succeeded')
+        result = self.service.call('get_result', {'task_id': task['id']})
+        self.assertEqual(result['quick_check']['status'], 'pass')
+
+        # Outer finally must still have released the execution slot for subsequent tasks.
+        task2 = self._submit_and_wait('qc-after-event-fail', mode='edit_worktree')
+        self.assertEqual(task2['state'], 'succeeded')
 
 
 if __name__ == '__main__':

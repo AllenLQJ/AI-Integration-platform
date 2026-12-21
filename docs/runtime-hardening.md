@@ -348,19 +348,28 @@ without blocking normal development:
     `run_safe_git`. Every path is validated against `realpath(workspace)` with symlink and
     non-regular-file rejection.
   - **Checks**: runs `python -I -X pycache_prefix=<private tempdir> -m py_compile` (syntax)
-    and `ruff check --no-cache --no-fix --output-format json` (if available and enabled).
+    and `ruff check --isolated --no-cache --no-fix --select E9,F --output-format json`
+    (if available and enabled). **快检规则固定为语法错误与 pyflakes（`E9,F`），不读项目配置**
+    （始终 `--isolated`，不加载任务仓库中的 `pyproject.toml` / `ruff.toml` / `.ruff.toml`，
+    避免 `extend` 读取宿主外部文件或 `fix-only=true` 绕过 `--no-fix` 修改源码）。所有传给
+    `py_compile` 与 `ruff` 的文件参数均使用经 `realpath` 校验后的绝对路径（以 `/` 开头），
+    防止 Ruff 将 `@文件名` 展开为参数文件。
   - **Report-only**: writes `result["quick_check"]` (`status` in `pass|fail|skipped|error`,
     `checked_files`, bounded `findings`, `duration_ms`, `tool_versions`, `note` with fix
     hints) and emits a `system` event (`event="quick_check"`) visible in the dashboard.
     Never changes task `state`, never sets `merge_blocked`, and never fails task
-    finalization on timeout, missing tools, or unexpected errors.
-  - **Security**: invoked as argv lists (no shell) with sanitized `processes.environment()`,
-    shared timeout deadline, bounded output capture, and process-tree termination on timeout.
-    Python `-I` prevents importing workspace modules; private `pycache_prefix` and Ruff
-    `--no-cache --no-fix` prevent cross-task cache pollution or workspace modification.
-    Ruff configuration (`pyproject.toml` / `ruff.toml`) is declarative TOML only and cannot
-    specify external executables or plugins; if a workspace config file is a symlink, Hub
-    falls back to `--isolated`.
+    finalization on timeout, missing tools, or unexpected errors; `service._run_quick_check`
+    isolates result serialization and event persistence exceptions (logging only) so a
+    succeeded task cannot be flipped to `failed` and the outer `finally` still releases the
+    execution slot.
+  - **Security & timeout budget**: invoked as argv lists (no shell) with sanitized
+    `processes.environment()`, bounded output capture, and process-tree termination on
+    timeout. Git file-collection calls (`diff` / `ls-files`) and check subprocesses
+    (`py_compile` / `ruff`) share a single monotonic absolute deadline derived from
+    `timeout_seconds` (note: `run_safe_git`'s internal filter-config probe uses its own
+    short 10 s timeout). Python `-I` prevents importing workspace modules; private
+    `pycache_prefix` and Ruff `--isolated --no-cache --no-fix` prevent cross-task cache
+    pollution, config-driven external reads, or workspace modification.
   - **Configuration (`config.json`)**:
     ```json
     "quick_check": {
@@ -375,10 +384,15 @@ without blocking normal development:
 - **Optional repository pre-commit hook (`scripts/install_hooks.py`)**:
   - `python scripts/install_hooks.py --install | --uninstall | --status [--repo PATH]`
     installs a managed `pre-commit` hook into the repository's git common dir `hooks/`
-    (shared by worktrees). Refuses to overwrite or remove hooks not managed by this tool
-    or symlinked hooks.
+    (shared by worktrees). Install, uninstall, and status validate every path component from
+    git common dir to `hooks/pre-commit` with `lstat` and operate through no-follow
+    directory descriptors (`O_NOFOLLOW` / `dir_fd` on POSIX), refusing symlinked directories
+    or hooks and refusing to overwrite or remove hooks not managed by this tool.
   - Checks only staged `.py` blobs (`git show :<path>` extracted to a private temp dir)
-    with `py_compile` and `ruff --no-cache --no-fix`. Blocks commit with actionable fix
-    hints on failure; set `AGENT_HUB_SKIP_PRECOMMIT=1` to bypass temporarily.
+    with `py_compile` and `ruff check --isolated --no-cache --no-fix --select E9,F
+    --output-format json` using realpath-validated absolute paths (**快检规则固定，不读项目配置**).
+    If any staged `.py` blob fails extraction, the hook prints the reason and exits
+    non-zero to block the commit (fail closed). Blocks commit with actionable fix hints on
+    failure; set `AGENT_HUB_SKIP_PRECOMMIT=1` to bypass temporarily.
   - Hub's own host-side git invocations pass `-c core.hooksPath=/dev/null` and never
     trigger repository hooks.

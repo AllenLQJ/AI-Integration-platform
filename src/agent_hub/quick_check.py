@@ -7,11 +7,12 @@ Security invariants:
 - No shell execution; always argv lists with sanitized processes.environment().
 - Python invoked with -I (isolated mode: workspace is never on sys.path) and
   -X pycache_prefix=<private tempdir> so no __pycache__ is written into the worktree.
-- Ruff invoked with --no-cache --no-fix --output-format json. Ruff configuration
-  (pyproject.toml / ruff.toml) is declarative TOML only and cannot specify external
-  executables or plugins; symlinked config files in the workspace fall back to
-  --isolated so symlinks outside the workspace are not followed.
-- All file paths are validated against realpath(workspace) with symlink rejection.
+- Ruff always invoked with --isolated --no-cache --no-fix --select E9,F
+  --output-format json: rules are fixed to syntax errors and pyflakes, and
+  workspace pyproject.toml / ruff.toml files are never loaded.
+- All file arguments are realpath-validated regular files inside realpath(workspace)
+  with symlink rejection, passed as absolute paths so Ruff never expands @argfiles.
+- Git collection and check subprocesses share a single monotonic deadline budget.
 """
 import json
 import os
@@ -38,7 +39,6 @@ DEFAULT_TIMEOUT_SECONDS = 60
 
 _PY_COMPILE_FILE_RE = re.compile(r'File\s+"([^"]+)",\s+line\s+(\d+)')
 _PY_COMPILE_ERR_RE = re.compile(r'^([A-Za-z_][A-Za-z0-9_]*Error):\s*(.*)$')
-_RUFF_CONFIG_NAMES = ('pyproject.toml', 'ruff.toml', '.ruff.toml')
 
 
 class _QuickCheckError(Exception):
@@ -52,62 +52,63 @@ def _clip(text, limit=MAX_MESSAGE_CHARS):
     return cleaned[: max(0, limit - 1)] + '…'
 
 
-def _is_safe_relpath(workspace_real, rel):
-    """Validate rel is a safe regular file inside workspace_real with no symlinks."""
+def _resolve_safe_file(workspace_real, rel):
+    """Validate rel is a safe regular file inside workspace_real with no symlinks.
+
+    Returns the realpath-resolved absolute Path, or None if invalid.
+    """
     if not rel or '\x00' in rel:
-        return False
+        return None
     if os.path.isabs(rel) or rel.startswith(('/', '\\')):
-        return False
+        return None
     parts = Path(rel).parts
     if not parts or any(part in ('', '.', '..') for part in parts):
-        return False
+        return None
     cursor = workspace_real
     for part in parts:
         cursor = cursor / part
         try:
             if cursor.is_symlink():
-                return False
+                return None
         except OSError:
-            return False
+            return None
     try:
         resolved = Path(os.path.realpath(cursor))
         if resolved == workspace_real or not resolved.is_relative_to(workspace_real):
-            return False
+            return None
         info = os.lstat(cursor)
     except OSError:
-        return False
-    return stat.S_ISREG(info.st_mode)
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        return None
+    return resolved
 
 
-def _has_symlinked_ruff_config(workspace_real, checked_files):
-    """Return True if any ruff config file along checked_files' directories is a symlink."""
-    dirs = {workspace_real}
-    for rel in checked_files:
-        parent = (workspace_real / rel).parent
-        while parent != workspace_real and parent.is_relative_to(workspace_real):
-            dirs.add(parent)
-            parent = parent.parent
-    for directory in dirs:
-        for name in _RUFF_CONFIG_NAMES:
-            candidate = directory / name
-            try:
-                if candidate.is_symlink():
-                    return True
-            except OSError:
-                continue
-    return False
+def _is_safe_relpath(workspace_real, rel):
+    """Validate rel is a safe regular file inside workspace_real with no symlinks."""
+    return _resolve_safe_file(workspace_real, rel) is not None
+
+
+def _remaining_budget(deadline, *, cap=None):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise subprocess.TimeoutExpired(['quick_check'], 0)
+    if cap is not None:
+        return min(remaining, cap)
+    return remaining
 
 
 def _collect_changed_py_files(workspace, baseline, *, expected_gitdir=None, expected_commondir=None,
-                              excluded_untracked=(), timeout=15):
+                              excluded_untracked=(), deadline=None):
     workspace_real = Path(os.path.realpath(workspace))
     if not workspace_real.is_dir():
         raise _QuickCheckError('工作区目录不存在')
+    effective_deadline = (time.monotonic() + 15.0) if deadline is None else deadline
     candidates = set()
     if baseline:
         diff_res = run_safe_git(
             workspace_real, 'diff', '--name-only', '--diff-filter=ACMRT', '-z', baseline, '--',
-            timeout=timeout,
+            timeout=_remaining_budget(effective_deadline),
             expected_gitdir=expected_gitdir,
             expected_commondir=expected_commondir,
         )
@@ -119,7 +120,7 @@ def _collect_changed_py_files(workspace, baseline, *, expected_gitdir=None, expe
                 candidates.add(entry)
     untracked_res = run_safe_git(
         workspace_real, 'ls-files', '--others', '--exclude-standard', '-z',
-        timeout=timeout,
+        timeout=_remaining_budget(effective_deadline),
         expected_gitdir=expected_gitdir,
         expected_commondir=expected_commondir,
     )
@@ -136,8 +137,9 @@ def _collect_changed_py_files(workspace, baseline, *, expected_gitdir=None, expe
     for rel in sorted(candidates):
         if not rel.endswith('.py'):
             continue
-        if _is_safe_relpath(workspace_real, rel):
-            valid.append(rel)
+        resolved = _resolve_safe_file(workspace_real, rel)
+        if resolved is not None:
+            valid.append((rel, str(resolved)))
         else:
             skipped_unsafe += 1
     truncated_files = len(valid) > MAX_CHECKED_FILES
@@ -254,33 +256,30 @@ def _parse_py_compile_error(stderr, fallback_file, workspace_real):
     }
 
 
-def _run_py_compile(python_executable, workspace_real, files, env, deadline):
+def _run_py_compile(python_executable, workspace_real, file_pairs, env, deadline):
     findings = []
+    rel_files = [rel for rel, _ in file_pairs]
+    abs_files = [abs_path for _, abs_path in file_pairs]
     with tempfile.TemporaryDirectory(prefix='agent-hub-qc-pycache-') as pycache_dir:
         base_argv = [python_executable, '-I', '-X', f'pycache_prefix={pycache_dir}', '-m', 'py_compile', '--']
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise subprocess.TimeoutExpired(base_argv, 0)
-        rc, _, stderr, _ = _run_bounded(base_argv + list(files), workspace_real, env, remaining)
+        remaining = _remaining_budget(deadline)
+        rc, _, stderr, _ = _run_bounded(base_argv + abs_files, workspace_real, env, remaining)
         if rc == 0:
             return findings
-        first = _parse_py_compile_error(stderr, files[0], workspace_real)
+        first = _parse_py_compile_error(stderr, rel_files[0], workspace_real)
         findings.append(first)
-        if len(files) == 1:
+        if len(file_pairs) == 1:
             return findings
         # py_compile exits on the first failing file; check remaining files after it.
-        start_idx = 0
-        if first['file'] in files:
-            start_idx = files.index(first['file']) + 1
+        if first['file'] in rel_files:
+            start_idx = rel_files.index(first['file']) + 1
         else:
             start_idx = 1
-        for rel in files[start_idx:]:
+        for rel, abs_path in file_pairs[start_idx:]:
             if len(findings) >= MAX_FINDINGS:
                 break
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(base_argv + [rel], 0)
-            rc2, _, stderr2, _ = _run_bounded(base_argv + [rel], workspace_real, env, remaining)
+            remaining = _remaining_budget(deadline)
+            rc2, _, stderr2, _ = _run_bounded(base_argv + [abs_path], workspace_real, env, remaining)
             if rc2 != 0:
                 findings.append(_parse_py_compile_error(stderr2, rel, workspace_real))
     return findings
@@ -313,15 +312,13 @@ def _resolve_ruff(python_executable, env, workspace_real, deadline):
     return None, None
 
 
-def _run_ruff(ruff_prefix, workspace_real, files, env, deadline, *, isolated=False):
-    argv = list(ruff_prefix) + ['check', '--no-cache', '--no-fix', '--output-format', 'json']
-    if isolated:
-        argv.append('--isolated')
-    argv.append('--')
-    argv.extend(files)
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise subprocess.TimeoutExpired(argv, 0)
+def _run_ruff(ruff_prefix, workspace_real, abs_files, env, deadline):
+    argv = list(ruff_prefix) + [
+        'check', '--isolated', '--no-cache', '--no-fix',
+        '--select', 'E9,F', '--output-format', 'json', '--',
+    ]
+    argv.extend(abs_files)
+    remaining = _remaining_budget(deadline)
     rc, stdout, stderr, truncated = _run_bounded(argv, workspace_real, env, remaining)
     if rc == 0:
         return [], None
@@ -368,15 +365,23 @@ def run_quick_check(workspace, baseline, *, timeout_seconds=DEFAULT_TIMEOUT_SECO
         return max(0, int((time.monotonic() - started) * 1000))
 
     try:
-        git_timeout = max(1.0, min(15.0, deadline - time.monotonic()))
-        workspace_real, checked_files, skipped_unsafe, files_truncated = _collect_changed_py_files(
+        workspace_real, file_pairs, skipped_unsafe, files_truncated = _collect_changed_py_files(
             workspace,
             baseline,
             expected_gitdir=expected_gitdir,
             expected_commondir=expected_commondir,
             excluded_untracked=excluded_untracked,
-            timeout=git_timeout,
+            deadline=deadline,
         )
+    except subprocess.TimeoutExpired:
+        return {
+            'status': 'error',
+            'checked_files': [],
+            'findings': [],
+            'duration_ms': _elapsed_ms(),
+            'tool_versions': tool_versions,
+            'note': f'代码快检超时（上限 {int(timeout_seconds)}s），已终止检查；不影响任务状态与合并。',
+        }
     except (HubError, _QuickCheckError, OSError, subprocess.SubprocessError) as error:
         return {
             'status': 'error',
@@ -386,6 +391,9 @@ def run_quick_check(workspace, baseline, *, timeout_seconds=DEFAULT_TIMEOUT_SECO
             'tool_versions': tool_versions,
             'note': f'快检无法列出改动文件（不影响任务状态）：{_clip(error, 200)}',
         }
+
+    checked_files = [rel for rel, _ in file_pairs]
+    abs_files = [abs_path for _, abs_path in file_pairs]
 
     if not checked_files:
         note = '本次任务无变更或新增的 .py 文件，已跳过快检。'
@@ -407,7 +415,7 @@ def run_quick_check(workspace, baseline, *, timeout_seconds=DEFAULT_TIMEOUT_SECO
     ruff_unavailable = False
 
     try:
-        py_findings = _run_py_compile(py_exe, workspace_real, checked_files, env, deadline)
+        py_findings = _run_py_compile(py_exe, workspace_real, file_pairs, env, deadline)
         all_findings.extend(py_findings)
 
         if enable_ruff:
@@ -417,9 +425,8 @@ def run_quick_check(workspace, baseline, *, timeout_seconds=DEFAULT_TIMEOUT_SECO
             if ruff_prefix is None:
                 ruff_unavailable = True
             else:
-                isolated = _has_symlinked_ruff_config(workspace_real, checked_files)
                 ruff_findings, ruff_error = _run_ruff(
-                    ruff_prefix, workspace_real, checked_files, env, deadline, isolated=isolated,
+                    ruff_prefix, workspace_real, abs_files, env, deadline,
                 )
                 seen_syntax = {(f['file'], f['line']) for f in py_findings}
                 for finding in ruff_findings:

@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,117 @@ class InstallHooksTests(unittest.TestCase):
         self.assertNotEqual(inst.returncode, 0)
         uninst = _run_installer('--uninstall', '--repo', str(self.repo))
         self.assertNotEqual(uninst.returncode, 0)
+
+    def test_refuses_symlinked_hooks_dir_for_install_uninstall_and_status(self):
+        other_repo = self.root / 'other_repo'
+        _init_repo(other_repo)
+        other_inst = _run_installer('--install', '--repo', str(other_repo))
+        self.assertEqual(other_inst.returncode, 0, other_inst.stderr)
+        other_hook = other_repo / '.git' / 'hooks' / 'pre-commit'
+        self.assertTrue(other_hook.is_file())
+
+        hooks_dir = self.repo / '.git' / 'hooks'
+        if hooks_dir.exists() or hooks_dir.is_symlink():
+            shutil.rmtree(hooks_dir)
+        os.symlink(other_repo / '.git' / 'hooks', hooks_dir)
+
+        inst = _run_installer('--install', '--repo', str(self.repo))
+        self.assertNotEqual(inst.returncode, 0)
+        self.assertIn('符号链接', inst.stderr)
+
+        uninst = _run_installer('--uninstall', '--repo', str(self.repo))
+        self.assertNotEqual(uninst.returncode, 0)
+        self.assertIn('符号链接', uninst.stderr)
+        self.assertTrue(other_hook.is_file(), 'must not delete managed hook in symlink target repo')
+
+        st = _run_installer('--status', '--repo', str(self.repo))
+        self.assertNotEqual(st.returncode, 0)
+
+    def test_hook_isolated_ignores_pyproject_fix_only_and_extend(self):
+        inst = _run_installer('--install', '--repo', str(self.repo))
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+
+        (self.repo / 'pyproject.toml').write_text(
+            '[tool.ruff]\n'
+            'extend = "/nonexistent/agent-hub-forbidden-extend.toml"\n'
+            'fix-only = true\n',
+            encoding='utf-8',
+        )
+        original = 'import os\n\nx = 1\n'
+        sample = self.repo / 'sample.py'
+        sample.write_text(original, encoding='utf-8')
+        _git(self.repo, 'add', 'pyproject.toml', 'sample.py')
+
+        res = _git(self.repo, 'commit', '-m', 'isolated test', check=False)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('F401', res.stderr)
+        self.assertNotIn('forbidden-extend', res.stderr)
+        self.assertEqual(sample.read_text(encoding='utf-8'), original)
+
+    def test_hook_checks_at_prefixed_filename_as_source(self):
+        inst = _run_installer('--install', '--repo', str(self.repo))
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+
+        at_file = self.repo / '@x.py'
+        at_file.write_text('import os\n\nx = 1\n', encoding='utf-8')
+        _git(self.repo, 'add', '@x.py')
+        bad = _git(self.repo, 'commit', '-m', 'at bad', check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('F401', bad.stderr)
+
+        at_file.write_text('x = 1\n', encoding='utf-8')
+        _git(self.repo, 'add', '@x.py')
+        good = _git(self.repo, 'commit', '-m', 'at good', check=False)
+        self.assertEqual(good.returncode, 0, good.stderr)
+
+    def test_hook_blocks_commit_on_blob_extraction_failure_and_allows_skip(self):
+        inst = _run_installer('--install', '--repo', str(self.repo))
+        self.assertEqual(inst.returncode, 0, inst.stderr)
+
+        (self.repo / 'good.py').write_text('x = 1\n', encoding='utf-8')
+        _git(self.repo, 'add', 'good.py')
+
+        real_git = shutil.which('git')
+        self.assertIsNotNone(real_git)
+        fake_bin = self.root / 'fake_bin'
+        fake_bin.mkdir(parents=True, exist_ok=True)
+        fake_git = fake_bin / 'git'
+        fake_git.write_text(
+            f'#!{sys.executable}\n'
+            'import os, sys\n'
+            'if len(sys.argv) > 1 and sys.argv[1] == "show":\n'
+            '    sys.stderr.write("fatal: simulated blob failure\\n")\n'
+            '    sys.exit(128)\n'
+            f'os.execv({real_git!r}, [{real_git!r}, *sys.argv[1:]])\n',
+            encoding='utf-8',
+        )
+        os.chmod(fake_git, 0o755)
+
+        env = os.environ.copy()
+        env['PATH'] = f'{fake_bin}{os.pathsep}{env.get("PATH", "")}'
+        res = subprocess.run(
+            [str(self.hook_path)],
+            cwd=str(self.repo),
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('提取暂存文件失败', res.stderr)
+        self.assertIn('AGENT_HUB_SKIP_PRECOMMIT=1', res.stderr)
+
+        env_skip = dict(env)
+        env_skip['AGENT_HUB_SKIP_PRECOMMIT'] = '1'
+        res_skip = subprocess.run(
+            [str(self.hook_path)],
+            cwd=str(self.repo),
+            env=env_skip,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_skip.returncode, 0, res_skip.stderr)
 
     def test_hook_blocks_syntax_error_and_ruff_violation_and_allows_clean_or_skip(self):
         inst = _run_installer('--install', '--repo', str(self.repo))
