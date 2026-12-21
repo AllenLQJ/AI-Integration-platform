@@ -91,6 +91,25 @@ def run_unittest_parallel(cwd, jobs, tail):
     return not failed
 
 
+def check_worktree_clean(worktree):
+    """Verify tests did not leave untracked or modified files in the checkout."""
+    completed = subprocess.run(
+        ['git', 'status', '--porcelain', '--untracked-files=all'],
+        cwd=worktree,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    dirty = [line for line in completed.stdout.splitlines() if line]
+    if dirty:
+        print('--- worktree clean after checks: FAIL')
+        for line in dirty[:10]:
+            print('    ' + line)
+        return False
+    print('--- worktree clean after checks: PASS')
+    return True
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Run CI-equivalent checks on a pinned commit.')
     parser.add_argument('commit', help='SHA or ref to check')
@@ -127,6 +146,7 @@ def main(argv=None):
         if args.jobs > 1:
             results.append(run_unittest_parallel(worktree, args.jobs, args.tail))
         results += [run_step(name, cmd, worktree, env, args.tail, pick) for name, cmd, env, pick in steps[1:]]
+        results.append(check_worktree_clean(worktree))
         ok = all(results)
         print(f'result {sha}: {"PASS" if ok else "FAIL"}')
         return 0 if ok else 1
