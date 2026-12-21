@@ -13,6 +13,7 @@ from unittest import mock
 
 from hub_fixtures import git
 
+from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.adapters.base import CLI
 from agent_hub.adapters.claude import Claude
 from agent_hub.adapters.codex import Codex
@@ -21,23 +22,54 @@ from agent_hub.container import (
     ContainerConfig,
     check_container_runtime,
     clear_preflight_cache,
+    make_container_labels,
     parse_container_isolation,
+    stop_container,
     validate_extra_ro_mount,
 )
 from agent_hub.models import HubError
 
 
-def _write_fake_docker(bin_dir, log_file, *, info_rc=0, inspect_rc=0, info_sleep=0.0, run_sleep=0.0, run_rc=0, run_stdout='{"ok": true}\n'):
-    """Create a fake `docker` executable that records all argv calls to log_file."""
+def _write_fake_docker(
+    bin_dir,
+    log_file,
+    *,
+    info_rc=0,
+    inspect_rc=0,
+    info_sleep=0.0,
+    run_sleep=0.0,
+    run_rc=0,
+    run_stdout='{"ok": true}\n',
+    kill_rc=0,
+    rm_rc=0,
+    keep_container_on_rm=False,
+    override_inspect_labels=None,
+    env_dump_file=None,
+):
+    """Create a fake `docker` executable that records calls, env, and simulates inspect/kill/rm."""
     script = Path(bin_dir) / 'docker'
+    state_file = Path(log_file).with_suffix('.state.json')
     code = f"""#!{sys.executable}
-import json, sys, time
+import json, os, sys, time
 from pathlib import Path
 
 log_file = Path({str(log_file)!r})
+state_file = Path({str(state_file)!r})
+env_dump_file = {str(env_dump_file)!r} if {env_dump_file is not None!r} else None
 args = sys.argv[1:]
 with log_file.open('a', encoding='utf-8') as f:
     f.write(json.dumps(args, ensure_ascii=False) + '\\n')
+
+def load_state():
+    if not state_file.exists():
+        return {{}}
+    try:
+        return json.loads(state_file.read_text(encoding='utf-8'))
+    except ValueError:
+        return {{}}
+
+def save_state(state):
+    state_file.write_text(json.dumps(state, ensure_ascii=False), encoding='utf-8')
 
 if not args:
     sys.exit(2)
@@ -55,14 +87,61 @@ if cmd == 'image' and len(args) >= 2 and args[1] == 'inspect':
         sys.stderr.write('No such image\\n')
     sys.exit({inspect_rc!r})
 
+if cmd == 'inspect':
+    target = args[-1]
+    state = load_state()
+    if target not in state:
+        sys.stderr.write(f'Error: No such object: {{target}}\\n')
+        sys.exit(1)
+    labels = {override_inspect_labels!r} if {override_inspect_labels is not None!r} else state[target]
+    sys.stdout.write(json.dumps(labels, ensure_ascii=False) + '\\n')
+    sys.stdout.flush()
+    sys.exit(0)
+
 if cmd == 'run':
+    if env_dump_file:
+        Path(env_dump_file).write_text(json.dumps(dict(os.environ), ensure_ascii=False), encoding='utf-8')
+    cname = None
+    labels = {{}}
+    i = 1
+    while i < len(args):
+        if args[i] == '--name' and i + 1 < len(args):
+            cname = args[i + 1]
+            i += 2
+        elif args[i] == '--label' and i + 1 < len(args):
+            k, _, v = args[i + 1].partition('=')
+            labels[k] = v
+            i += 2
+        else:
+            i += 1
+    if cname:
+        state = load_state()
+        state[cname] = labels
+        save_state(state)
     if {run_sleep!r} > 0:
         time.sleep({run_sleep!r})
     sys.stdout.write({run_stdout!r})
     sys.stdout.flush()
+    if cname and not {keep_container_on_rm!r}:
+        state = load_state()
+        state.pop(cname, None)
+        save_state(state)
     sys.exit({run_rc!r})
 
-if cmd in ('kill', 'rm'):
+if cmd == 'kill':
+    if {kill_rc!r} != 0:
+        sys.stderr.write('Error response from daemon: cannot kill container\\n')
+    sys.exit({kill_rc!r})
+
+if cmd == 'rm':
+    target = args[-1]
+    if {rm_rc!r} != 0:
+        sys.stderr.write('Error response from daemon: cannot remove container\\n')
+        sys.exit({rm_rc!r})
+    if not {keep_container_on_rm!r}:
+        state = load_state()
+        state.pop(target, None)
+        save_state(state)
     sys.exit(0)
 
 sys.exit(0)
@@ -117,17 +196,16 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
         self.auth_dir = self.root / 'fake-home' / '.codex'
         self.auth_dir.mkdir(parents=True)
 
-    def _run_args_env_dict(self, argv):
-        env_map = {}
+    def _run_args_env_keys(self, argv):
+        keys = []
         i = 0
         while i < len(argv):
             if argv[i] == '-e' and i + 1 < len(argv):
-                k, _, v = argv[i + 1].partition('=')
-                env_map[k] = v
+                keys.append(argv[i + 1])
                 i += 2
             else:
                 i += 1
-        return env_map
+        return keys
 
     def _run_args_mounts(self, argv):
         mounts = []
@@ -140,8 +218,16 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
                 i += 1
         return mounts
 
+    def _wt_task_meta(self):
+        return {
+            'workspace_gitdir': str(self.repo / '.git' / 'worktrees' / 'wt-1'),
+            'workspace_commondir': str(self.repo / '.git'),
+            'workspace_branch': 'hub/task-1',
+        }
+
     def test_edit_worktree_docker_run_flags_mounts_and_stripped_env(self):
-        _write_fake_docker(self.bin_dir, self.log_file)
+        env_dump = self.root / 'docker-env.json'
+        _write_fake_docker(self.bin_dir, self.log_file, env_dump_file=env_dump)
         cfg = ContainerConfig(
             runtime='docker',
             image='agent-hub/codex:test',
@@ -153,7 +239,7 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
         )
         adapter = _DummyCLI(
             'codex',
-            env={'SAFE_FLAG': 'yes', 'OPENAI_API_KEY': 'sk-secret-extra', 'MY_CUSTOM_TOKEN': 'tok-123'},
+            env={'SAFE_FLAG': 'yes', 'OPENAI_API_KEY': 'sk-secret-extra', 'MY_CUSTOM_TOKEN': 'tok-123-secret'},
             env_passthrough=['MY_CUSTOM_TOKEN'],
             container_isolation=cfg,
         )
@@ -161,7 +247,7 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
             'id': 'task-edit-42',
             'mode': 'edit_worktree',
             'workspace': str(self.wt),
-            'workspace_branch': 'hub/task-1',
+            **self._wt_task_meta(),
             'prompt': 'fix bug',
             'deadline': time.time() + 30,
             'log_dir': str(self.log_dir),
@@ -198,11 +284,14 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('--user') + 1], f'{os.getuid()}:{os.getgid()}')
         self.assertNotIn('--env-file', argv)
 
-        # Container name contains task ID
+        # Container name & identity labels
         cname = argv[argv.index('--name') + 1]
         self.assertTrue(cname.startswith('agent-hub-task-edit-42-'))
+        self.assertIn('agent-hub.managed=true', argv)
+        self.assertIn('agent-hub.task-id=task-edit-42', argv)
+        self.assertIn(f'agent-hub.instance={cname}', argv)
 
-        # Mounts: workspace rw, git commondir & gitdir rw, extra_ro_mounts ro, home NOT mounted
+        # Mounts: workspace rw, common dir rw, protected subpaths ro, task gitdir rw AFTER worktrees ro
         ws_real = os.path.realpath(str(self.wt))
         common_real = os.path.realpath(str(self.repo / '.git'))
         wt_gitdir_real = os.path.realpath(str(self.repo / '.git' / 'worktrees' / 'wt-1'))
@@ -210,20 +299,39 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
         self.assertEqual(argv[argv.index('-w') + 1], ws_real)
 
         mounts = self._run_args_mounts(argv)
+        common_rw = f'type=bind,source={common_real},target={common_real}'
+        worktrees_ro = f'type=bind,source={common_real}/worktrees,target={common_real}/worktrees,readonly'
+        gitdir_rw = f'type=bind,source={wt_gitdir_real},target={wt_gitdir_real}'
         self.assertIn(f'type=bind,source={ws_real},target={ws_real}', mounts)
-        self.assertIn(f'type=bind,source={common_real},target={common_real}', mounts)
-        self.assertIn(f'type=bind,source={wt_gitdir_real},target={wt_gitdir_real}', mounts)
+        self.assertIn(common_rw, mounts)
+        for sub in ('hooks', 'config', 'info', 'worktrees'):
+            ro_spec = f'type=bind,source={common_real}/{sub},target={common_real}/{sub},readonly'
+            self.assertIn(ro_spec, mounts)
+            self.assertLess(mounts.index(common_rw), mounts.index(ro_spec))
+        self.assertIn(gitdir_rw, mounts)
+        self.assertLess(mounts.index(worktrees_ro), mounts.index(gitdir_rw))
         self.assertIn(f'type=bind,source={auth_real},target={auth_real},readonly', mounts)
         home_real = os.path.realpath(str(Path.home()))
         self.assertFalse(any(f'source={home_real},' in m for m in mounts))
 
-        # Environment: credential vars stripped, passthrough & safe vars kept
-        env_map = self._run_args_env_dict(argv)
-        self.assertEqual(env_map.get('SAFE_FLAG'), 'yes')
-        self.assertEqual(env_map.get('MY_CUSTOM_TOKEN'), 'tok-123')
-        self.assertEqual(env_map.get('TMPDIR'), '/tmp')
+        # Environment: -e KEY only (never values in argv), filtered values injected via subprocess env
+        env_keys = self._run_args_env_keys(argv)
+        self.assertTrue(all('=' not in k for k in env_keys), f'env value leaked into argv: {env_keys}')
+        self.assertIn('SAFE_FLAG', env_keys)
+        self.assertIn('MY_CUSTOM_TOKEN', env_keys)
+        self.assertIn('TMPDIR', env_keys)
         for secret_key in ('AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'OPENAI_API_KEY'):
-            self.assertNotIn(secret_key, env_map)
+            self.assertNotIn(secret_key, env_keys)
+        argv_joined = '\n'.join(argv)
+        for secret_val in ('tok-123-secret', 'sk-secret-extra', 'sk-host-secret', 'aws-secret-val', 'ghp-secret-val'):
+            self.assertNotIn(secret_val, argv_joined)
+
+        docker_proc_env = json.loads(env_dump.read_text(encoding='utf-8'))
+        self.assertEqual(docker_proc_env.get('SAFE_FLAG'), 'yes')
+        self.assertEqual(docker_proc_env.get('MY_CUSTOM_TOKEN'), 'tok-123-secret')
+        self.assertEqual(docker_proc_env.get('TMPDIR'), '/tmp')
+        for secret_key in ('AWS_SECRET_ACCESS_KEY', 'GITHUB_TOKEN', 'SSH_AUTH_SOCK', 'OPENAI_API_KEY'):
+            self.assertNotIn(secret_key, docker_proc_env)
 
         # Image and inner command at the tail
         img_idx = argv.index('agent-hub/codex:test')
@@ -237,6 +345,7 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
             'id': 'task-ro-1',
             'mode': 'read_only',
             'workspace': str(self.wt),
+            **self._wt_task_meta(),
             'prompt': 'inspect',
             'deadline': time.time() + 30,
             'log_dir': str(self.log_dir),
@@ -253,6 +362,80 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
         self.assertIn(f'type=bind,source={ws_real},target={ws_real},readonly', mounts)
         self.assertIn(f'type=bind,source={common_real},target={common_real},readonly', mounts)
         self.assertIn(f'type=bind,source={wt_gitdir_real},target={wt_gitdir_real},readonly', mounts)
+
+    def test_forged_git_pointer_and_missing_verified_metadata_fail_closed(self):
+        _write_fake_docker(self.bin_dir, self.log_file)
+        cfg = ContainerConfig(runtime='docker', image='agent-hub/codex:test')
+        adapter = _DummyCLI('codex', container_isolation=cfg)
+
+        # 1. Forged .git file pointing to ~/.ssh (no verified task metadata) -> CONTAINER_UNAVAILABLE
+        fake_ssh = self.root / 'fake-ssh'
+        fake_ssh.mkdir()
+        forged_ws = self.root / 'forged-ws'
+        forged_ws.mkdir()
+        (forged_ws / '.git').write_text(f'gitdir: {fake_ssh}\n', encoding='utf-8')
+
+        for mode in ('read_only', 'edit_worktree'):
+            task = {
+                'id': f'forged-{mode}',
+                'mode': mode,
+                'workspace': str(forged_ws),
+                'prompt': 'inspect',
+                'deadline': time.time() + 30,
+                'log_dir': str(self.log_dir),
+            }
+            with (
+                mock.patch.dict(os.environ, {'PATH': str(self.bin_dir) + os.pathsep + os.environ.get('PATH', '')}),
+                self.assertRaises(HubError) as ctx,
+            ):
+                adapter.run(task, threading.Event(), lambda *_: None)
+            self.assertEqual(ctx.exception.code, 'CONTAINER_UNAVAILABLE')
+
+        # 2. Forged .git symlink pointing to ~/.ssh -> CONTAINER_UNAVAILABLE
+        sym_ws = self.root / 'forged-sym-ws'
+        sym_ws.mkdir()
+        (sym_ws / '.git').symlink_to(fake_ssh)
+        with (
+            mock.patch.dict(os.environ, {'PATH': str(self.bin_dir) + os.pathsep + os.environ.get('PATH', '')}),
+            self.assertRaises(HubError) as ctx,
+        ):
+            adapter.run(
+                {
+                    'id': 'forged-sym',
+                    'mode': 'read_only',
+                    'workspace': str(sym_ws),
+                    'prompt': 'inspect',
+                    'deadline': time.time() + 30,
+                    'log_dir': str(self.log_dir),
+                },
+                threading.Event(),
+                lambda *_: None,
+            )
+        self.assertEqual(ctx.exception.code, 'CONTAINER_UNAVAILABLE')
+
+        # 3. Real linked worktree without verified workspace_gitdir/workspace_commondir -> CONTAINER_UNAVAILABLE
+        for mode in ('read_only', 'edit_worktree'):
+            with (
+                mock.patch.dict(os.environ, {'PATH': str(self.bin_dir) + os.pathsep + os.environ.get('PATH', '')}),
+                self.assertRaises(HubError) as ctx,
+            ):
+                adapter.run(
+                    {
+                        'id': f'unverified-wt-{mode}',
+                        'mode': mode,
+                        'workspace': str(self.wt),
+                        'prompt': 'inspect',
+                        'deadline': time.time() + 30,
+                        'log_dir': str(self.log_dir),
+                    },
+                    threading.Event(),
+                    lambda *_: None,
+                )
+            self.assertEqual(ctx.exception.code, 'CONTAINER_UNAVAILABLE')
+
+        # No docker run was ever invoked
+        run_calls = [c for c in _read_calls(self.log_file) if c and c[0] == 'run']
+        self.assertEqual(run_calls, [])
 
     def test_fail_closed_when_runtime_unavailable_never_falls_back_to_host(self):
         cfg = ContainerConfig(runtime='docker', image='agent-hub/codex:test')
@@ -382,6 +565,107 @@ class ContainerCommandAndRuntimeTests(unittest.TestCase):
         self.assertIn(['kill', cname], calls)
         self.assertIn(['rm', '-f', cname], calls)
 
+    def test_cleanup_kill_failure_retries_emits_error_and_marks_quarantine(self):
+        _write_fake_docker(
+            self.bin_dir,
+            self.log_file,
+            run_sleep=10.0,
+            kill_rc=1,
+            rm_rc=1,
+            keep_container_on_rm=True,
+        )
+        cfg = ContainerConfig(runtime='docker', image='agent-hub/codex:test')
+        adapter = _DummyCLI('codex', container_isolation=cfg)
+        task = {
+            'id': 'task-cleanup-fail-1',
+            'mode': 'read_only',
+            'workspace': str(self.repo),
+            'prompt': 'sleep',
+            'deadline': time.time() + 30,
+            'log_dir': str(self.log_dir),
+        }
+        cancel = threading.Event()
+        timer = threading.Timer(0.2, cancel.set)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        events = []
+
+        with (
+            mock.patch.dict(os.environ, {'PATH': str(self.bin_dir) + os.pathsep + os.environ.get('PATH', '')}),
+            mock.patch('agent_hub.container.DEFAULT_CLEANUP_RETRY_DELAY', 0.01),
+            self.assertRaises(HubError) as ctx,
+        ):
+            adapter.run(task, cancel, lambda k, d: events.append((k, d)))
+
+        self.assertEqual(ctx.exception.code, 'CANCELLED')
+        self.assertIs(ctx.exception.details.get('local_process_stopped'), False)
+        self.assertIs(ctx.exception.details.get('container_cleanup_failed'), True)
+        self.assertIs(ctx.exception.details.get('workspace_quarantined'), True)
+
+        error_events = [d for k, d in events if k == 'error' and d.get('event') == 'container_cleanup_failed']
+        self.assertEqual(len(error_events), 1)
+        self.assertEqual(error_events[0]['attempts'], 3)
+        self.assertTrue(error_events[0]['workspace_quarantined'])
+
+        calls = _read_calls(self.log_file)
+        run_argv = next(c for c in calls if c and c[0] == 'run')
+        cname = run_argv[run_argv.index('--name') + 1]
+        kill_calls = [c for c in calls if c == ['kill', cname]]
+        inspect_calls = [c for c in calls if c and c[0] == 'inspect' and c[-1] == cname]
+        self.assertEqual(len(kill_calls), 3)
+        self.assertGreaterEqual(len(inspect_calls), 6)  # pre-check + post-check on each of 3 retries
+
+    def test_cleanup_identity_mismatch_refuses_to_kill_wrong_container(self):
+        _write_fake_docker(
+            self.bin_dir,
+            self.log_file,
+            override_inspect_labels={'agent-hub.managed': 'true', 'agent-hub.task-id': 'other-task'},
+        )
+        cname = 'agent-hub-task-x-12345678'
+        state_file = self.log_file.with_suffix('.state.json')
+        state_file.write_text(json.dumps({cname: {'agent-hub.task-id': 'other-task'}}), encoding='utf-8')
+        result = stop_container(
+            str(self.bin_dir / 'docker'),
+            cname,
+            expected_labels=make_container_labels('task-x', cname),
+            max_retries=3,
+            retry_delay=0.0,
+        )
+        self.assertFalse(result['stopped'])
+        self.assertTrue(result['identity_mismatch'])
+        calls = _read_calls(self.log_file)
+        self.assertFalse(any(c and c[0] in ('kill', 'rm') for c in calls))
+
+    def test_antigravity_container_precedence_never_falls_back_to_seatbelt_or_host(self):
+        # Even if container_isolation is attached after construction to an Antigravity
+        # instance with os_sandbox='seatbelt' and Seatbelt available, container mode
+        # must take precedence and fail closed when Docker is unavailable.
+        host_marker = self.root / 'agy-host-ran.txt'
+        host_exe = self.root / 'fake-agy'
+        host_exe.write_text(f'#!/bin/sh\necho ran > {host_marker}\n', encoding='utf-8')
+        host_exe.chmod(stat.S_IRWXU)
+
+        agy = Antigravity(str(host_exe), os_sandbox='seatbelt')
+        agy.container_isolation = ContainerConfig(runtime='docker', image='agy:test')
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            self.assertFalse(agy.seatbelt_active())
+            task = {
+                'id': 'agy-container-1',
+                'mode': 'edit_worktree',
+                'workspace': str(self.wt),
+                **self._wt_task_meta(),
+                'prompt': 'hi',
+                'deadline': time.time() + 30,
+                'log_dir': str(self.log_dir),
+            }
+            with (
+                mock.patch.dict(os.environ, {'PATH': str(self.root / 'empty-path')}),
+                self.assertRaises(HubError) as ctx,
+            ):
+                agy.run(task, threading.Event(), lambda *_: None)
+        self.assertEqual(ctx.exception.code, 'CONTAINER_UNAVAILABLE')
+        self.assertFalse(host_marker.exists())
+
 
 class ContainerDenylistAndConfigTests(unittest.TestCase):
     def setUp(self):
@@ -403,13 +687,18 @@ class ContainerDenylistAndConfigTests(unittest.TestCase):
             '/',
             str(self.home),
             str(self.home / '.ssh'),
+            str(self.home / '.SSH'),  # case-insensitive bypass attempt
             str(self.home / '.ssh' / 'id_ed25519'),
+            str(self.home / '.SSH' / 'id_ed25519'),
             str(self.home / '.aws'),
+            str(self.home / '.Aws'),
             str(self.home / '.gnupg'),
             str(self.home / '.config' / 'gh'),
+            str(self.home / '.Config' / 'GH'),
             str(self.home / '.config'),  # ancestor of .config/gh
             str(self.home / '.agent-hub'),
             '/etc/shadow',
+            '/ETC/SHADOW',
             '/private/etc/shadow',
             '/etc',  # ancestor of /etc/shadow
             '/var/run/docker.sock',
@@ -428,6 +717,12 @@ class ContainerDenylistAndConfigTests(unittest.TestCase):
             sym_home = self.root / 'link-to-home'
             sym_home.symlink_to(self.home)
             denied_paths.append(str(sym_home))
+
+            secret_key = self.home / '.ssh' / 'id_ed25519'
+            secret_key.write_text('PRIVATE', encoding='utf-8')
+            hardlink_key = self.root / 'innocent-key-hardlink'
+            os.link(secret_key, hardlink_key)
+            denied_paths.append(str(hardlink_key))
 
         for bad in denied_paths:
             with self.subTest(bad=bad), self.assertRaises(HubError) as ctx:
@@ -516,17 +811,25 @@ class ContainerDenylistAndConfigTests(unittest.TestCase):
         self.assertIsInstance(loaded['antigravity'].container_isolation, ContainerConfig)
         self.assertEqual(loaded['antigravity'].os_sandbox, 'off')
 
-        # Non-CLI executors (command / remote / muse) cannot use kind=container
+        # Non-CLI executors (command / remote / muse) cannot use kind=container,
+        # and explicit os_sandbox=seatbelt + isolation.kind=container is rejected.
         for bad_agent in (
             {'cmd_tool': {'kind': 'command', 'args': ['-c', 'print(1)'], 'modes': ['read_only'],
                           'isolation': {'kind': 'container', 'image': 'x'}}},
             {'muse': {'bridge_url': 'http://127.0.0.1:7898',
                       'isolation': {'kind': 'container', 'image': 'x'}}},
+            {'antigravity': {'executable': 'agy', 'os_sandbox': 'seatbelt',
+                             'isolation': {'kind': 'container', 'image': 'agy:test'}}},
         ):
             cfg_file.write_text(json.dumps({'agents': bad_agent}), encoding='utf-8')
             with self.subTest(bad_agent=bad_agent), self.assertRaises(HubError) as ctx:
                 load_adapters(self.root)
             self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+
+        with self.assertRaises(HubError) as ctx:
+            Antigravity('agy', os_sandbox='seatbelt',
+                        container_isolation=ContainerConfig(runtime='docker', image='agy:test'))
+        self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
 
     def test_permission_policy_and_diagnose_truthful_in_container_mode(self):
         cfg_none = ContainerConfig(runtime='docker', image='codex:test', network='none',

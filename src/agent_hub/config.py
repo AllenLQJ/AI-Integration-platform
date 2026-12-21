@@ -183,11 +183,19 @@ def _build_claude(name, item, root, git_guard_dir=None):
 
 def _build_antigravity(name, item, root, git_guard_dir=None):
     os_sandbox = item.get('os_sandbox')
-    if os_sandbox is None and _configured_container_isolation(name, item) is not None:
-        os_sandbox = 'off'
+    container_cfg = _configured_container_isolation(name, item)
+    if container_cfg is not None:
+        if os_sandbox == 'seatbelt':
+            raise HubError(
+                'INVALID_CONFIG',
+                f'agents.{name} 不能同时配置 isolation.kind=container 与 os_sandbox=seatbelt（容器隔离与 Seatbelt 互斥，请移除 os_sandbox 或设为 off）',
+            )
+        if os_sandbox is None:
+            os_sandbox = 'off'
     return Antigravity(_executable(item, 'Antigravity'), item.get('env'), item.get('args'),
                        model=item.get('model'), os_sandbox=os_sandbox,
-                       env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir)
+                       env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir,
+                       container_isolation=container_cfg)
 
 
 def _build_muse(name, item, root, git_guard_dir=None):

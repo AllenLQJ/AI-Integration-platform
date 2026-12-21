@@ -51,14 +51,15 @@
 
 - **根文件系统只读与临时目录**：`--read-only` + `--tmpfs /tmp:rw,nosuid,nodev`（容器内固定 `TMPDIR=/tmp`，仅内存临时盘可写、退出即销毁，防止跨任务持久化；**不创建也不挂载宿主机任务独占 `TMPDIR`**，与宿主机 Codex 沙箱的独占 `TMPDIR` 相互独立）。
 - **权限收敛**：`--cap-drop ALL`、`--security-opt no-new-privileges`、`--user <uid>:<gid>`、`--pids-limit`、`--memory`、`--cpus`。
-- **生命周期清理**：`--rm` 与含任务 ID 的 `--name agent-hub-<task_id>-<nonce>`；任务取消或超时时先终止本地进程树，再显式执行 `docker kill <name>` 与 `docker rm -f <name>`。
-- **工作区与 Git 挂载**：
-  - `edit_worktree`：工作区按相同绝对路径 `rw` 挂载；若为 linked worktree，其外部 `gitdir` 与 `git common dir` 也以相同绝对路径 `rw` 挂载（与 Codex `writable_roots` 口径一致）。
-  - `read_only` / 其他只读模式：工作区及外部 `gitdir` / `git common dir` 均以 `readonly` 挂载。
+- **生命周期清理与失败隔离**：`--rm`、含任务 ID 的 `--name agent-hub-<task_id>-<nonce>` 以及身份标签 `--label agent-hub.managed=true`、`--label agent-hub.task-id=<task_id>`、`--label agent-hub.instance=<name>`；任务取消或超时时先终止本地进程树，再按容器名 + label 校验容器身份后执行 `docker kill` 与 `docker rm -f`（最多重试 3 次，每次后以 `docker inspect` 确认容器已不存在）；若身份不匹配或重试耗尽仍无法确认容器退出，则记录 `error` 事件（`container_cleanup_failed`）并标记工作区隔离（沿用现有 `workspace_quarantined` 机制），阻止后续任务复用该工作区。
+- **工作区与 Git 挂载（严格仅使用宿主侧已验证元数据）**：
+  - 容器挂载仅信任 Hub 宿主侧已验证的 `task.workspace_gitdir` 与 `task.workspace_commondir`，**绝不读取工作区内 `.git` 或 `commondir` 指针**；缺少已验证元数据时（包含 `edit_worktree` 缺失元数据，或 `read_only` 工作区含 `.git` 指针/符号链接却无已验证元数据）直接报 `CONTAINER_UNAVAILABLE` 失败关闭。
+  - `edit_worktree`：工作区按相同绝对路径 `rw` 挂载；外部 `git common dir` 以 `rw` 挂载，但将 `<common>/hooks`、`<common>/config`、`<common>/info`、`<common>/worktrees` 以只读（`readonly`）嵌套 bind mount 覆盖，再将本任务独占的 `gitdir` 以 `rw` 挂回（沿用 R7-03a `hub_ws` 口径；**注意：Docker 嵌套只读覆盖尚未在真实 Docker 环境中实测验证**）。
+  - `read_only` / 其他只读模式：工作区及宿主侧已验证的外部 `gitdir` / `git common dir` 均以 `readonly` 挂载。
 - **家目录与 `extra_ro_mounts` 拒绝表**：
   - 默认**不挂载**宿主机家目录。
-  - `extra_ro_mounts` 只接受绝对路径（拒绝相对路径与 `~` 简写），经 `os.path.realpath` 规范化（含 macOS `/private` 别名比对），拒绝 `/`、家目录本身、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.config/gcloud`、`~/.kube`、`~/.docker`、`~/.netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials`、`~/.agent-hub`、`~/Library/Keychains`、`/etc/shadow`、`/etc/sudoers`、`/var/run/docker.sock`、`/proc`、`/sys`、`/dev` 等路径，以及会顺带暴露上述路径的任何父目录（如 `~/.config`、`/etc`、`/Users`）或指向它们的符号链接。
-- **环境变量透传**：复用 `processes.environment()` 凭据剔除逻辑（默认剔除 `*_API_KEY`、`*_TOKEN`、`*_SECRET`、`AWS_*`、`GH_*`、`GITHUB_*`、`SSH_AUTH_SOCK` 等，仅 `env_passthrough` 显式列出的变量放行），逐个通过 `-e KEY=VALUE` 传入，**不写入 `--env-file` 落盘**。
+  - `extra_ro_mounts` 只接受绝对路径（拒绝相对路径与 `~` 简写），经 `os.path.realpath`、`casefold()`、macOS `/private` 别名比对以及 `os.stat` `(st_dev, st_ino)` 文件系统身份校验（防御大小写不敏感文件系统上的 `.SSH` 变体、别名、符号链接及指向敏感文件的硬链接），拒绝 `/`、家目录本身、`~/.ssh`、`~/.aws`、`~/.gnupg`、`~/.config/gh`、`~/.config/gcloud`、`~/.kube`、`~/.docker`、`~/.netrc`、`~/.npmrc`、`~/.pypirc`、`~/.git-credentials`、`~/.agent-hub`、`~/Library/Keychains`、`/etc/shadow`、`/etc/sudoers`、`/var/run/docker.sock`、`/proc`、`/sys`、`/dev` 等路径，以及会顺带暴露上述路径的任何父目录（如 `~/.config`、`/etc`、`/Users`）。
+- **环境变量透传（凭据不进 argv）**：复用 `processes.environment()` 凭据剔除逻辑（默认剔除 `*_API_KEY`、`*_TOKEN`、`*_SECRET`、`AWS_*`、`GH_*`、`GITHUB_*`、`SSH_AUTH_SOCK` 等，仅 `env_passthrough` 显式列出的变量放行），`docker run` 命令行一律仅传 `-e KEY`（**不含任何环境变量值**，避免进程列表泄露），过滤后的对应值仅通过 `docker` 子进程的受控环境变量字典注入，且**不写入 `--env-file` 落盘**。
 - **失败关闭（Fail-Closed）**：运行前预检 `docker` CLI、`docker info`（带超时）与 `docker image inspect <image>`；任一失败即抛出 `CONTAINER_UNAVAILABLE`，**绝不静默降级回宿主机执行**。预检结果带短期缓存（默认 30s TTL）避免重复探测。
 
 ## 3. 威胁模型与 OS 沙箱的关系
@@ -70,14 +71,14 @@
 | 网络隔离 | 取决于执行器（Seatbelt 默认允许网络） | 默认 `network=none` 完全断网，或显式 `network=bridge` |
 | 依赖与运维成本 | 零额外常驻服务（macOS 自带） | 依赖 Docker daemon 与预构建含执行器 CLI 的 Linux 镜像 |
 
-- 容器隔离与宿主机 OS 沙箱是**替代关系**而非嵌套关系：在容器模式下，Hub 不会再对 `docker run` 套用 macOS Seatbelt（`antigravity` 未显式指定 `os_sandbox` 时自动置为 `off`），`permission_policy` 如实报告 `enforced_by="container"`。
+- 容器隔离与宿主机 OS 沙箱是**替代关系**而非嵌套关系：在容器模式下，Hub 不会再对 `docker run` 套用 macOS Seatbelt（`antigravity` 未显式指定 `os_sandbox` 时自动置为 `off`；若显式同时配置 `isolation.kind="container"` 与 `os_sandbox="seatbelt"` 则直接报 `INVALID_CONFIG`），`permission_policy` 如实报告 `enforced_by="container"` 并注明宿主机 `git_guard` shim 与 Seatbelt 均停用。
 - 无论宿主机还是容器模式，Hub 宿主侧的 `ref_integrity` 事后分支完整性校验与安全 git 包装（`workspaces.py`）始终生效。
 
 ## 4. 已知限制（如实标注）
 
 1. **`network=none` 与云端模型 API 冲突**：大多数 CLI 执行器（Codex / Claude / Antigravity）需要联网访问模型 API，在默认 `network=none` 下**无法工作**。用户必须明确权衡：要么将 `network` 设为 `"bridge"` 并接受容器出网（当前不做域名级白名单），要么不对该执行器启用容器模式。
-2. **`edit_worktree` 共享 Git 对象库与 refs**：linked worktree 模式下 `git common dir` 必须 `rw` 挂载才能在容器内正常提交，这意味着容器内进程理论上可以触碰公共 `.git` 元数据；该风险由 Hub 宿主侧 `ref_integrity` 事后校验与工作区隔离（quarantine）兜底。
-3. **镜像内二进制与认证兼容性**：容器内运行的是 Linux 环境，宿主机 macOS 二进制无法直接在容器内执行，镜像需预装对应 Linux 版 CLI；依赖 macOS Keychain 的认证方式无法通过目录挂载在 Linux 容器内复用。
+2. **`edit_worktree` 共享 Git 对象库与 refs（嵌套只读挂载未在真实 Docker 上验证）**：linked worktree 模式下 `git common dir` 必须 `rw` 挂载，Hub 通过嵌套只读 bind mount 保护 `<common>/{hooks,config,info,worktrees}`（仅将本任务 `gitdir` 挂回 `rw`），但该嵌套挂载行为**尚未在真实 Docker 守护进程上实测验证**；且 `<common>/objects` 与 `<common>/refs` 仍可写，该风险由 Hub 宿主侧 `ref_integrity` 事后校验与工作区隔离（quarantine）兜底。
+3. **镜像内二进制与认证兼容性**：容器内运行的是 Linux 环境，宿主机 macOS 二进制无法直接在容器内执行，镜像需预装对应 Linux 版 CLI；依赖 macOS Keychain 的认证方式无法通过目录挂载在 Linux 容器内复用。Claude 适配器生成的临时 `mcp-empty.json` 等宿主机路径在容器内尚未验证兼容性。
 4. **宿主机 `git_guard` shim 不跨容器生效**：宿主机生成的 `bin/git` shim 依赖宿主机路径与 Python，容器模式不挂载该目录，安全边界由容器挂载范围与事后 `ref_integrity` 承担。
 
 ## 5. 真实验收步骤（需用户授权启动 Docker Desktop 后由总控执行）

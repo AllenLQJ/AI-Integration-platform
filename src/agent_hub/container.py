@@ -6,11 +6,13 @@ hardened container flags, credential-stripped environment forwarding (reusing
 ``docker kill`` / ``docker rm -f`` cleanup on cancel or timeout.
 """
 
+import json
 import math
 import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import threading
 import time
@@ -18,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .models import HubError
-from .seatbelt import resolve_git_context
+from .processes import environment as process_environment
 
 SUPPORTED_RUNTIMES = frozenset({'docker'})
 SUPPORTED_NETWORKS = frozenset({'none', 'bridge'})
@@ -30,6 +32,27 @@ DEFAULT_CPUS = 2
 DEFAULT_PIDS_LIMIT = 256
 DEFAULT_PREFLIGHT_TIMEOUT = 10.0
 DEFAULT_PREFLIGHT_CACHE_TTL = 30.0
+DEFAULT_CLEANUP_RETRIES = 3
+DEFAULT_CLEANUP_RETRY_DELAY = 0.2
+
+CONTAINER_LABEL_MANAGED_KEY = 'agent-hub.managed'
+CONTAINER_LABEL_MANAGED_VALUE = 'true'
+CONTAINER_LABEL_TASK_ID_KEY = 'agent-hub.task-id'
+CONTAINER_LABEL_INSTANCE_KEY = 'agent-hub.instance'
+
+_COMMON_DIR_RO_SUBPATHS = ('hooks', 'config', 'info', 'worktrees')
+_DOCKER_CLIENT_ENV_KEYS = (
+    'DOCKER_HOST',
+    'DOCKER_CONTEXT',
+    'DOCKER_CONFIG',
+    'DOCKER_CERT_PATH',
+    'DOCKER_TLS_VERIFY',
+    'DOCKER_API_VERSION',
+    'XDG_RUNTIME_DIR',
+    'USER',
+    'LOGNAME',
+)
+_HARDLINK_SCAN_LIMIT = 1000
 
 _CONTAINER_ALLOWED_KEYS = frozenset({
     'kind',
@@ -129,6 +152,65 @@ def _is_same_or_under(path, base):
     return path == base or path.startswith(base + '/')
 
 
+def _norm_casefold(path):
+    """Casefold a canonical path for case-insensitive filesystem comparison."""
+    norm = os.path.normpath(path)
+    if norm != '/' and norm.endswith('/'):
+        norm = norm.rstrip('/')
+    return norm.casefold()
+
+
+def _safe_stat(path):
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
+
+
+def _stat_id(st):
+    return (st.st_dev, st.st_ino)
+
+
+def _ancestor_stat_ids(path):
+    """Return {(st_dev, st_ino)} for *path* and all its existing ancestors."""
+    ids = set()
+    cur = os.path.realpath(path)
+    while True:
+        st = _safe_stat(cur)
+        if st is not None:
+            ids.add(_stat_id(st))
+        parent = os.path.dirname(cur)
+        if not parent or parent == cur:
+            break
+        cur = parent
+    return ids
+
+
+def _matches_denied_hardlink(cand_id, home_dir=None):
+    """Check whether a regular file with nlink > 1 shares an inode with a denied secret file."""
+    home = str(Path.home() if home_dir is None else home_dir)
+    roots = [os.path.join(home, rel) for rel in DENIED_HOME_SUBPATHS]
+    roots.extend(p for p in DENIED_SYSTEM_SUBPATHS if p not in {'/proc', '/sys', '/dev'})
+    checked = 0
+    for target in roots:
+        st = _safe_stat(target)
+        if st is None:
+            continue
+        if _stat_id(st) == cand_id:
+            return target
+        if stat.S_ISDIR(st.st_mode):
+            for dirpath, _, filenames in os.walk(target, followlinks=False):
+                for fname in filenames:
+                    checked += 1
+                    if checked > _HARDLINK_SCAN_LIMIT:
+                        return None
+                    fpath = os.path.join(dirpath, fname)
+                    fst = _safe_stat(fpath)
+                    if fst is not None and _stat_id(fst) == cand_id:
+                        return fpath
+    return None
+
+
 def _validate_mount_path_syntax(path, label, error_code='INVALID_CONFIG'):
     if not isinstance(path, str) or not path:
         raise HubError(error_code, f'{label} 必须为非空绝对路径字符串')
@@ -167,28 +249,71 @@ def validate_extra_ro_mount(path, *, home_dir=None, label='isolation.extra_ro_mo
       - non-absolute paths (including ``~`` shorthand) or control chars / commas;
       - ``/`` and the home directory itself;
       - any path inside or equal to a denied credential/system path (after
-        ``os.path.realpath`` and macOS ``/private`` normalization);
+        ``os.path.realpath``, ``casefold()``, macOS ``/private`` normalization,
+        and ``os.stat`` ``(st_dev, st_ino)`` identity verification);
       - any ancestor of a denied credential/system path (e.g. ``~/.config`` or
-        ``/var/run``) that would expose denied subdirectories inside the container.
+        ``/var/run``) that would expose denied subdirectories inside the container;
+      - hard links pointing to denied credential files.
     """
     raw = _validate_mount_path_syntax(path, label, error_code='INVALID_CONFIG')
     candidate_forms = _path_forms(raw)
     exact_denied, subtree_denied = _denied_targets(home_dir=home_dir)
 
+    exact_denied_cf = {_norm_casefold(p): p for p in exact_denied}
+    subtree_denied_cf = [(_norm_casefold(p), p) for p in subtree_denied]
+
     for cand in candidate_forms:
-        if cand in exact_denied:
+        cand_cf = _norm_casefold(cand)
+        if cand_cf in exact_denied_cf:
             raise HubError('INVALID_CONFIG', f'{label} 拒绝挂载敏感根/家目录路径: {raw} (realpath={candidate_forms[0]})')
-        for denied in subtree_denied:
-            if _is_same_or_under(cand, denied):
+        for denied_cf, denied in subtree_denied_cf:
+            if _is_same_or_under(cand_cf, denied_cf):
                 raise HubError(
                     'INVALID_CONFIG',
                     f'{label} 拒绝挂载敏感凭据/系统路径: {raw} (realpath={candidate_forms[0]}, 命中拒绝项={denied})',
                 )
-            if _is_same_or_under(denied, cand):
+            if _is_same_or_under(denied_cf, cand_cf):
                 raise HubError(
                     'INVALID_CONFIG',
                     f'{label} 拒绝挂载包含敏感路径的父目录: {raw} (realpath={candidate_forms[0]}, 包含={denied})',
                 )
+
+    # Filesystem identity check via (st_dev, st_ino) to defeat case-insensitive
+    # aliases, firmlinks, and hard links on existing paths.
+    cand_stat = _safe_stat(candidate_forms[0])
+    if cand_stat is not None:
+        cand_id = _stat_id(cand_stat)
+        for denied in exact_denied:
+            dst = _safe_stat(denied)
+            if dst is not None and _stat_id(dst) == cand_id:
+                raise HubError(
+                    'INVALID_CONFIG',
+                    f'{label} 拒绝挂载敏感根/家目录路径（文件系统身份匹配）: {raw} (realpath={candidate_forms[0]})',
+                )
+        cand_ancestors = _ancestor_stat_ids(candidate_forms[0])
+        for denied in subtree_denied:
+            dst = _safe_stat(denied)
+            if dst is None:
+                continue
+            denied_id = _stat_id(dst)
+            if denied_id in cand_ancestors:
+                raise HubError(
+                    'INVALID_CONFIG',
+                    f'{label} 拒绝挂载敏感凭据/系统路径（文件系统身份匹配）: {raw} (realpath={candidate_forms[0]}, 命中拒绝项={denied})',
+                )
+            if cand_id in _ancestor_stat_ids(denied):
+                raise HubError(
+                    'INVALID_CONFIG',
+                    f'{label} 拒绝挂载包含敏感路径的父目录（文件系统身份匹配）: {raw} (realpath={candidate_forms[0]}, 包含={denied})',
+                )
+        if stat.S_ISREG(cand_stat.st_mode) and cand_stat.st_nlink > 1:
+            matched_file = _matches_denied_hardlink(cand_id, home_dir=home_dir)
+            if matched_file is not None:
+                raise HubError(
+                    'INVALID_CONFIG',
+                    f'{label} 拒绝挂载指向敏感凭据文件的硬链接: {raw} (命中={matched_file})',
+                )
+
     return candidate_forms[0]
 
 
@@ -395,11 +520,72 @@ def make_container_name(task_id=None):
     return f'agent-hub-{safe_id}-{nonce}'
 
 
+def make_container_labels(task_id, container_name):
+    """Build deterministic container identity labels for stop/cleanup verification."""
+    return {
+        CONTAINER_LABEL_MANAGED_KEY: CONTAINER_LABEL_MANAGED_VALUE,
+        CONTAINER_LABEL_TASK_ID_KEY: str(task_id or 'task'),
+        CONTAINER_LABEL_INSTANCE_KEY: str(container_name),
+    }
+
+
 def _mount_spec(path, *, readonly):
     spec = f'type=bind,source={path},target={path}'
     if readonly:
         spec += ',readonly'
     return spec
+
+
+def _verified_git_dirs(ws_real, task, *, mode):
+    """Return ``(commondir_real, gitdir_real)`` solely from Hub-verified task metadata.
+
+    Never reads workspace ``.git`` or ``commondir`` pointers. Fails closed with
+    ``CONTAINER_UNAVAILABLE`` when verified metadata is required or incomplete.
+    """
+    gitdir_raw = task.get('workspace_gitdir')
+    commondir_raw = task.get('workspace_commondir')
+    has_gitdir = isinstance(gitdir_raw, str) and bool(gitdir_raw.strip())
+    has_commondir = isinstance(commondir_raw, str) and bool(commondir_raw.strip())
+
+    if mode == 'edit_worktree':
+        if not (has_gitdir and has_commondir):
+            raise HubError(
+                'CONTAINER_UNAVAILABLE',
+                'edit_worktree 容器模式缺少宿主侧已验证的 workspace_gitdir/workspace_commondir，拒绝启动',
+            )
+    else:
+        if has_gitdir != has_commondir:
+            raise HubError(
+                'CONTAINER_UNAVAILABLE',
+                '缺少完整的宿主侧已验证 Git 元数据（workspace_gitdir/workspace_commondir），拒绝启动',
+            )
+        if not has_gitdir:
+            dot_git = os.path.join(ws_real, '.git')
+            if os.path.lexists(dot_git):
+                if os.path.islink(dot_git) or not os.path.isdir(dot_git):
+                    raise HubError(
+                        'CONTAINER_UNAVAILABLE',
+                        '工作区包含 .git 指针或符号链接但缺少宿主侧已验证的 workspace_gitdir/workspace_commondir，拒绝挂载未验证外部路径',
+                    )
+                if os.path.lexists(os.path.join(dot_git, 'commondir')):
+                    raise HubError(
+                        'CONTAINER_UNAVAILABLE',
+                        '工作区 .git 包含 commondir 指针但缺少宿主侧已验证的 workspace_gitdir/workspace_commondir，拒绝挂载未验证外部路径',
+                    )
+            return None, None
+
+    _validate_mount_path_syntax(gitdir_raw, 'task.workspace_gitdir', error_code='CONTAINER_UNAVAILABLE')
+    _validate_mount_path_syntax(commondir_raw, 'task.workspace_commondir', error_code='CONTAINER_UNAVAILABLE')
+    gitdir_real = os.path.realpath(gitdir_raw)
+    commondir_real = os.path.realpath(commondir_raw)
+    _validate_mount_path_syntax(gitdir_real, 'task.workspace_gitdir', error_code='CONTAINER_UNAVAILABLE')
+    _validate_mount_path_syntax(commondir_real, 'task.workspace_commondir', error_code='CONTAINER_UNAVAILABLE')
+    if not os.path.isdir(gitdir_real) or not os.path.isdir(commondir_real):
+        raise HubError(
+            'CONTAINER_UNAVAILABLE',
+            '宿主侧已验证的 workspace_gitdir/workspace_commondir 目录不存在，拒绝启动',
+        )
+    return commondir_real, gitdir_real
 
 
 def _collect_mounts(config, task):
@@ -423,22 +609,34 @@ def _collect_mounts(config, task):
 
     add_mount(ws_real, workspace_ro)
 
-    git_ctx = resolve_git_context(
-        ws_real,
-        gitdir=task.get('workspace_gitdir'),
-        commondir=task.get('workspace_commondir'),
-        branch=task.get('workspace_branch'),
-    )
-    if git_ctx:
-        for key in ('commondir', 'gitdir'):
-            git_path = git_ctx.get(key)
-            if not git_path:
-                continue
-            git_real = os.path.realpath(git_path)
-            _validate_mount_path_syntax(git_real, f'git.{key}', error_code='INVALID_WORKSPACE')
-            if _is_same_or_under(git_real, ws_real):
-                continue
-            add_mount(git_real, workspace_ro)
+    commondir_real, gitdir_real = _verified_git_dirs(ws_real, task, mode=mode)
+    if commondir_real and gitdir_real:
+        if not workspace_ro:
+            # edit_worktree: mount common dir rw, overlay protected subpaths ro,
+            # then re-mount this task's own worktree gitdir rw (nested mounts).
+            if not _is_same_or_under(commondir_real, ws_real):
+                add_mount(commondir_real, False)
+            for sub in _COMMON_DIR_RO_SUBPATHS:
+                sub_path = os.path.join(commondir_real, sub)
+                if not os.path.lexists(sub_path):
+                    continue
+                if os.path.islink(sub_path):
+                    sub_real = os.path.realpath(sub_path)
+                    if not os.path.exists(sub_path) or not _is_same_or_under(sub_real, commondir_real):
+                        raise HubError(
+                            'CONTAINER_UNAVAILABLE',
+                            f'Git common dir 子路径 {sub} 为无效或越界符号链接，拒绝启动',
+                        )
+                    add_mount(sub_real, True)
+                else:
+                    add_mount(sub_path, True)
+            if gitdir_real != commondir_real and not _is_same_or_under(gitdir_real, ws_real):
+                add_mount(gitdir_real, False)
+        else:
+            if not _is_same_or_under(commondir_real, ws_real):
+                add_mount(commondir_real, True)
+            if gitdir_real != commondir_real and not _is_same_or_under(gitdir_real, ws_real):
+                add_mount(gitdir_real, True)
 
     for extra_path in config.extra_ro_mounts:
         canonical = validate_extra_ro_mount(extra_path, label='isolation.extra_ro_mounts')
@@ -457,14 +655,16 @@ def build_docker_command(
     container_name,
     explicit_env_keys=(),
 ):
-    """Build the full ``docker run`` argv for executing *inner_argv* in a container.
+    """Build ``(docker_argv, docker_env)`` for executing *inner_argv* in a container.
 
-    Environment variables are passed individually via ``-e KEY=VALUE`` (never via
-    ``--env-file`` on disk) from *env*, which is expected to come from
-    ``processes.environment()``.
+    Environment variables are forwarded by name only (``-e KEY``) so secret values
+    never appear in the ``docker`` command line / process table and are never
+    written to ``--env-file`` on disk. The filtered values are injected solely
+    via the returned *docker_env* mapping for the ``docker`` subprocess.
     """
     ws_real, mounts = _collect_mounts(config, task)
     cpus_str = str(int(config.cpus)) if float(config.cpus).is_integer() else str(config.cpus)
+    labels = make_container_labels(task.get('id'), container_name)
 
     argv = [
         runtime_bin,
@@ -480,6 +680,8 @@ def build_docker_command(
         '--cpus', cpus_str,
         '--network', config.network,
     ]
+    for label_key in sorted(labels):
+        argv += ['--label', f'{label_key}={labels[label_key]}']
     if hasattr(os, 'getuid') and hasattr(os, 'getgid'):
         argv += ['--user', f'{os.getuid()}:{os.getgid()}']
     argv += ['-w', ws_real]
@@ -499,29 +701,158 @@ def build_docker_command(
         container_env[key] = str(value)
     container_env.setdefault('TMPDIR', '/tmp')
 
+    # Pass -e KEY (name only, never values in argv); inject values via docker subprocess env.
     for key in sorted(container_env):
-        argv += ['-e', f'{key}={container_env[key]}']
+        argv += ['-e', key]
+
+    docker_env = process_environment(None)
+    for client_key in _DOCKER_CLIENT_ENV_KEYS:
+        if client_key in os.environ and client_key not in docker_env:
+            docker_env[client_key] = os.environ[client_key]
+    docker_env.update(container_env)
 
     argv.append(config.image)
     argv.extend(str(part) for part in inner_argv)
-    return argv
+    return argv, docker_env
 
 
-def stop_container(runtime_bin, container_name, *, timeout=10.0):
-    """Best-effort ``docker kill <name>`` followed by ``docker rm -f <name>``."""
+def _inspect_container(runtime_bin, container_name, *, timeout=10.0):
+    """Inspect a container's labels.
+
+    Returns ``(status, labels, detail)`` where *status* is one of:
+      - ``'gone'``: Docker confirmed the container does not exist.
+      - ``'present'``: Container exists; *labels* is its ``Config.Labels`` dict.
+      - ``'error'``: Inspection failed or timed out (state unknown).
+    """
+    try:
+        proc = subprocess.run(
+            [runtime_bin, 'inspect', '--format', '{{json .Config.Labels}}', container_name],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return 'error', None, str(error)
+
+    if proc.returncode != 0:
+        combined = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()
+        lower = combined.lower()
+        if 'no such' in lower or 'not found' in lower:
+            return 'gone', None, combined[:300]
+        return 'error', None, combined[:300] or f'exit {proc.returncode}'
+
+    raw = (proc.stdout or '').strip()
+    try:
+        parsed = json.loads(raw) if raw else {}
+    except ValueError:
+        return 'error', None, f'invalid inspect JSON: {raw[:200]}'
+    if parsed is None:
+        parsed = {}
+    if not isinstance(parsed, dict):
+        return 'error', None, f'unexpected inspect labels type: {type(parsed).__name__}'
+    return 'present', parsed, ''
+
+
+def _labels_match(actual_labels, expected_labels):
+    if not expected_labels:
+        return True
+    if not isinstance(actual_labels, dict):
+        return False
+    return all(actual_labels.get(k) == v for k, v in expected_labels.items())
+
+
+def stop_container(
+    runtime_bin,
+    container_name,
+    *,
+    expected_labels=None,
+    timeout=10.0,
+    max_retries=DEFAULT_CLEANUP_RETRIES,
+    retry_delay=DEFAULT_CLEANUP_RETRY_DELAY,
+):
+    """Verify container identity, kill/rm with retries, and confirm removal via inspect.
+
+    Returns a dict ``{'stopped': bool, 'container_name': str, 'attempts': int,
+    'reason': str, 'identity_mismatch': bool}``. Callers must quarantine the
+    workspace and log an error event whenever ``stopped`` is ``False``.
+    """
     if not runtime_bin or not container_name:
-        return
-    for subcmd in (['kill', container_name], ['rm', '-f', container_name]):
-        try:
-            subprocess.run(
-                [runtime_bin, *subcmd],
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        return {
+            'stopped': False,
+            'container_name': str(container_name or ''),
+            'attempts': 0,
+            'reason': '缺少容器运行时或容器名，无法执行清理',
+            'identity_mismatch': False,
+        }
+
+    retries = max(1, int(max_retries))
+    last_error = ''
+
+    for attempt in range(1, retries + 1):
+        status, labels, detail = _inspect_container(runtime_bin, container_name, timeout=timeout)
+        if status == 'gone':
+            return {
+                'stopped': True,
+                'container_name': container_name,
+                'attempts': attempt,
+                'reason': 'container_not_found',
+                'identity_mismatch': False,
+            }
+        if status == 'error':
+            last_error = f'docker inspect 失败: {detail}'
+            if attempt < retries and retry_delay > 0:
+                time.sleep(retry_delay)
+            continue
+
+        if not _labels_match(labels, expected_labels):
+            return {
+                'stopped': False,
+                'container_name': container_name,
+                'attempts': attempt,
+                'reason': f'容器身份校验失败（label 不匹配），拒绝误杀: {container_name}',
+                'identity_mismatch': True,
+            }
+
+        for subcmd in (['kill', container_name], ['rm', '-f', container_name]):
+            try:
+                proc = subprocess.run(
+                    [runtime_bin, *subcmd],
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as error:
+                last_error = f'docker {subcmd[0]} 异常: {error}'
+                continue
+            if proc.returncode != 0:
+                msg = ((proc.stderr or '') + ' ' + (proc.stdout or '')).strip()[:200]
+                last_error = f'docker {subcmd[0]} 返回 {proc.returncode}' + (f' ({msg})' if msg else '')
+
+        after_status, _, after_detail = _inspect_container(runtime_bin, container_name, timeout=timeout)
+        if after_status == 'gone':
+            return {
+                'stopped': True,
+                'container_name': container_name,
+                'attempts': attempt,
+                'reason': 'stopped_and_removed',
+                'identity_mismatch': False,
+            }
+        if after_status == 'present':
+            last_error = last_error or 'docker inspect 确认容器仍存在'
+        else:
+            last_error = f'docker inspect 确认失败: {after_detail}'
+        if attempt < retries and retry_delay > 0:
+            time.sleep(retry_delay)
+
+    return {
+        'stopped': False,
+        'container_name': container_name,
+        'attempts': retries,
+        'reason': last_error or '容器清理重试耗尽，无法确认容器已退出',
+        'identity_mismatch': False,
+    }
 
 
 def container_permission_policy(config, mode, *, base_policy=None):
@@ -532,14 +863,19 @@ def container_permission_policy(config, mode, *, base_policy=None):
 
     if mode == 'edit_worktree':
         mount_note = (
-            '工作区以 rw 挂载到相同绝对路径；若为 linked worktree，外部 gitdir 与 git common dir '
-            '以 rw 挂载（共享 git 对象库可写，由宿主侧 ref_integrity 事后校验兜底）。'
+            '工作区以 rw 挂载到相同绝对路径；仅使用宿主侧已验证的 workspace_gitdir/workspace_commondir，'
+            'git common dir 以 rw 挂载并用只读嵌套挂载覆盖 hooks/config/info/worktrees'
+            '（本任务 gitdir 保持 rw；嵌套覆盖尚未在真实 Docker 上验证）；'
+            '剩余风险：共享 objects/refs 仍可写，由宿主侧 ref_integrity 事后校验兜底。'
         )
     else:
-        mount_note = '工作区与外部 .git（gitdir/commondir）均以只读（ro）挂载到相同绝对路径。'
+        mount_note = (
+            '工作区与宿主侧已验证的外部 .git（workspace_gitdir/workspace_commondir）均以只读（ro）挂载到相同绝对路径；'
+            '缺少已验证元数据时不读取工作区 .git/commondir 指针并失败关闭。'
+        )
 
     if config.extra_ro_mounts:
-        extra_note = '额外只读挂载（已通过敏感路径拒绝表校验）：' + ', '.join(config.extra_ro_mounts) + '。'
+        extra_note = '额外只读挂载（已通过大小写无关+realpath+inode 拒绝表校验）：' + ', '.join(config.extra_ro_mounts) + '。'
     else:
         extra_note = '默认不挂载宿主机家目录（extra_ro_mounts 为空）。'
 
@@ -557,7 +893,8 @@ def container_permission_policy(config, mode, *, base_policy=None):
         '--read-only 根文件系统 + --tmpfs /tmp（容器内 TMPDIR=/tmp，不挂载宿主机任务独占 TMPDIR）、'
         '--cap-drop ALL、--security-opt no-new-privileges、'
         '--user <uid>:<gid>、--rm；环境变量仅透传 processes.environment() 剔除凭据后的结果'
-        '（逐个 -e，不写入 --env-file）。'
+        '（仅向 docker argv 传递 -e KEY，值经过滤后的 docker 子进程环境注入，不落盘 --env-file）；'
+        '容器模式下宿主机 git_guard shim 与 macOS Seatbelt 均停用。'
     )
 
     return {

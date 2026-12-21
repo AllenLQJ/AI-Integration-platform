@@ -113,11 +113,19 @@ class Antigravity(CLI):
     # chat-style Hub tasks that already worked before the adapter existed.
     capabilities = ['read_only', 'edit_worktree', 'delegate']
 
-    def __init__(self, executable, env=None, args=None, *, model=None, os_sandbox='seatbelt',
-                 env_passthrough=None, git_guard_dir=None):
+    def __init__(self, executable, env=None, args=None, *, model=None, os_sandbox=None,
+                 env_passthrough=None, git_guard_dir=None, container_isolation=None):
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise HubError('INVALID_CONFIG', 'Antigravity model 必须为非空字符串')
-        if os_sandbox is None:
+        if container_isolation is not None:
+            if os_sandbox == 'seatbelt':
+                raise HubError(
+                    'INVALID_CONFIG',
+                    'Antigravity 不能同时启用 isolation.kind=container 与 os_sandbox=seatbelt',
+                )
+            if os_sandbox is None:
+                os_sandbox = 'off'
+        elif os_sandbox is None:
             os_sandbox = 'seatbelt'
         if not isinstance(os_sandbox, str) or os_sandbox not in {'seatbelt', 'off'}:
             raise HubError('INVALID_CONFIG', 'Antigravity os_sandbox 必须为 seatbelt 或 off')
@@ -146,12 +154,20 @@ class Antigravity(CLI):
                 runtime = cand
         if runtime:
             merged.setdefault('XDG_RUNTIME_DIR', runtime)
-        super().__init__(executable, merged, env_passthrough=env_passthrough, git_guard_dir=git_guard_dir)
+        super().__init__(
+            executable,
+            merged,
+            env_passthrough=env_passthrough,
+            git_guard_dir=git_guard_dir,
+            container_isolation=container_isolation,
+        )
         if args is not None and (not isinstance(args, list) or any(not isinstance(a, str) for a in args)):
             raise ValueError('Antigravity args must be a string list')
         self.args = list(args or [])
 
     def seatbelt_active(self):
+        if getattr(self, 'container_isolation', None) is not None:
+            return False
         return self.os_sandbox == 'seatbelt' and seatbelt_available()
 
     def _seatbelt_disabled_reason(self):
@@ -390,7 +406,7 @@ class Antigravity(CLI):
         return str(tmp), cleanup
 
     def _run_with_seatbelt_tmpdir(self, task, cancel, event):
-        if not self.seatbelt_active():
+        if getattr(self, 'container_isolation', None) is not None or not self.seatbelt_active():
             return CLI.run(self, task, cancel, event)
         resolved = self.resolve_executable()
         if not adapter_base.executable_available(resolved):
@@ -407,6 +423,7 @@ class Antigravity(CLI):
                 os_sandbox=self.os_sandbox,
                 env_passthrough=self.env_passthrough,
                 git_guard_dir=self.git_guard_dir,
+                container_isolation=self.container_isolation,
             )
             run_task = dict(
                 task,
@@ -432,6 +449,8 @@ class Antigravity(CLI):
             managed_tmpdir.cleanup()
 
     def run(self, task, cancel, event):
+        if getattr(self, 'container_isolation', None) is not None:
+            return CLI.run(self, task, cancel, event)
         mode = task.get('mode')
         if mode == 'delegate':
             return super().run(task, cancel, event)

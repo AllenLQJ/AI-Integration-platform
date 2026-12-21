@@ -13,6 +13,7 @@ from ..container import (
     check_container_runtime,
     container_permission_policy,
     diagnose_container,
+    make_container_labels,
     make_container_name,
     stop_container,
 )
@@ -243,7 +244,8 @@ class CLI:
         inner_argv = self.command(task)
         container_env = self._process_env(task)
         container_name = make_container_name(task.get('id'))
-        argv = build_docker_command(
+        expected_labels = make_container_labels(task.get('id'), container_name)
+        argv, docker_env = build_docker_command(
             cfg,
             inner_argv,
             task,
@@ -252,12 +254,11 @@ class CLI:
             container_name=container_name,
             explicit_env_keys=self.env.keys(),
         )
-        host_env = dict(os.environ)
         try:
             rc, out, err, logs = run_process(
                 argv,
                 task['workspace'],
-                host_env,
+                docker_env,
                 cancel,
                 task['deadline'],
                 task['log_dir'],
@@ -270,8 +271,35 @@ class CLI:
                 f'容器运行时启动失败: {error}',
                 {'runtime': cfg.runtime, 'runtime_bin': runtime_bin, 'image': cfg.image},
             ) from error.cause
-        except BaseException:
-            stop_container(runtime_bin, container_name)
+        except BaseException as exc:
+            cleanup = stop_container(
+                runtime_bin,
+                container_name,
+                expected_labels=expected_labels,
+            )
+            if not cleanup.get('stopped'):
+                reason = cleanup.get('reason') or '容器清理失败，无法确认容器已退出'
+                try:
+                    event('error', {
+                        'event': 'container_cleanup_failed',
+                        'code': 'CONTAINER_CLEANUP_FAILED',
+                        'container_name': container_name,
+                        'attempts': cleanup.get('attempts', 0),
+                        'reason': reason,
+                        'identity_mismatch': bool(cleanup.get('identity_mismatch')),
+                        'workspace_quarantined': True,
+                    })
+                except Exception:
+                    pass
+                if isinstance(exc, HubError):
+                    exc.details['local_process_stopped'] = False
+                    exc.details['container_cleanup_failed'] = True
+                    exc.details['container_name'] = container_name
+                    exc.details['container_cleanup_error'] = reason
+                    exc.details['workspace_quarantined'] = True
+                    exc.details['workspace_quarantine_reason'] = (
+                        f'容器清理失败（{reason}），已隔离工作区以防残留容器继续写入'
+                    )
             raise
         if rc:
             raise HubError('CLI_FAILED', '执行器退出码 ' + str(rc) + ': ' + self.failure_detail(out, err),
