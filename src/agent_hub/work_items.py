@@ -105,9 +105,12 @@ class WorkItems:
         relation = relation or 'development'
         if relation not in RELATIONS:
             raise HubError('INVALID_ARGUMENT', 'relation 无效')
+        if relation == 'review' and related_task_id is None:
+            # Reviewing a commit no Hub task produced (e.g. code the controller wrote itself).
+            return item, relation
         if relation in REVIEW_LIKE:
             if not isinstance(related_task_id, str) or not related_task_id:
-                raise HubError('INVALID_ARGUMENT', '审核/返修必须提供同一工作项内的 related_task_id')
+                raise HubError('INVALID_ARGUMENT', '返修必须提供同一工作项内的 related_task_id；审核可省略，此时需审核的对象由提示词给出')
             member = self.membership(related_task_id)
             if not member or member['work_item_id'] != work_item_id:
                 raise HubError('INVALID_ARGUMENT', 'related_task_id 必须已属于同一 work_item_id')

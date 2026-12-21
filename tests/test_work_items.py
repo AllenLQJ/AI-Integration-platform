@@ -53,12 +53,23 @@ class WorkItemProtocolTests(unittest.TestCase):
             mode='read_only', work_item_id=other))
         self.assertEqual(self.service.work_items.membership(lone['id'])['work_item_id'], other)
 
-    def test_review_without_related_rejected(self):
+    def test_review_may_omit_related_task_but_rework_may_not(self):
+        # A review of a commit no Hub task produced (e.g. the controller's own code) has nothing to point at.
         wid = ensure_work_item(self.service, 'wi-bad-rev')
+        review = self.service.call('submit_task', dict(
+            request_id='lone-rev', agent='fake', prompt='r', cwd=str(self.root),
+            mode='read_only', work_item_id=wid, relation='review'))
+        member = self.service.work_items.membership(review['id'])
+        self.assertEqual((member['work_item_id'], member['relation'], member['related_task_id']), (wid, 'review', None))
         with self.assertRaises(HubError) as err:
             self.service.call('submit_task', dict(
-                request_id='bad-rev', agent='fake', prompt='r', cwd=str(self.root),
-                mode='read_only', work_item_id=wid, relation='review'))
+                request_id='bad-rework', agent='fake', prompt='fix', cwd=str(self.root),
+                mode='read_only', work_item_id=wid, relation='rework'))
+        self.assertEqual(err.exception.code, 'INVALID_ARGUMENT')
+        with self.assertRaises(HubError) as err:
+            self.service.call('submit_task', dict(
+                request_id='bad-rev-empty', agent='fake', prompt='r', cwd=str(self.root),
+                mode='read_only', work_item_id=wid, relation='review', related_task_id=''))
         self.assertEqual(err.exception.code, 'INVALID_ARGUMENT')
 
     def test_link_task_audit_idempotent_lease_and_cross_item_reject(self):

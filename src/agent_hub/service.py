@@ -922,6 +922,9 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         summary = Service._ref_integrity_summary(result)
         if summary is not None:
             evidence['ref_integrity'] = summary
+        if isinstance(result.get('workspace_modified'), dict):
+            # Read-only watch findings (bounded path list or "unverified") are integrity evidence too.
+            evidence['workspace_modified'] = result['workspace_modified']
         return Store.safe(evidence)
 
     def _execute_task(self, task, cancel):

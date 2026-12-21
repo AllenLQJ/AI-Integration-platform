@@ -5,6 +5,7 @@ so history and replayed requests keep working. Nothing runs unless the user asks
 """
 import json
 import shutil
+import subprocess
 import sqlite3
 import time
 from pathlib import Path
@@ -139,6 +140,8 @@ def _worktree_problem(path, task=None, meta=None):
         if error.code == 'WORKSPACE_GIT_TAMPERED':
             return 'worktree Git 指针异常（WORKSPACE_GIT_TAMPERED）'
         return 'worktree 状态无法读取'
+    except (OSError, subprocess.SubprocessError):
+        return 'worktree 状态无法读取'
     if status.returncode:
         return 'worktree 状态无法读取'
     if status.stdout.strip():
@@ -263,12 +266,19 @@ def _remove_worktree(item, store=None):
                     })
                 return '移除 worktree 失败：worktree Git 指针异常（WORKSPACE_GIT_TAMPERED）'
             return '移除 worktree 失败：' + str(error)[:200]
-        removed = _git(item['cwd'], 'worktree', 'remove', str(path))
+        try:
+            removed = _git(item['cwd'], 'worktree', 'remove', str(path))
+        except (HubError, OSError, subprocess.SubprocessError) as error:
+            # e.g. the filter-config probe failed closed: skip this group, keep sweeping the rest.
+            return '移除 worktree 失败：' + (str(error).strip()[:200] or type(error).__name__)
         if removed.returncode:
             return '移除 worktree 失败：' + removed.stderr.strip()[:200]
     # The branch only holds the baseline unless the agent committed; -d refuses unmerged work.
     branch_name = item.get('workspace_branch') or ('hub/' + item['task_id'])
-    branch = _git(item['cwd'], 'branch', '-d', branch_name)
+    try:
+        branch = _git(item['cwd'], 'branch', '-d', branch_name)
+    except (HubError, OSError, subprocess.SubprocessError) as error:
+        return '保留分支 ' + branch_name + '：' + (str(error).strip()[:200] or type(error).__name__)
     return None if not branch.returncode else '保留分支 ' + branch_name + '：' + branch.stderr.strip()[:200]
 
 

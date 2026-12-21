@@ -143,6 +143,15 @@ class ReadonlyWatchTests(unittest.TestCase):
             for e in events
         ))
 
+    def test_failure_evidence_keeps_workspace_modified(self):
+        # The fallback kept when the result file cannot be written must not drop read-only findings.
+        evidence = Service._failure_evidence({
+            'error': 'x', 'answer': 'dropped',
+            'workspace_modified': {'status': 'unverified', 'error': 'git failed'}})
+        self.assertEqual(evidence['workspace_modified'], {'status': 'unverified', 'error': 'git failed'})
+        self.assertNotIn('answer', evidence)
+        self.assertNotIn('workspace_modified', Service._failure_evidence({'error': 'x', 'workspace_modified': 'bad'}))
+
     def test_git_dir_gone_at_end_reports_unverified(self):
         self.writer.action = lambda cwd: (cwd / '.git').rename(cwd / '.git-moved')
         with patch('agent_hub.workspace_integrity.readonly_changes', side_effect=AssertionError('must not diff unverified')):

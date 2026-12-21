@@ -101,7 +101,8 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
-    审核/返修还须 relation=review|rework 与同一工作项内的 related_task_id。
+    审核用 relation=review，related_task_id 指向被审任务；审核没有 Hub 任务的提交（如总控自己写的代码）时可省略。
+    返修须 relation=rework 与同一工作项内的 related_task_id。
     Claude: text_only/read_only/edit_worktree；Codex: read_only/edit_worktree；Antigravity: read_only/edit_worktree/delegate。
     Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。

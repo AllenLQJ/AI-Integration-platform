@@ -22,6 +22,9 @@ _SAFE_GIT_CONFIG = (
     '-c', 'core.sshCommand=false',
     '-c', 'core.askPass=',
     '-c', 'credential.helper=',
+    # GIT_GRAFT_FILE points at the empty null device (safe_git_env); opening it would
+    # otherwise print git's multi-line "grafts are deprecated" hint on every commit walk.
+    '-c', 'advice.graftFileDeprecated=false',
 )
 _HUB_WORKSPACE_DIRNAMES = ('clones', 'worktrees')
 
@@ -113,12 +116,11 @@ def safe_git_env(base_env=None, ceiling=None):
     env['GIT_TERMINAL_PROMPT'] = '0'
     # Disable replace refs and grafts so an executor with write access to the shared
     # .git directory cannot forge commit ancestry (e.g. tricking is_fast_forward or
-    # commit_reachable_from_branches). Pointing GIT_GRAFT_FILE under os.devnull yields
-    # a cross-platform path that can never exist (/dev/null/... on POSIX, nul\... on
-    # Windows) without triggering git's deprecated-grafts stderr hint (which os.devnull
-    # itself would emit because fopen succeeds on it).
+    # commit_reachable_from_branches). The graft file is the null device itself: it
+    # opens on every platform (/dev/null, Windows nul) and holds no grafts, so nothing
+    # depends on how a missing path fails; _SAFE_GIT_CONFIG silences the deprecation hint.
     env['GIT_NO_REPLACE_OBJECTS'] = '1'
-    env['GIT_GRAFT_FILE'] = os.path.join(os.devnull, 'no-grafts')
+    env['GIT_GRAFT_FILE'] = os.devnull
     if ceiling is not None:
         env['GIT_CEILING_DIRECTORIES'] = str(ceiling)
     return env
@@ -496,6 +498,20 @@ def worktree_admin_lock(common_dir):
         lock = _worktree_locks.setdefault(key, threading.Lock())
     with lock:
         yield
+
+
+def _discard_fresh_worktree(cwd, target, branch, common_dir):
+    """Best effort: drop a worktree and branch prepare just created, never masking the caller's error."""
+    try:
+        with worktree_admin_lock(common_dir):
+            removed = run_safe_git(cwd, 'worktree', 'remove', '--force', str(target), timeout=60)
+        # The branch only points at the baseline, which stays reachable from HEAD or base_ref.
+        deleted = run_safe_git(cwd, 'branch', '-D', branch, timeout=30)
+        if removed.returncode or deleted.returncode:
+            _log.warning('prepare 失败后未能清理新建工作区 %s：%s %s', target,
+                         removed.stderr.strip()[:200], deleted.stderr.strip()[:200])
+    except Exception:  # noqa: BLE001 - cleanup must not replace the original failure
+        _log.warning('prepare 失败后未能清理新建工作区 %s', target, exc_info=True)
 
 
 def snapshot_refs(cwd):
@@ -1029,7 +1045,13 @@ class WorktreeBackend(IsolationBackend):
             git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
         actual_gitdir, actual_common = verify_worktree_git_pointers(
             target, expected_commondir=expected_commondir)
-        ref_snapshot = snapshot_refs(cwd)
+        try:
+            ref_snapshot = snapshot_refs(cwd)
+        except Exception:
+            # Nothing has run in the fresh, verified worktree yet, and no task record will
+            # point at it if prepare fails: remove it and its branch instead of leaving an orphan.
+            _discard_fresh_worktree(cwd, target, branch, expected_commondir)
+            raise
         return {
             'workspace': str(target),
             'baseline': baseline,

@@ -847,7 +847,9 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
     def test_replace_refs_and_grafts_cannot_forge_ancestry(self):
         env = safe_git_env()
         self.assertEqual(env['GIT_NO_REPLACE_OBJECTS'], '1')
-        self.assertEqual(env['GIT_GRAFT_FILE'], os.path.join(os.devnull, 'no-grafts'))
+        # The null device opens everywhere and holds no grafts; the deprecation hint it would
+        # trigger is silenced by _SAFE_GIT_CONFIG (asserted via empty stderr below).
+        self.assertEqual(env['GIT_GRAFT_FILE'], os.devnull)
 
         old = git(self.repo, 'rev-parse', 'HEAD').decode('utf-8').strip()
         orphan = git(self.repo, 'commit-tree', 'HEAD^{tree}', '-m', 'orphan').decode('utf-8').strip()
@@ -950,6 +952,19 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
                     and e['data'].get('merge_blocked') is True
                     for e in events
                 ))
+
+    def test_prepare_removes_fresh_worktree_when_ref_snapshot_fails(self):
+        service = Service(self.root / 'data_prepare_fail', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+        boom = HubError('INVALID_WORKSPACE', 'Git filter 配置探测失败：timeout')
+        with patch('agent_hub.workspaces.snapshot_refs', side_effect=boom):
+            task = service.call('submit_task', with_work_item(service, dict(
+                request_id='req-prepare-fail', agent='fake', prompt='x', cwd=str(self.repo), mode='edit_worktree')))
+            final = _wait_terminal(service, task['id'])
+        self.assertEqual(final['state'], 'failed')
+        self.assertFalse((self.root / 'data_prepare_fail' / 'worktrees' / task['id']).exists())
+        self.assertEqual(git(self.repo, 'branch', '--list', 'hub/*').strip(), b'')
+        self.assertNotIn(task['id'], git(self.repo, 'worktree', 'list').decode('utf-8'))
 
     def test_snapshot_refs_keeps_ref_names_with_unicode_line_separators(self):
         from agent_hub.workspaces import snapshot_refs

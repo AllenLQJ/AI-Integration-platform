@@ -136,6 +136,25 @@ class PruneTests(unittest.TestCase):
         self.assertFalse(path.exists() or result.exists())
         self.assertEqual(self.branches(repo).strip(), '')
 
+    def test_git_failure_in_one_group_does_not_stop_the_sweep(self):
+        from unittest.mock import patch
+        bad, repo, bad_path = self.worktree_task('probe-fails', dirty=False)
+        good, _, good_path = self.worktree_task('fine', dirty=False)
+        real_git = prune._git
+
+        def flaky(cwd, *args, **kwargs):
+            if args[:2] == ('worktree', 'remove') and str(bad_path) in args:
+                raise HubError('INVALID_WORKSPACE', 'Git filter 配置探测失败：exit=128')
+            return real_git(cwd, *args, **kwargs)
+
+        with patch.object(prune, '_git', side_effect=flaky):
+            report = self.prune(apply=True)
+        self.assertTrue(any(bad in w and '探测失败' in w for w in report['warnings']), report['warnings'])
+        self.assertTrue(bad_path.exists())
+        self.assertIn('hub/' + bad, self.branches(repo))
+        self.assertFalse(good_path.exists())
+        self.assertNotIn('hub/' + good, self.branches(repo))
+
     def test_worktree_with_uncommitted_changes_keeps_the_whole_group(self):
         ident, repo, path = self.worktree_task('dirty', dirty=True)
         result, log = self.files(ident)
