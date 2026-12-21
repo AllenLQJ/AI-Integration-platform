@@ -636,6 +636,53 @@ class WaitCliTests(unittest.TestCase):
         self.assertEqual(payload['error']['code'], 'TASK_NOT_FOUND')
         self.assertEqual(fake.calls, [])
 
+    def test_cli_preflight_budget_exhausted_after_needs_user_returns_needs_user(self):
+        # Clock steps by 1.0 on each call: deadline=1.0+2.0=3.0; t1 preflight runs at 2.0,
+        # then before t2 preflight clock() returns 3.0 so remaining <= 0.
+        with mock.patch('agent_hub.client.time.monotonic', Clock(step=1.0)):
+            code, payload, fake = self._run_cli(
+                ['wait', 't1', 't2', '--timeout', '2'],
+                {
+                    't1': [{'state': 'waiting_for_user', 'needs_user': True, 'next_seq': 1}],
+                    't2': [{'state': 'running', 'next_seq': 1}],
+                },
+                initial={
+                    't1': {'id': 't1', 'state': 'waiting_for_user', 'needs_user': True},
+                    't2': {'id': 't2', 'state': 'running'},
+                },
+            )
+        self.assertEqual(code, 3)
+        self.assertEqual(payload['outcome'], 'needs_user')
+        self.assertEqual(payload['tasks'], [
+            {'task_id': 't1', 'state': 'waiting_for_user', 'needs_user': True},
+            {'task_id': 't2', 'state': None, 'needs_user': False},
+        ])
+        self.assertEqual(fake.get_task_calls, ['t1'])
+        self.assertEqual(fake.calls, [])
+
+    def test_cli_preflight_transport_timeout_after_needs_user_returns_needs_user(self):
+        class PreflightTimeoutClient:
+            def call(self, tool, arguments, timeout=None):
+                assert tool == 'get_task'
+                if arguments['task_id'] == 't1':
+                    return {'id': 't1', 'state': 'waiting_for_user', 'needs_user': True}
+                raise TimeoutError('preflight timed out')
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, 'argv', ['agent_hub', 'wait', 't1', 't2', '--timeout', '10']), \
+             mock.patch('agent_hub.client.Client', return_value=PreflightTimeoutClient()), \
+             mock.patch('agent_hub.client.time.monotonic', Clock(step=0.1)), \
+             redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as ctx:
+                cli_main()
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(ctx.exception.code, 3)
+        self.assertEqual(payload['outcome'], 'needs_user')
+        self.assertEqual(payload['tasks'], [
+            {'task_id': 't1', 'state': 'waiting_for_user', 'needs_user': True},
+            {'task_id': 't2', 'state': None, 'needs_user': False},
+        ])
+
     def test_cli_single_task_and_comma_separated_remain_compatible(self):
         code1, payload1, _ = self._run_cli(
             ['wait', 't1', '--timeout', '10'],

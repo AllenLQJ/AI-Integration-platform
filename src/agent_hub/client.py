@@ -416,13 +416,13 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
     for ident in task_ids:
         remaining = deadline - clock()
         if remaining <= 0:
-            return 'timeout', [status[i] for i in task_ids]
+            return _resolve_outcome(task_ids, status)
         http_timeout = min(15.0, remaining)
         try:
             info = _call_rpc(client, 'get_task', {'task_id': ident}, http_timeout, pass_timeout)
         except (TimeoutError, urllib.error.URLError, HubError) as exc:
             if _is_transport_timeout(exc):
-                return 'timeout', [status[i] for i in task_ids]
+                return _resolve_outcome(task_ids, status)
             raise
         _apply_task_info(status, ident, info)
 
