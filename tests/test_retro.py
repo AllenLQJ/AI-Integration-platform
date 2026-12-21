@@ -191,6 +191,27 @@ class RetroParsingTests(unittest.TestCase):
             'quota',
         )
         self.assertEqual(
+            retro.classify_failure('RESOURCE_EXHAUSTED: backend overloaded'),
+            'quota',
+        )
+        self.assertEqual(
+            retro.classify_failure('HTTP 429 Too Many Requests'),
+            'quota',
+        )
+        self.assertEqual(
+            retro.classify_failure('账号额度耗尽，请切换模型'),
+            'quota',
+        )
+        # Non-quota mentions (bare 429 line number, general "额度" prose, config missing) must not map to quota.
+        self.assertEqual(
+            retro.classify_failure('SyntaxError at line 429 in foo.py'),
+            'code',
+        )
+        self.assertEqual(
+            retro.classify_failure('用户要求：Claude 借用额度不足，改派其他模型'),
+            'other',
+        )
+        self.assertEqual(
             retro.classify_failure('PermissionError: Operation not permitted by seatbelt sandbox'),
             'permission',
         )
@@ -715,6 +736,347 @@ class RetroIntegrationTests(unittest.TestCase):
             report = retro.analyze(data_dir, work_items=[wi])
             self.assertEqual(report['failures'][0]['error'], long_err)
             self.assertEqual(report['items'][0]['rework_reasons'][0], long_finding)
+
+    def test_cancelled_not_counted_as_failure_or_quota(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / 'hub'
+            store = Store(data_dir / 'tasks.db')
+            wi = WorkItems(store).create('wi-cancel', title='Wave Cancel')['work_item_id']
+            base_ts = 1700004000.0
+            dev = _add_task(
+                store,
+                request_id='r7:B:R7-07:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 1,
+            )
+            _add_task(
+                store,
+                request_id='r7:B:R7-07:review:1',
+                state='cancelled',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev['id'],
+                error='用户要求：Claude 借用额度不足，改派其他模型',
+                created=base_ts + 2,
+            )
+            _add_task(
+                store,
+                request_id='r7:B:R7-07:review:1:s',
+                state='succeeded',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev['id'],
+                result={'answer': 'FAIL\n- P1 `tests/test_x.py:10`：缺少边界断言。'},
+                created=base_ts + 3,
+            )
+            store.close()
+
+            report = retro.analyze(data_dir, request_prefix='r7:')
+            self.assertEqual(report['failures'], [])
+            self.assertEqual(report['summary']['failure_counts']['quota'], 0)
+            self.assertEqual(sum(report['summary']['failure_counts'].values()), 0)
+            item = report['items'][0]
+            self.assertEqual(item['failures'], [])
+            self.assertEqual(item['review_rounds'], 1)
+            self.assertEqual(item['review_attempts'], 2)
+            self.assertFalse(item['first_review_passed'])
+
+    def test_concluded_review_rounds_attempts_and_first_review_verdict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / 'hub'
+            store = Store(data_dir / 'tasks.db')
+            wi = WorkItems(store).create('wi-rounds', title='Wave Rounds')['work_item_id']
+            base_ts = 1700005000.0
+
+            # Item A: failed (quota) + timed_out + cancelled review attempts, then FAIL -> round 1, attempts 4, first=FAIL
+            dev_a = _add_task(
+                store,
+                request_id='r7:B:R7-06:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 1,
+            )
+            _add_task(
+                store,
+                request_id='r7:B:R7-06:review:1',
+                state='failed',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev_a['id'],
+                result={'error': 'Third-party quota reached'},
+                created=base_ts + 2,
+            )
+            _add_task(
+                store,
+                request_id='r7:B:R7-06:review:1b',
+                state='timed_out',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev_a['id'],
+                result={},
+                created=base_ts + 3,
+            )
+            _add_task(
+                store,
+                request_id='r7:B:R7-06:review:1c',
+                state='cancelled',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev_a['id'],
+                error='cancelled by controller',
+                created=base_ts + 4,
+            )
+            _add_task(
+                store,
+                request_id='r7:B:R7-06:review:1:s',
+                state='succeeded',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev_a['id'],
+                result={'answer': 'FAIL\n- P1 `scripts/inspect_repo.py:20`：漏检异常。'},
+                created=base_ts + 5,
+            )
+
+            # Item B: only cancelled review -> 0 rounds, 1 attempt, first=None, final=NONE
+            dev_b = _add_task(
+                store,
+                request_id='r7:C:R7-03b:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 6,
+            )
+            _add_task(
+                store,
+                request_id='r7:core:R7-03b:claude:1',
+                state='cancelled',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=dev_b['id'],
+                error='cancelled',
+                created=base_ts + 7,
+            )
+            store.close()
+
+            report = retro.analyze(data_dir, request_prefix='r7:')
+            by_item = {it['item']: it for it in report['items']}
+
+            it_a = by_item['r7:B:R7-06']
+            self.assertEqual(it_a['review_rounds'], 1)
+            self.assertEqual(it_a['review_attempts'], 4)
+            self.assertEqual(it_a['reviews'][0]['attempts'], 4)
+            self.assertFalse(it_a['first_review_passed'])
+            self.assertEqual(it_a['final_verdict'], 'FAIL')
+
+            it_b = by_item['r7:C:R7-03b']
+            self.assertEqual(it_b['review_rounds'], 0)
+            self.assertEqual(it_b['review_attempts'], 1)
+            self.assertIsNone(it_b['first_review_passed'])
+            self.assertEqual(it_b['final_verdict'], 'NONE')
+
+            self.assertEqual(report['summary']['total_reviews'], 1)
+            self.assertEqual(report['summary']['total_review_attempts'], 5)
+
+    def test_request_id_grouping_suffixes_core_reviews_and_root_exclusion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / 'hub'
+            store = Store(data_dir / 'tasks.db')
+            wi = WorkItems(store).create(
+                'wi-wave-c', title='r7 波次C：快检/执行前检查/外部事件/复盘'
+            )['work_item_id']
+            base_ts = 1700006000.0
+
+            # Work item root task and probe task must NOT become item rows.
+            _add_task(
+                store,
+                request_id='r7:C:root',
+                state='succeeded',
+                work_item_id=wi,
+                relation='root',
+                result={'answer': 'wave container'},
+                created=base_ts + 1,
+            )
+            _add_task(
+                store,
+                request_id='r7:probe:antigravity_claude:1016',
+                state='succeeded',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'OK'},
+                created=base_ts + 2,
+            )
+
+            # Item with :s suffix, 3b suffix, and r7:core:<item>:<role>:<n> without related_task_id.
+            _add_task(
+                store,
+                request_id='r7:C:R7-03c:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 3,
+            )
+            _add_task(
+                store,
+                request_id='r7:C:R7-03c:review:1:s',
+                state='succeeded',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                result={'answer': 'FAIL\n- P1 `src/agent_hub/exec_guard.py:10`：漏检。'},
+                created=base_ts + 4,
+            )
+            _add_task(
+                store,
+                request_id='r7:C:R7-03c:review:2b',
+                state='succeeded',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                result={'answer': 'PASS\n已修复。'},
+                created=base_ts + 5,
+            )
+            _add_task(
+                store,
+                request_id='r7:core:R7-03c:claude:1',
+                state='succeeded',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                result={'answer': 'PASS\n核心审核通过。'},
+                created=base_ts + 6,
+            )
+            store.close()
+
+            report = retro.analyze(data_dir, request_prefix='r7:')
+            self.assertEqual(report['summary']['total_items'], 1)
+            self.assertEqual(report['summary']['total_tasks'], 4)
+            item = report['items'][0]
+            self.assertEqual(item['item'], 'r7:C:R7-03c')
+            self.assertEqual(item['review_rounds'], 3)
+            self.assertFalse(item['first_review_passed'])
+            self.assertEqual(item['final_verdict'], 'PASS')
+
+    def test_first_pass_rate_denominator_uses_only_decided_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / 'hub'
+            store = Store(data_dir / 'tasks.db')
+            wi = WorkItems(store).create('wi-rate', title='Wave Rate')['work_item_id']
+            base_ts = 1700007000.0
+
+            # Item 1: first concluded review PASS
+            d1 = _add_task(
+                store,
+                request_id='r7:A:R7-101:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 1,
+            )
+            _add_task(
+                store,
+                request_id='r7:A:R7-101:review:1',
+                state='succeeded',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=d1['id'],
+                result={'answer': 'PASS\n无问题。'},
+                created=base_ts + 2,
+            )
+
+            # Item 2: first attempt cancelled, second attempt FAIL -> decided FAIL
+            d2 = _add_task(
+                store,
+                request_id='r7:A:R7-102:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 3,
+            )
+            _add_task(
+                store,
+                request_id='r7:A:R7-102:review:1',
+                state='cancelled',
+                agent='antigravity_claude',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=d2['id'],
+                created=base_ts + 4,
+            )
+            _add_task(
+                store,
+                request_id='r7:A:R7-102:review:1:s',
+                state='succeeded',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=d2['id'],
+                result={'answer': 'FAIL\n- P1 `scripts/retro.py:1`：缺陷。'},
+                created=base_ts + 5,
+            )
+
+            # Item 3: dev only (no review) -> undecided
+            _add_task(
+                store,
+                request_id='r7:A:R7-103:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 6,
+            )
+
+            # Item 4: only failed review (no verdict) -> undecided
+            d4 = _add_task(
+                store,
+                request_id='r7:A:R7-104:dev:0',
+                state='succeeded',
+                work_item_id=wi,
+                relation='development',
+                result={'answer': 'done'},
+                created=base_ts + 7,
+            )
+            _add_task(
+                store,
+                request_id='r7:A:R7-104:review:1',
+                state='failed',
+                agent='codex_sol',
+                work_item_id=wi,
+                relation='review',
+                related_task_id=d4['id'],
+                result={'error': 'Individual quota reached'},
+                created=base_ts + 8,
+            )
+            store.close()
+
+            report = retro.analyze(data_dir, request_prefix='r7:')
+            s = report['summary']
+            self.assertEqual(s['total_items'], 4)
+            self.assertEqual(s['first_review_passed'], 1)
+            self.assertEqual(s['first_review_failed'], 1)
+            self.assertEqual(s['first_review_decided'], 2)
+            self.assertEqual(s['first_review_unknown'], 2)
+            self.assertEqual(s['first_pass_rate'], 0.5)
+
+            md = retro.render_markdown(report)
+            self.assertIn('首审通过率 50% (1/2)', md)
 
 
 if __name__ == '__main__':

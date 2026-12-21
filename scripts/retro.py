@@ -28,7 +28,7 @@ ACTION_TYPES = (
     'prompt_template',
 )
 FAILURE_CATEGORIES = ('quota', 'permission', 'env', 'code', 'other')
-FAILURE_STATES = frozenset({'failed', 'timed_out', 'interrupted', 'delivery_unknown', 'cancelled'})
+FAILURE_STATES = frozenset({'failed', 'timed_out', 'interrupted', 'delivery_unknown'})
 MARKDOWN_MAX_LINES = 80
 _DB_SNAPSHOT_FILES = ('tasks.db', 'tasks.db-wal', 'tasks.db-shm')
 _FENCE_RE = re.compile(r'^(`{3,}|~{3,})')
@@ -67,18 +67,27 @@ _FILE_REF_RE = re.compile(
     r'(?![A-Za-z0-9_])'
 )
 _ITEM_ROLE_SUFFIX_RE = re.compile(
-    r':(?:dev|development|review|rework|cont|continuation|switch|fix)(?::[^:]*)?$',
+    r':(?:dev|development|review|rework|cont|continuation|switch|fix)(?::.*)?$',
     re.IGNORECASE,
 )
+_CORE_REVIEW_REQ_RE = re.compile(
+    r'^([^:]+):core:([^:]+):[^:]+(?::.*)?$',
+    re.IGNORECASE,
+)
+_WAVE_ITEM_KEY_RE = re.compile(r'^([^:]+):([^:]+):([^:]+)$')
+_PROBE_REQ_RE = re.compile(r'(?:^|:)probe(?::|$)', re.IGNORECASE)
 
 # Deterministic failure classification rules (evaluated in priority order).
 _FAILURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         'quota',
         re.compile(
-            r'quota|rate\s*limit|usage\s*limit|too\s*many\s*requests|429|'
-            r'resource_exhausted|credit|capacity|hit\s+your\s+usage\s+limit|'
-            r'额度|配额|限流|用量上限',
+            r'usage\s*limit|quota\s*(?:reached|exceeded|exhausted|limit)|'
+            r'insufficient[_\s]+quota|rate\s*limit(?:ed)?|too\s*many\s*requests|'
+            r'resource_exhausted|(?:http|status|code|error)\s*[:=]?\s*429\b|'
+            r'\b429\s+too\s+many|'
+            r'额度(?:耗尽|用尽|已满|已达上限|超限)|配额(?:耗尽|用尽|已满|已达上限|超限)|'
+            r'触发限流|已限流|用量(?:上限|已达上限|耗尽)',
             re.IGNORECASE,
         ),
     ),
@@ -458,7 +467,7 @@ def classify_failure(text: str, state: str = '') -> str:
 def _direct_task_role(task: dict) -> str | None:
     rel = (task.get('relation') or '').lower()
     req = (task.get('request_id') or '').lower()
-    if rel == 'review' or ':review:' in req:
+    if rel == 'review' or ':review:' in req or _CORE_REVIEW_REQ_RE.match(req):
         return 'review'
     if rel == 'rework' or ':rework:' in req:
         return 'rework'
@@ -501,11 +510,30 @@ def _attempt_root_id(task: dict, task_by_id: dict[str, dict]) -> str:
     return cur['id']
 
 
+def _derive_core_item_ref(task: dict) -> tuple[str, str] | None:
+    req_id = task.get('request_id') or ''
+    m = _CORE_REVIEW_REQ_RE.match(req_id)
+    if m:
+        return m.group(1), m.group(2)
+    return None
+
+
 def _derive_item_key(task: dict) -> str | None:
     req_id = task.get('request_id') or ''
+    core_ref = _derive_core_item_ref(task)
+    if core_ref is not None:
+        return f'{core_ref[0]}:core:{core_ref[1]}'
     if _ITEM_ROLE_SUFFIX_RE.search(req_id):
         return _ITEM_ROLE_SUFFIX_RE.sub('', req_id)
     return None
+
+
+def _is_non_item_task(task: dict) -> bool:
+    req_id = task.get('request_id') or ''
+    if _PROBE_REQ_RE.search(req_id):
+        return True
+    rel = (task.get('relation') or '').lower()
+    return rel == 'root' and _derive_item_key(task) is None
 
 
 def group_tasks_into_items(
@@ -535,9 +563,12 @@ def group_tasks_into_items(
             if link and link in parent_of:
                 union(tid, link)
 
-    # 2. Merge tasks sharing (work_item_id, derived_item_key) (e.g. retries dev:0 / dev:0b).
+    # 2a. Merge tasks sharing (work_item_id, derived_item_key) (e.g. dev:0 / dev:0b / review:1:s).
     by_derived: dict[tuple[str | None, str], str] = {}
+    wave_index: dict[tuple[str, str], list[tuple[str | None, str]]] = defaultdict(list)
     for task in tasks:
+        if _derive_core_item_ref(task) is not None:
+            continue
         derived = _derive_item_key(task)
         if derived:
             key = (task.get('work_item_id'), derived)
@@ -545,6 +576,28 @@ def group_tasks_into_items(
                 union(by_derived[key], task['id'])
             else:
                 by_derived[key] = task['id']
+            m_wave = _WAVE_ITEM_KEY_RE.match(derived)
+            if m_wave:
+                wave_index[(m_wave.group(1).lower(), m_wave.group(3).lower())].append(
+                    (task.get('work_item_id'), task['id'])
+                )
+
+    # 2b. Merge <prefix>:core:<item>:<role>:<n> reviews into their corresponding item.
+    by_core_ref: dict[tuple[str, str], str] = {}
+    for task in tasks:
+        core_ref = _derive_core_item_ref(task)
+        if core_ref is None:
+            continue
+        ref_key = (core_ref[0].lower(), core_ref[1].lower())
+        candidates = wave_index.get(ref_key)
+        if candidates:
+            same_wi = [tid for wi, tid in candidates if wi == task.get('work_item_id')]
+            target_tid = same_wi[0] if same_wi else candidates[0][1]
+            union(target_tid, task['id'])
+        elif ref_key in by_core_ref:
+            union(by_core_ref[ref_key], task['id'])
+        else:
+            by_core_ref[ref_key] = task['id']
 
     # 3. Collect components and assign human-readable item labels.
     components: dict[str, list[dict]] = defaultdict(list)
@@ -554,9 +607,18 @@ def group_tasks_into_items(
     items: dict[str, list[dict]] = {}
     used_keys: Counter[str] = Counter()
     for comp_tasks in components.values():
+        if all(_is_non_item_task(t) for t in comp_tasks):
+            continue
         comp_tasks.sort(key=lambda t: (t['created'], t['id']))
+        non_core_keys = [
+            k
+            for t in comp_tasks
+            if _derive_core_item_ref(t) is None and (k := _derive_item_key(t))
+        ]
         derived_keys = [k for t in comp_tasks if (k := _derive_item_key(t))]
-        if derived_keys:
+        if non_core_keys:
+            label = non_core_keys[0]
+        elif derived_keys:
             label = derived_keys[0]
         else:
             wi_id = comp_tasks[0].get('work_item_id')
@@ -788,6 +850,7 @@ def analyze(
     for item_key, item_tasks in grouped.items():
         reviews: list[dict] = []
         review_by_root: dict[str, dict] = {}
+        pending_review_attempts: list[str] = []
         rework_by_root: dict[str, list[dict]] = {}
         item_failures: list[dict] = []
         rework_reasons: list[str] = []
@@ -818,20 +881,37 @@ def analyze(
             if role == 'review':
                 reply = _task_reply_text(task)
                 verdict = parse_review_verdict(reply, state=state)
+                concluded = verdict in ('PASS', 'FAIL')
                 findings, p2_count = (
-                    parse_review_findings(reply) if state == 'succeeded' else ([], 0)
+                    parse_review_findings(reply) if concluded else ([], 0)
                 )
                 p0_cnt = sum(1 for f in findings if f['severity'] == 'P0')
                 p1_cnt = sum(1 for f in findings if f['severity'] == 'P1')
                 rev_files = sorted({f for fn in findings for f in fn['files']})
 
                 existing = review_by_root.get(root_id)
-                if existing is None:
+                if existing is not None:
+                    existing['attempts'] += 1
+                    existing['attempt_task_ids'].append(task['id'])
+                    if concluded:
+                        existing['task_id'] = task['id']
+                        existing['request_id'] = task['request_id']
+                        existing['agent'] = task['agent']
+                        existing['state'] = state
+                        existing['verdict'] = verdict
+                        existing['p0_count'] = p0_cnt
+                        existing['p1_count'] = p1_cnt
+                        existing['p2_count'] = p2_count
+                        existing['files'] = rev_files
+                        existing['findings'] = findings
+                elif concluded:
+                    attempt_ids = [*pending_review_attempts, task['id']]
+                    pending_review_attempts.clear()
                     round_num = len(reviews) + 1
                     entry = {
                         'round': round_num,
-                        'attempts': 1,
-                        'attempt_task_ids': [task['id']],
+                        'attempts': len(attempt_ids),
+                        'attempt_task_ids': attempt_ids,
                         'task_id': task['id'],
                         'request_id': task['request_id'],
                         'agent': task['agent'],
@@ -846,19 +926,7 @@ def analyze(
                     reviews.append(entry)
                     review_by_root[root_id] = entry
                 else:
-                    existing['attempts'] += 1
-                    existing['attempt_task_ids'].append(task['id'])
-                    if state == 'succeeded' or existing['state'] != 'succeeded':
-                        existing['task_id'] = task['id']
-                        existing['request_id'] = task['request_id']
-                        existing['agent'] = task['agent']
-                        existing['state'] = state
-                        existing['verdict'] = verdict
-                        existing['p0_count'] = p0_cnt
-                        existing['p1_count'] = p1_cnt
-                        existing['p2_count'] = p2_count
-                        existing['files'] = rev_files
-                        existing['findings'] = findings
+                    pending_review_attempts.append(task['id'])
 
                 if verdict == 'FAIL':
                     last_fail_findings = [fn['text'] for fn in findings[:3]]
@@ -892,7 +960,7 @@ def analyze(
                     }
                 )
 
-        item_review_attempts = sum(r['attempts'] for r in reviews)
+        item_review_attempts = sum(r['attempts'] for r in reviews) + len(pending_review_attempts)
         item_rework_attempts = sum(len(attempts) for attempts in rework_by_root.values())
         total_reviews += len(reviews)
         total_review_attempts += item_review_attempts
@@ -905,12 +973,9 @@ def analyze(
         elif reviews[0]['verdict'] == 'PASS':
             first_review_passed = True
             first_pass_yes += 1
-        elif reviews[0]['verdict'] == 'FAIL':
+        else:
             first_review_passed = False
             first_pass_no += 1
-        else:
-            first_review_passed = None
-            first_pass_unknown += 1
 
         items_report.append(
             {
@@ -965,7 +1030,7 @@ def analyze(
             'request_prefix': request_prefix,
         },
         'summary': {
-            'total_tasks': len(tasks),
+            'total_tasks': sum(it['task_count'] for it in items_report),
             'total_items': len(items_report),
             'total_reviews': total_reviews,
             'total_review_attempts': total_review_attempts,
@@ -976,6 +1041,7 @@ def analyze(
             'first_review_passed': first_pass_yes,
             'first_review_failed': first_pass_no,
             'first_review_unknown': first_pass_unknown,
+            'first_review_decided': decided,
             'first_pass_rate': first_pass_rate,
             'failure_counts': {cat: failure_counts.get(cat, 0) for cat in FAILURE_CATEGORIES},
             'cluster_count': len(clusters),
@@ -1007,7 +1073,12 @@ def render_markdown(report: dict, max_lines: int = MARKDOWN_MAX_LINES) -> str:
         scope_parts.append('work_items=' + ','.join(w[:8] for w in flt['work_items']))
     scope = ' '.join(scope_parts) or 'all'
 
-    rate_str = f"{s['first_pass_rate'] * 100:.0f}%" if s['first_pass_rate'] is not None else 'N/A'
+    decided = s.get('first_review_decided', s['first_review_passed'] + s['first_review_failed'])
+    rate_str = (
+        f"{s['first_pass_rate'] * 100:.0f}% ({s['first_review_passed']}/{decided})"
+        if s['first_pass_rate'] is not None
+        else 'N/A (0/0)'
+    )
     fail_parts = [f"{k}={v}" for k, v in s['failure_counts'].items() if v > 0]
     fail_str = ', '.join(fail_parts) if fail_parts else 'none'
 
