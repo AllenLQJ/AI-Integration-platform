@@ -29,6 +29,18 @@ from agent_hub.models import TERMINAL, HubError
 
 CONTROLLER_ID = "overnight"
 ALLOWED_KINDS = frozenset({"docs", "tests", "lint_fix", "review_readonly", "inspect"})
+FORBIDDEN_AGENTS = frozenset({"claude"})
+CODING_ALLOWED_AGENTS = frozenset({"antigravity_hydrogen", "antigravity"})
+READONLY_ALLOWED_AGENTS = frozenset(
+    {"codex", "codex_sol", "antigravity_hydrogen", "antigravity", "antigravity_claude"}
+)
+ALLOWED_AGENTS_BY_KIND: dict[str, frozenset[str]] = {
+    "docs": CODING_ALLOWED_AGENTS,
+    "tests": CODING_ALLOWED_AGENTS,
+    "lint_fix": CODING_ALLOWED_AGENTS,
+    "review_readonly": READONLY_ALLOWED_AGENTS,
+    "inspect": READONLY_ALLOWED_AGENTS,
+}
 CORE_MODULES = (
     "src/agent_hub/service.py",
     "src/agent_hub/store.py",
@@ -145,11 +157,16 @@ def validate_item(item: object) -> tuple[bool, str]:
     agent = item.get("agent")
     if not isinstance(agent, str) or not agent.strip():
         return False, "agent must be a non-empty string"
+    agent_norm = agent.strip().lower()
+    if agent_norm in FORBIDDEN_AGENTS:
+        return False, f"agent {agent_norm!r} is forbidden for all kinds in overnight mode"
+    allowed_agents = ALLOWED_AGENTS_BY_KIND[kind]
+    if agent_norm not in allowed_agents:
+        allowed_list = sorted(allowed_agents)
+        return False, f"agent {agent_norm!r} is not allowed for kind {kind!r}; allowed: {allowed_list}"
     mode = item.get("mode")
     if not isinstance(mode, str) or not mode.strip():
         return False, "mode must be a non-empty string"
-    if mode == "edit_worktree" and agent.strip().lower() == "claude":
-        return False, "edit_worktree is forbidden for claude adapter in overnight mode"
     prompt = item.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return False, "prompt must be a non-empty string"
@@ -657,6 +674,19 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def format_dry_run_plan(report: dict) -> list[str]:
+    lines: list[str] = []
+    for item in report.get("items", []):
+        status = item.get("status", "")
+        verdict = "valid" if status == "dry_run_valid" else f"skip: {item.get('skip_reason') or status}"
+        lines.append(
+            f"[dry-run] id={item.get('id')} kind={item.get('kind')} "
+            f"agent={item.get('agent')} mode={item.get('mode')} "
+            f"base_ref={item.get('base_ref')} -> {verdict}"
+        )
+    return lines
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     items = load_queue(args.queue)
@@ -675,6 +705,9 @@ def main(argv: list[str] | None = None) -> int:
         hub_data=args.hub_data,
     )
     report = runner.run()
+    if report["dry_run"]:
+        for line in format_dry_run_plan(report):
+            print(line)
     print(f"Overnight {'dry-run' if report['dry_run'] else 'run'} finished: {report['stopped_reason']}")
     print(f"Reports written to: {out_dir}")
     return 0

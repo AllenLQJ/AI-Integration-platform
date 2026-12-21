@@ -3,7 +3,7 @@
     {
       "id": "docs-overnight-polish",
       "kind": "docs",
-      "agent": "codex",
+      "agent": "antigravity_hydrogen",
       "prompt": "Review docs/overnight.md for typos and clarity, keeping it <= 80 lines.",
       "mode": "edit_worktree",
       "base_ref": "stage/r7",
@@ -15,7 +15,7 @@
     {
       "id": "tests-cli-edge",
       "kind": "tests",
-      "agent": "codex",
+      "agent": "antigravity_hydrogen",
       "prompt": "Add unit tests in tests/test_overnight.py for edge cases in queue validation.",
       "mode": "edit_worktree",
       "base_ref": "stage/r7",
@@ -27,7 +27,7 @@
     {
       "id": "review-batch-readonly",
       "kind": "review_readonly",
-      "agent": "claude",
+      "agent": "codex_sol",
       "prompt": "Read scripts/batch.py and summarize potential edge cases without modifying files.",
       "mode": "read_only",
       "base_ref": "stage/r7",
@@ -39,7 +39,7 @@
     {
       "id": "inspect-examples",
       "kind": "inspect",
-      "agent": "codex",
+      "agent": "antigravity_claude",
       "prompt": "Inspect examples/echo-plugin/ and list any missing README details.",
       "mode": "read_only",
       "base_ref": "stage/r7",

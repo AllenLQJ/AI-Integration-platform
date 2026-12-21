@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -21,7 +23,7 @@ def _make_item(
     item_id: str = "t1",
     *,
     kind: str = "docs",
-    agent: str = "codex",
+    agent: str = "antigravity_hydrogen",
     mode: str = "edit_worktree",
     base_ref: str = "stage/r7",
     allowed_paths: list[str] | None = None,
@@ -98,17 +100,33 @@ class FakeClient:
 
 class OvernightValidationTests(unittest.TestCase):
     def test_low_risk_validation_rules(self) -> None:
+        self.assertEqual(set(overnight.ALLOWED_AGENTS_BY_KIND), overnight.ALLOWED_KINDS)
+        self.assertIn("claude", overnight.FORBIDDEN_AGENTS)
+
         self.assertTrue(overnight.validate_item(_make_item())[0])
+        self.assertTrue(overnight.validate_item(_make_item(agent="antigravity", kind="tests"))[0])
+        self.assertTrue(overnight.validate_item(_make_item(agent="antigravity_hydrogen", kind="lint_fix"))[0])
         self.assertTrue(overnight.validate_item(_make_item(base_ref="a" * 40))[0])
         self.assertTrue(
-            overnight.validate_item(_make_item(agent="claude", mode="read_only", kind="review_readonly"))[0]
+            overnight.validate_item(_make_item(agent="codex_sol", mode="read_only", kind="review_readonly"))[0]
+        )
+        self.assertTrue(
+            overnight.validate_item(_make_item(agent="codex", mode="read_only", kind="inspect"))[0]
+        )
+        self.assertTrue(
+            overnight.validate_item(_make_item(agent="antigravity_claude", mode="read_only", kind="inspect"))[0]
         )
 
         cases = [
             (_make_item(kind="feature"), "allowlist"),
             (_make_item(base_ref="main"), "forbidden"),
             (_make_item(base_ref="feature/foo"), "stage/"),
-            (_make_item(agent="claude", mode="edit_worktree"), "claude"),
+            (_make_item(agent="claude", mode="edit_worktree", kind="docs"), "forbidden for all kinds"),
+            (_make_item(agent="claude", mode="read_only", kind="review_readonly"), "forbidden for all kinds"),
+            (_make_item(agent="claude", mode="read_only", kind="inspect"), "forbidden for all kinds"),
+            (_make_item(agent="codex", mode="edit_worktree", kind="docs"), "not allowed for kind"),
+            (_make_item(agent="codex_sol", mode="edit_worktree", kind="tests"), "not allowed for kind"),
+            (_make_item(agent="antigravity_claude", mode="edit_worktree", kind="lint_fix"), "not allowed for kind"),
             (_make_item(allowed_paths=["src/agent_hub/service.py"]), "core module"),
             (_make_item(allowed_paths=["src/agent_hub/adapters/codex.py"]), "core module"),
             (_make_item(allowed_paths=["src/agent_hub/"]), "core module"),
@@ -129,6 +147,9 @@ class OvernightValidationTests(unittest.TestCase):
         for item in items:
             ok, reason = overnight.validate_item(item)
             self.assertTrue(ok, f"Example item {item.get('id')} invalid: {reason}")
+            self.assertNotEqual(item.get("agent"), "claude")
+            if item.get("kind") in ("docs", "tests", "lint_fix"):
+                self.assertIn(item.get("agent"), ("antigravity_hydrogen", "antigravity"))
         docs_lines = (_REPO_ROOT / "docs" / "overnight.md").read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(docs_lines), 80)
 
@@ -165,6 +186,34 @@ class OvernightRunnerTests(unittest.TestCase):
         md_lines = (self.out / "report.md").read_text(encoding="utf-8").splitlines()
         self.assertLessEqual(len(md_lines), 80)
         self.assertTrue((self.out / "report.json").exists())
+
+    def test_dry_run_cli_prints_per_item_plan(self) -> None:
+        queue_path = self.root / "queue.json"
+        queue_path.write_text(
+            json.dumps(
+                [
+                    _make_item("ok-doc", kind="docs", agent="antigravity_hydrogen"),
+                    _make_item("bad-claude", kind="review_readonly", agent="claude", mode="read_only"),
+                ]
+            ),
+            encoding="utf-8",
+        )
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = overnight.main(["--queue", str(queue_path), "--output-dir", str(self.out)])
+        self.assertEqual(rc, 0)
+        lines = buf.getvalue().splitlines()
+        plan_lines = [line for line in lines if line.startswith("[dry-run] ")]
+        self.assertEqual(len(plan_lines), 2)
+        self.assertIn("id=ok-doc", plan_lines[0])
+        self.assertIn("kind=docs", plan_lines[0])
+        self.assertIn("agent=antigravity_hydrogen", plan_lines[0])
+        self.assertIn("mode=edit_worktree", plan_lines[0])
+        self.assertIn("base_ref=stage/r7", plan_lines[0])
+        self.assertIn("valid", plan_lines[0])
+        self.assertIn("id=bad-claude", plan_lines[1])
+        self.assertIn("skip:", plan_lines[1])
+        self.assertIn("forbidden for all kinds", plan_lines[1])
 
     def test_write_calls_carry_controller_lease_and_candidate_runs(self) -> None:
         client = FakeClient(epoch=12)
@@ -248,7 +297,7 @@ class OvernightRunnerTests(unittest.TestCase):
         items = [
             _make_item("t1", agent="codex", mode="read_only", kind="inspect"),
             _make_item("t2", agent="codex", mode="read_only", kind="inspect"),
-            _make_item("t3", agent="claude", mode="read_only", kind="review_readonly"),
+            _make_item("t3", agent="codex_sol", mode="read_only", kind="review_readonly"),
         ]
         runner = overnight.OvernightRunner(
             queue_items=items,

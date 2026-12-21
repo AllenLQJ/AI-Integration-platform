@@ -46,7 +46,7 @@ python scripts/overnight.py --queue examples/overnight/queue.example.json \
 
 ## 低风险校验与已知限制
 
-- **白名单与路径限制**：`base_ref` 必须为 `stage/...` 或完整 SHA（禁止 `main`）；`allowed_paths` 禁止触及核心模块（`service.py`、`store.py`、`workspaces.py`、`verification.py`、`processes.py`、`git_guard.py`、`container.py`、`adapters/`、`config.py`、`scripts/check.py`）；`edit_worktree` 禁止使用 `claude` 适配器。
+- **白名单与路径限制**：`base_ref` 必须为 `stage/...` 或完整 SHA（禁止 `main`）；`allowed_paths` 禁止触及核心模块（`service.py`、`store.py`、`workspaces.py`、`verification.py`、`processes.py`、`git_guard.py`、`container.py`、`adapters/`、`config.py`、`scripts/check.py`）；所有 kind 均禁止 `claude` 适配器，`docs`/`tests`/`lint_fix` 仅允许 `antigravity_hydrogen`/`antigravity`，`codex`/`codex_sol` 仅允许 `review_readonly`/`inspect`。
 - **启发式指令检查**：对 `prompt` 中的 `push` / `merge` / `删除分支` 等关键词做简单正则拦截，属启发式防呆，不能替代在线总控的代码审阅。
 - **额度熔断**：检测到 `usage limit` / `429` / `quota` 后，该执行器当晚不再派发新任务。
 - **输出隔离**：`--output-dir` 与 `candidate --checkout` 必须位于仓库外部目录，保证仓库工作区洁净。
