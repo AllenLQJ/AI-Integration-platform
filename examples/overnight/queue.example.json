@@ -1,0 +1,52 @@
+{
+  "items": [
+    {
+      "id": "docs-overnight-polish",
+      "kind": "docs",
+      "agent": "codex",
+      "prompt": "Review docs/overnight.md for typos and clarity, keeping it <= 80 lines.",
+      "mode": "edit_worktree",
+      "base_ref": "stage/r7",
+      "allowed_paths": [
+        "docs/overnight.md"
+      ],
+      "timeout_seconds": 900
+    },
+    {
+      "id": "tests-cli-edge",
+      "kind": "tests",
+      "agent": "codex",
+      "prompt": "Add unit tests in tests/test_overnight.py for edge cases in queue validation.",
+      "mode": "edit_worktree",
+      "base_ref": "stage/r7",
+      "allowed_paths": [
+        "tests/test_overnight.py"
+      ],
+      "timeout_seconds": 1200
+    },
+    {
+      "id": "review-batch-readonly",
+      "kind": "review_readonly",
+      "agent": "claude",
+      "prompt": "Read scripts/batch.py and summarize potential edge cases without modifying files.",
+      "mode": "read_only",
+      "base_ref": "stage/r7",
+      "allowed_paths": [
+        "scripts/batch.py"
+      ],
+      "timeout_seconds": 900
+    },
+    {
+      "id": "inspect-examples",
+      "kind": "inspect",
+      "agent": "codex",
+      "prompt": "Inspect examples/echo-plugin/ and list any missing README details.",
+      "mode": "read_only",
+      "base_ref": "stage/r7",
+      "allowed_paths": [
+        "examples/echo-plugin/"
+      ],
+      "timeout_seconds": 600
+    }
+  ]
+}
