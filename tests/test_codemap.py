@@ -6,6 +6,7 @@ import ast
 import contextlib
 import io
 import json
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -172,7 +173,7 @@ class CodemapTests(unittest.TestCase):
         rc, out, _ = _run_cli(self.root, "deps", "mypkg.api", "--json")
         self.assertEqual(rc, 0)
         data = json.loads(out)
-        self.assertEqual(data["imports"], ["mypkg.core", "mypkg.cycle_b"])
+        self.assertEqual(data["imports"], ["mypkg", "mypkg.core", "mypkg.cycle_b"])
         self.assertEqual(data["imported_by"], ["scripts.run_tool", "tests.test_api"])
 
         # Transitive closure must handle core <-> cycle_b cycle cleanly
@@ -250,6 +251,166 @@ class CodemapTests(unittest.TestCase):
         self.assertEqual(rc2, 0)
         self.assertIn("src/mypkg/core.py:8  class Engine", text_out)
         self.assertIn("src/mypkg/core.py:9    def run(self, task)", text_out)
+
+    def test_impact_parent_package_init(self) -> None:
+        _write(self.root / "src" / "mypkg" / "sub" / "__init__.py", "SUB = 1\n")
+        _write(self.root / "src" / "mypkg" / "sub" / "worker.py", "def work():\n    return 1\n")
+        _write(
+            self.root / "tests" / "test_sub.py",
+            "from mypkg.sub.worker import work\n\ndef test_work():\n    assert work() == 1\n",
+        )
+        rc, out, _ = _run_cli(self.root, "impact", "src/mypkg/__init__.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("tests/test_api.py", data["affected_tests"])
+        self.assertIn("tests/test_core.py", data["affected_tests"])
+        self.assertIn("tests/test_sub.py", data["affected_tests"])
+
+        rc2, out2, _ = _run_cli(self.root, "impact", "src/mypkg/sub/__init__.py", "--json")
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(out2)
+        self.assertEqual(data2["affected_tests"], ["tests/test_sub.py"])
+
+    def test_impact_dynamic_loading_and_subprocess_fallback(self) -> None:
+        _write(self.root / "scripts" / "batch.py", "def run_batch():\n    return 42\n")
+        _write(
+            self.root / "tests" / "test_batch_script.py",
+            (
+                "import importlib.util\n"
+                "import subprocess\n"
+                "from pathlib import Path\n\n"
+                "def test_dynamic():\n"
+                "    p = Path(__file__).resolve().parents[1] / 'scripts' / 'batch.py'\n"
+                "    spec = importlib.util.spec_from_file_location('batch', p)\n"
+                "    assert spec is not None\n"
+                "    _ = ['python', 'scripts/batch.py']\n"
+            ),
+        )
+        rc, out, _ = _run_cli(self.root, "impact", "scripts/batch.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("tests/test_batch_script.py", data["affected_tests"])
+        self.assertIn("tests/test_batch_script.py", data["fallback_matched_tests"])
+        self.assertIn("limitations", data)
+        self.assertTrue(data["limitations"])
+
+        rc2, text_out, _ = _run_cli(self.root, "impact", "scripts/batch.py")
+        self.assertEqual(rc2, 0)
+        self.assertIn("# Note:", text_out)
+        self.assertIn("test_batch_script.py", text_out)
+
+    def test_impact_deleted_and_syntax_error_fallback(self) -> None:
+        # Deleted / missing file
+        rc, out, _ = _run_cli(self.root, "impact", "src/mypkg/deleted.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertTrue(data["recommend_full_suite"])
+        self.assertIn("src/mypkg/deleted.py", data["unmatched_files"])
+        self.assertTrue(data["fallback_reasons"])
+        self.assertEqual(data["affected_tests"], ["tests/test_api.py", "tests/test_core.py"])
+        self.assertEqual(len(data["suggested_commands"]), 1)
+        self.assertIn("discover -s tests", data["suggested_commands"][0])
+
+        # Syntax error file
+        _write(self.root / "src" / "mypkg" / "broken.py", "def bad(:\n    pass\n")
+        rc2, out2, _ = _run_cli(self.root, "impact", "src/mypkg/broken.py", "--json")
+        self.assertEqual(rc2, 0)
+        data2 = json.loads(out2)
+        self.assertTrue(data2["recommend_full_suite"])
+        self.assertTrue(any(e["path"] == "src/mypkg/broken.py" for e in data2["parse_errors"]))
+
+        rc3, text_out, _ = _run_cli(self.root, "impact", "src/mypkg/broken.py")
+        self.assertEqual(rc3, 0)
+        self.assertIn("WARNING:", text_out)
+        self.assertIn("recommend full test suite", text_out)
+
+    def test_impact_multi_pattern_commands_are_executable(self) -> None:
+        _write(self.root / "src" / "mypkg" / "calc.py", "def add(a, b):\n    return a + b\n")
+        _write(
+            self.root / "src" / "mypkg" / "calc_api.py",
+            "from .calc import add\n\ndef add_one(x):\n    return add(x, 1)\n",
+        )
+        _write(
+            self.root / "tests" / "test_unit_calc.py",
+            (
+                "import unittest\n"
+                "from mypkg.calc import add\n\n"
+                "class CalcUnitTest(unittest.TestCase):\n"
+                "    def test_add(self):\n"
+                "        self.assertEqual(add(1, 2), 3)\n"
+            ),
+        )
+        _write(
+            self.root / "tests" / "test_unit_calc_api.py",
+            (
+                "import unittest\n"
+                "from mypkg.calc_api import add_one\n\n"
+                "class CalcApiUnitTest(unittest.TestCase):\n"
+                "    def test_add_one(self):\n"
+                "        self.assertEqual(add_one(1), 2)\n"
+            ),
+        )
+        rc, out, _ = _run_cli(self.root, "impact", "src/mypkg/calc.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        cmds = data["suggested_commands"]
+        self.assertEqual(len(cmds), 2)
+        env = {"PYTHONPATH": str(self.root / "src")}
+        for cmd in cmds:
+            proc = subprocess.run(
+                shlex.split(cmd),
+                cwd=self.root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+            self.assertIn("Ran 1 test", proc.stderr)
+
+    def test_impact_git_rejects_malicious_base(self) -> None:
+        subprocess.run(["git", "init"], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "config", "user.email", "test@example.com"],
+            cwd=self.root,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["git", "config", "user.name", "Tester"],
+            cwd=self.root,
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(["git", "add", "."], cwd=self.root, check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", "init"], cwd=self.root, check=True, capture_output=True
+        )
+        evil_out = self.root / "pwned.txt"
+        rc, _out, err = _run_cli(self.root, "impact", f"--git=--output={evil_out}")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Invalid git base revision", err)
+        self.assertFalse(evil_out.exists())
+
+    def test_refs_qualified_includes_unknown_receiver_attr(self) -> None:
+        _write(
+            self.root / "src" / "mypkg" / "caller.py",
+            (
+                "from .core import Engine\n\n"
+                "class Wrapper:\n"
+                "    def __init__(self):\n"
+                "        self.engine = Engine()\n\n"
+                "    def go(self):\n"
+                "        Engine.run(self.engine, 1)\n"
+                "        return self.engine.run(2)\n"
+            ),
+        )
+        rc, out, _ = _run_cli(self.root, "refs", "Engine.run", "--json")
+        self.assertEqual(rc, 0)
+        refs = json.loads(out)["refs"]
+        contexts = {(r["path"], r["context"]) for r in refs}
+        self.assertIn(("src/mypkg/caller.py", "Engine.run"), contexts)
+        self.assertIn(("src/mypkg/caller.py", "self.engine.run"), contexts)
 
 
 if __name__ == "__main__":

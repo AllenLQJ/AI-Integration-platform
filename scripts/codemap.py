@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import shlex
 import subprocess
 import sys
 from collections import deque
@@ -31,6 +32,11 @@ STATIC_LIMITATIONS = (
     "Static AST analysis cannot resolve dynamic getattr()/setattr(), "
     "exec()/eval(), string-based dispatch, runtime monkey-patching, or "
     "arbitrary duck-typed attribute receivers."
+)
+IMPACT_LIMITATIONS = (
+    "Static AST import graph cannot trace dynamic importlib loading, subprocess "
+    "invocations, or runtime monkey-patching; conservative text-matching fallback "
+    "is applied on test files, and missing/unparseable files fall back to the full suite."
 )
 
 
@@ -130,6 +136,7 @@ class CodeIndex:
         self.outgoing: dict[str, dict[str, list[ImportEdge]]] = {}
         self.incoming: dict[str, dict[str, list[ImportEdge]]] = {}
         self.aliases_by_module: dict[str, dict[str, str]] = {}
+        self.test_sources: dict[str, str] = {}
         self.parse_errors: list[dict[str, Any]] = []
         self._build()
 
@@ -173,6 +180,8 @@ class CodeIndex:
                 self.parse_errors.append({"path": rel_str, "error": str(exc)})
                 continue
             is_test = top == "tests" and path.name.startswith("test_")
+            if is_test:
+                self.test_sources[mod_name] = source
             info = ModuleInfo(
                 module=mod_name,
                 path=rel_str,
@@ -289,7 +298,7 @@ class CodeIndex:
             return []
         return pkg_parts[: len(pkg_parts) - up] if up > 0 else pkg_parts
 
-    def _add_import_edge(
+    def _record_import_edge(
         self,
         source_mod: str,
         target_mod: str,
@@ -309,6 +318,22 @@ class CodeIndex:
         self.modules[source_mod].imports.append(edge)
         self.outgoing[source_mod].setdefault(target_mod, []).append(edge)
         self.incoming[target_mod].setdefault(source_mod, []).append(edge)
+
+    def _add_import_edge(
+        self,
+        source_mod: str,
+        target_mod: str,
+        rel_str: str,
+        line: int,
+        statement: str,
+    ) -> None:
+        self._record_import_edge(source_mod, target_mod, rel_str, line, statement)
+        # Importing a submodule executes all parent package __init__.py files.
+        parts = target_mod.split(".")
+        for idx in range(1, len(parts)):
+            parent_mod = ".".join(parts[:idx])
+            if parent_mod in self.modules:
+                self._record_import_edge(source_mod, parent_mod, rel_str, line, statement)
 
     def _index_imports(
         self, mod_name: str, rel_str: str, is_pkg: bool, tree: ast.Module
@@ -520,12 +545,9 @@ class CodeIndex:
                 if (
                     r.target == query
                     or r.target.endswith(f".{query}")
-                    or (r.kind == "attr" and r.name == short and r.target == query)
+                    or (r.kind == "attr" and r.name == short)
                 ):
                     matches.append(r)
-            # If no exact qualified match, also include attribute accesses on short name
-            if not matches:
-                matches = [r for r in self.refs if r.kind == "attr" and r.name == short]
         else:
             matches = [
                 r
@@ -601,16 +623,46 @@ class CodeIndex:
             "imported_by_edges": [e.to_dict() for e in imported_by_edges],
         }
 
+    @staticmethod
+    def _text_fallback_needles(file_spec: str, mod_name: str | None) -> list[str]:
+        norm = file_spec.replace("\\", "/").lstrip("./")
+        needles: list[str] = []
+        if norm:
+            needles.append(norm)
+            if norm.startswith("src/"):
+                needles.append(norm[4:])
+            basename = Path(norm).name
+            if basename and basename not in ("__init__.py", "__main__.py"):
+                needles.append(basename)
+        if mod_name and ("." in mod_name or not norm.endswith("__init__.py")):
+            needles.append(mod_name)
+        return list(dict.fromkeys(needles))
+
     def compute_impact(self, files: list[str]) -> dict[str, Any]:
         changed_modules: list[str] = []
         unmatched_files: list[str] = []
+        parse_error_by_path = {e["path"]: e["error"] for e in self.parse_errors}
+        changed_parse_errors: list[dict[str, Any]] = []
+        fallback_reasons: list[str] = []
+
         for f in files:
+            norm = f.replace("\\", "/").lstrip("./")
+            if norm in parse_error_by_path:
+                err_info = {"path": norm, "error": parse_error_by_path[norm]}
+                changed_parse_errors.append(err_info)
+                fallback_reasons.append(f"parse error in {norm}: {parse_error_by_path[norm]}")
+                continue
             mod = self.resolve_module_name(f)
             if mod is not None:
                 if mod not in changed_modules:
                     changed_modules.append(mod)
             else:
                 unmatched_files.append(f)
+                fallback_reasons.append(f"deleted or unmatched file: {f}")
+
+        if self.parse_errors and not changed_parse_errors:
+            for err in self.parse_errors:
+                fallback_reasons.append(f"index parse error in {err['path']}: {err['error']}")
 
         visited: set[str] = set(changed_modules)
         queue: deque[str] = deque(changed_modules)
@@ -621,20 +673,53 @@ class CodeIndex:
                     visited.add(dep)
                     queue.append(dep)
 
+        # Conservative text-matching fallback for dynamic loading / subprocess calls.
+        fallback_matched_tests: list[str] = []
+        all_needles: list[str] = []
+        for f in files:
+            mod = self.resolve_module_name(f)
+            all_needles.extend(self._text_fallback_needles(f, mod))
+        if all_needles:
+            for test_mod, source in self.test_sources.items():
+                if test_mod not in visited and any(n in source for n in all_needles):
+                    visited.add(test_mod)
+                    fallback_matched_tests.append(self.modules[test_mod].path)
+
+        recommend_full_suite = bool(fallback_reasons)
+        if recommend_full_suite:
+            for mod_name, info in self.modules.items():
+                if info.is_test:
+                    visited.add(mod_name)
+
         affected_modules = sorted(visited)
         affected_tests = sorted(
             self.modules[m].path for m in affected_modules if self.modules[m].is_test
         )
         patterns = [Path(p).name for p in affected_tests]
+        py_exec = shlex.quote(sys.executable)
+        if recommend_full_suite:
+            suggested_commands = [f"{py_exec} -m unittest discover -s tests"]
+        else:
+            suggested_commands = [
+                f"{py_exec} -m unittest discover -s tests -p {shlex.quote(pat)}"
+                for pat in patterns
+            ]
+
         return {
             "input_files": files,
             "changed_modules": changed_modules,
             "unmatched_files": unmatched_files,
+            "parse_errors": changed_parse_errors or self.parse_errors,
+            "recommend_full_suite": recommend_full_suite,
+            "fallback_reasons": fallback_reasons,
+            "fallback_matched_tests": sorted(fallback_matched_tests),
             "affected_modules": [
                 {"module": m, "path": self.modules[m].path} for m in affected_modules
             ],
             "affected_tests": affected_tests,
             "test_patterns": patterns,
+            "suggested_commands": suggested_commands,
+            "limitations": IMPACT_LIMITATIONS,
         }
 
     def get_outline(self, file_spec: str) -> dict[str, Any]:
@@ -651,8 +736,18 @@ class CodeIndex:
 
 
 def _git_diff_files(root: Path, base: str) -> list[str]:
+    rev = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{base}^{{commit}}"],
+        cwd=root,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if rev.returncode != 0 or not rev.stdout.strip():
+        raise ValueError(f"Invalid git base revision: {base}")
+    commit_sha = rev.stdout.strip().splitlines()[0]
     completed = subprocess.run(
-        ["git", "diff", "--name-only", base],
+        ["git", "diff", "--name-only", "--no-renames", commit_sha, "--"],
         cwd=root,
         check=True,
         capture_output=True,
@@ -694,16 +789,22 @@ def _format_deps_text(data: dict[str, Any], index: CodeIndex) -> str:
 
 def _format_impact_text(data: dict[str, Any]) -> str:
     lines: list[str] = []
+    for reason in data.get("fallback_reasons", []):
+        lines.append(f"# WARNING: {reason}")
+    if data.get("recommend_full_suite"):
+        lines.append("# fallback: recommend full test suite")
     for item in data["affected_modules"]:
         lines.append(f"{item['path']}:1  affected module: {item['module']}")
     for test_path in data["affected_tests"]:
         pat = Path(test_path).name
         lines.append(f"{test_path}:1  test (-p {pat})")
-    if data["test_patterns"]:
-        joined = " ".join(f"-p {p}" for p in data["test_patterns"])
-        lines.append(f"# suggested unittest -p patterns: {joined}")
-    if not lines:
+    if data.get("suggested_commands"):
+        lines.append("# suggested unittest commands:")
+        for cmd in data["suggested_commands"]:
+            lines.append(f"  {cmd}")
+    if not data["affected_modules"] and not data.get("fallback_reasons"):
         lines.append("(no affected modules)")
+    lines.append(f"# Note: {data.get('limitations', IMPACT_LIMITATIONS)}")
     return "\n".join(lines)
 
 
@@ -804,7 +905,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.git_base:
             try:
                 files.extend(_git_diff_files(root, args.git_base))
-            except subprocess.CalledProcessError as exc:
+            except (subprocess.CalledProcessError, ValueError) as exc:
                 print(f"git diff failed: {exc}", file=sys.stderr)
                 return 1
         data = index.compute_impact(files)
