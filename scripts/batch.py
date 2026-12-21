@@ -18,6 +18,10 @@ import sys
 import tempfile
 from pathlib import Path
 
+_TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_STAGE_NAME_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+_FORBIDDEN_STAGE_REFS = frozenset({"refs/heads/main", "refs/heads/master"})
+
 
 def _run_git(
     args: list[str],
@@ -53,6 +57,11 @@ def _resolve_commit(ref: str, *, cwd: Path) -> str | None:
     return sha or None
 
 
+def _is_symbolic_ref(ref: str, *, cwd: Path) -> bool:
+    proc = _git_text(["symbolic-ref", "-q", ref], cwd=cwd)
+    return proc.returncode == 0
+
+
 def _is_ancestor(ancestor: str, descendant: str, *, cwd: Path) -> bool:
     proc = _git_text(["merge-base", "--is-ancestor", ancestor, descendant], cwd=cwd)
     return proc.returncode == 0
@@ -66,7 +75,7 @@ def _merge_commits(base: str, head: str, *, cwd: Path) -> list[str]:
 
 
 def _changed_paths(base: str, head: str, *, cwd: Path) -> list[str] | None:
-    proc = _run_git(["diff", "--name-only", "-z", base, head], cwd=cwd)
+    proc = _run_git(["diff", "--name-only", "--no-renames", "-z", base, head], cwd=cwd)
     if proc.returncode != 0:
         return None
     raw = proc.stdout
@@ -127,12 +136,15 @@ def _patch_id(base: str, head: str, *, cwd: Path) -> tuple[str | None, str]:
 
 
 def _status_clean(worktree: Path) -> tuple[bool, str]:
-    proc = _git_text(["status", "--porcelain"], cwd=worktree)
+    proc = _git_text(
+        ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
+        cwd=worktree,
+    )
     if proc.returncode != 0:
         return False, f"git status failed: {proc.stderr.strip()}"
     if proc.stdout:
-        first_line = proc.stdout.splitlines()[0]
-        return False, f"dirty ({len(proc.stdout.splitlines())} item(s), e.g. {first_line})"
+        lines = proc.stdout.splitlines()
+        return False, f"dirty ({len(lines)} item(s), e.g. {lines[0]})"
     return True, "clean"
 
 
@@ -143,24 +155,45 @@ def _print_check(ok: bool, name: str, detail: str = "") -> bool:
     return ok
 
 
-def _remove_worktree(repo_root: Path, worktree: Path, tmpdir: Path) -> None:
+def _remove_worktree(repo_root: Path, worktree: Path, tmpdir: Path | None = None) -> tuple[bool, str]:
+    errors: list[str] = []
     if worktree.exists():
-        _git_text(["worktree", "remove", "--force", str(worktree)], cwd=repo_root)
-    shutil.rmtree(tmpdir, ignore_errors=True)
+        proc = _git_text(["worktree", "remove", "--force", "--", str(worktree)], cwd=repo_root)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            errors.append(f"worktree remove failed ({detail})")
+    target_dir = tmpdir if tmpdir is not None else worktree
+    if target_dir.exists():
+        try:
+            shutil.rmtree(target_dir)
+        except OSError as exc:
+            errors.append(f"rmtree failed ({exc})")
+    if errors:
+        return False, "; ".join(errors)
+    return True, ""
 
 
 def _validate_task_id(task_id: str) -> bool:
-    if not task_id or task_id in (".", ".."):
-        return False
-    if "/" in task_id or "\\" in task_id or "\x00" in task_id or ".." in task_id:
-        return False
-    return True
+    return bool(_TASK_ID_RE.fullmatch(task_id))
+
+
+def _validate_stage_name(stage: str) -> tuple[bool, str]:
+    if not _STAGE_NAME_RE.fullmatch(stage):
+        return False, f"invalid characters in stage name {stage!r}"
+    if ".." in stage:
+        return False, f"stage name must not contain '..': {stage!r}"
+    if stage.startswith(("-", "/")):
+        return False, f"stage name must not start with '-' or '/': {stage!r}"
+    full_ref = f"refs/heads/{stage}"
+    if full_ref in _FORBIDDEN_STAGE_REFS:
+        return False, f"modifying {full_ref} is forbidden"
+    return True, full_ref
 
 
 def cmd_candidate(args: argparse.Namespace) -> int:
     repo_root = Path.cwd()
     if not _validate_task_id(args.task):
-        print(f"FAIL resolve task_id: invalid task id {args.task!r}", file=sys.stderr)
+        print(f"FAIL resolve task_id: invalid task id {args.task!r} (expected 32 lowercase hex chars)", file=sys.stderr)
         return 1
 
     base_sha = _resolve_commit(args.base, cwd=repo_root)
@@ -220,8 +253,8 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     else:
         all_ok &= _print_check(True, "hub-worktree-clean", f"{hub_wt} not present")
 
-    # 7. Checkout directory must not already exist
-    checkout_path = Path(args.checkout).expanduser()
+    # 7. Checkout directory must not already exist (resolved absolute path)
+    checkout_path = Path(args.checkout).expanduser().resolve()
     if checkout_path.exists():
         all_ok &= _print_check(False, "checkout-absent", f"{checkout_path} already exists")
     else:
@@ -230,15 +263,21 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     if not all_ok:
         return 1
 
-    # Create detached worktree at C and verify HEAD == C
-    add_proc = _git_text(["worktree", "add", "--detach", str(checkout_path), cand_sha], cwd=repo_root)
+    # Create detached worktree at C and verify HEAD == C; roll back on failure
+    add_proc = _git_text(["worktree", "add", "--detach", "--", str(checkout_path), cand_sha], cwd=repo_root)
     if add_proc.returncode != 0:
         _print_check(False, "worktree-add", add_proc.stderr.strip() or "git worktree add failed")
+        cleanup_ok, cleanup_err = _remove_worktree(repo_root, checkout_path)
+        if not cleanup_ok:
+            print(f"WARN cleanup: {cleanup_err}")
         return 1
 
     head_sha = _resolve_commit("HEAD", cwd=checkout_path)
     if head_sha != cand_sha:
         _print_check(False, "checkout-head", f"expected {cand_sha}, got {head_sha}")
+        cleanup_ok, cleanup_err = _remove_worktree(repo_root, checkout_path)
+        if not cleanup_ok:
+            print(f"WARN cleanup: {cleanup_err}")
         return 1
 
     _print_check(True, "checkout-head", head_sha[:12])
@@ -248,12 +287,16 @@ def cmd_candidate(args: argparse.Namespace) -> int:
 
 def cmd_land(args: argparse.Namespace) -> int:
     repo_root = Path.cwd()
-    stage_name = args.stage
-    if stage_name in ("main", "refs/heads/main"):
-        print("FAIL stage: modifying main is forbidden", file=sys.stderr)
+    stage_ok, stage_info = _validate_stage_name(args.stage)
+    if not stage_ok:
+        print(f"FAIL stage: {stage_info}", file=sys.stderr)
+        return 1
+    stage_ref = stage_info
+
+    if _is_symbolic_ref(stage_ref, cwd=repo_root):
+        print(f"FAIL stage: {stage_ref} is a symbolic ref", file=sys.stderr)
         return 1
 
-    stage_ref = f"refs/heads/{stage_name}"
     stage_sha = _resolve_commit(stage_ref, cwd=repo_root)
     if stage_sha is None:
         print(f"FAIL resolve --stage: cannot resolve {stage_ref!r}", file=sys.stderr)
@@ -269,17 +312,18 @@ def cmd_land(args: argparse.Namespace) -> int:
         print(f"FAIL resolve --base: cannot resolve {args.base!r}", file=sys.stderr)
         return 1
 
-    tmpdir = Path(tempfile.mkdtemp(prefix="batch-land-"))
-    worktree = tmpdir / "tree"
+    tmpdir = Path(tempfile.mkdtemp(prefix="batch-land-")).resolve()
+    worktree = (tmpdir / "tree").resolve()
     keep_worktree = bool(args.keep)
     c_prime: str | None = None
     applied = False
     all_ok = True
+    cleaned_up = False
 
     try:
         if _is_ancestor(stage_sha, cand_sha, cwd=repo_root):
             c_prime = cand_sha
-            add_proc = _git_text(["worktree", "add", "--detach", str(worktree), c_prime], cwd=repo_root)
+            add_proc = _git_text(["worktree", "add", "--detach", "--", str(worktree), c_prime], cwd=repo_root)
             if add_proc.returncode != 0:
                 _print_check(False, "worktree-add", add_proc.stderr.strip() or "git worktree add failed")
                 keep_worktree = False
@@ -295,7 +339,7 @@ def cmd_land(args: argparse.Namespace) -> int:
                 _print_check(False, "cherry-pick", f"--base {orig_base_sha[:12]} is not an ancestor of {cand_sha[:12]}")
                 keep_worktree = False
                 return 1
-            add_proc = _git_text(["worktree", "add", "--detach", str(worktree), stage_sha], cwd=repo_root)
+            add_proc = _git_text(["worktree", "add", "--detach", "--", str(worktree), stage_sha], cwd=repo_root)
             if add_proc.returncode != 0:
                 _print_check(False, "worktree-add", add_proc.stderr.strip() or "git worktree add failed")
                 keep_worktree = False
@@ -357,7 +401,7 @@ def cmd_land(args: argparse.Namespace) -> int:
         rg_ok, rg_detail = _check_no_replace_or_grafts(cwd=repo_root)
         all_ok &= _print_check(rg_ok, "no-replace-or-grafts", rg_detail)
 
-        # 6. Pre-test cleanliness & tests & post-test cleanliness
+        # 6. Pre-test cleanliness & tests & post-test cleanliness & HEAD check
         if all_ok:
             clean_before, before_detail = _status_clean(worktree)
             all_ok &= _print_check(clean_before, "status-before-tests", before_detail)
@@ -376,10 +420,11 @@ def cmd_land(args: argparse.Namespace) -> int:
                     )
                     output = proc.stdout + proc.stderr
                     lines = [line for line in output.splitlines() if line.strip()]
-                    ran_match = re.search(r"^Ran \d+ tests? in .*$", output, re.M)
+                    ran_match = re.search(r"^Ran (\d+) tests? in .*$", output, re.M)
+                    ran_count = int(ran_match.group(1)) if ran_match else None
                     ran_line = ran_match.group(0) if ran_match else "Ran ? tests"
                     last_line = lines[-1] if lines else ""
-                    t_ok = proc.returncode == 0
+                    t_ok = (proc.returncode == 0) and (ran_count is not None) and (ran_count > 0)
                     all_ok &= _print_check(
                         t_ok,
                         "test",
@@ -389,26 +434,48 @@ def cmd_land(args: argparse.Namespace) -> int:
             clean_after, after_detail = _status_clean(worktree)
             all_ok &= _print_check(clean_after, "status-after-tests", after_detail)
 
-        # 7. Optional CAS update-ref
-        if args.apply and all_ok:
-            upd = _git_text(["update-ref", stage_ref, c_prime, stage_sha], cwd=repo_root)
-            if upd.returncode != 0:
-                detail = upd.stderr.strip() or "update-ref failed"
-                all_ok &= _print_check(False, "update-ref", f"版本漂移 ({detail})")
-            else:
-                applied = True
-                _print_check(True, "update-ref", f"{stage_ref} {stage_sha[:12]} -> {c_prime[:12]}")
+            head_after = _resolve_commit("HEAD", cwd=worktree)
+            head_ok = head_after == c_prime
+            all_ok &= _print_check(
+                head_ok,
+                "head-after-tests",
+                head_after[:12] if head_ok and head_after else f"expected {c_prime[:12]}, got {head_after}",
+            )
 
+        # 7. Optional CAS update-ref (--no-deref + non-symbolic-ref check)
+        if args.apply and all_ok:
+            if _is_symbolic_ref(stage_ref, cwd=repo_root):
+                all_ok &= _print_check(False, "update-ref", f"{stage_ref} is a symbolic ref")
+            else:
+                upd = _git_text(["update-ref", "--no-deref", stage_ref, c_prime, stage_sha], cwd=repo_root)
+                if upd.returncode != 0:
+                    detail = upd.stderr.strip() or "update-ref failed"
+                    all_ok &= _print_check(False, "update-ref", f"版本漂移 ({detail})")
+                else:
+                    applied = True
+                    _print_check(True, "update-ref", f"{stage_ref} {stage_sha[:12]} -> {c_prime[:12]}")
+
+        cleanup_failed = False
         if keep_worktree and worktree.exists():
             print(f"KEPT worktree={worktree}")
+            cleaned_up = True
         else:
-            _remove_worktree(repo_root, worktree, tmpdir)
+            cleanup_ok, cleanup_err = _remove_worktree(repo_root, worktree, tmpdir)
+            cleaned_up = True
+            if not cleanup_ok:
+                cleanup_failed = True
+                all_ok = False
+                applied_note = f" (已合入 {stage_ref} -> {c_prime})" if applied else ""
+                print(f"WARN cleanup: {cleanup_err}{applied_note}")
 
-        print(f"RESULT land B={stage_sha} C'={c_prime} applied={'yes' if applied else 'no'}")
+        cleanup_suffix = " cleanup=failed" if cleanup_failed else ""
+        print(f"RESULT land B={stage_sha} C'={c_prime} applied={'yes' if applied else 'no'}{cleanup_suffix}")
         return 0 if all_ok else 1
     finally:
-        if not keep_worktree and tmpdir.exists():
-            _remove_worktree(repo_root, worktree, tmpdir)
+        if not cleaned_up and not keep_worktree and tmpdir.exists():
+            cleanup_ok, cleanup_err = _remove_worktree(repo_root, worktree, tmpdir)
+            if not cleanup_ok:
+                print(f"WARN cleanup: {cleanup_err}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -419,7 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_cand = sub.add_parser("candidate", help="Verify a task candidate commit and create a detached checkout.")
-    p_cand.add_argument("--task", required=True, help="Hub task ID (branch refs/heads/hub/<task_id>).")
+    p_cand.add_argument("--task", required=True, help="Hub task ID (32 lowercase hex chars, refs/heads/hub/<task_id>).")
     p_cand.add_argument("--base", required=True, help="Expected base commit or ref (B).")
     p_cand.add_argument(
         "--allow",
