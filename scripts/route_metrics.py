@@ -33,14 +33,22 @@ DB_SNAPSHOT_FILES = ("tasks.db", "tasks.db-wal", "tasks.db-shm")
 DB_COPY_MAX_RETRIES = 3
 
 # Configurable executor tier order for escalation detection (higher value = higher tier).
+# Hub Claude adapter ("claude") is intentionally omitted (classified as unknown, excluded from escalation).
 AGENT_TIER_RANK: dict[str, int] = {
     "antigravity_hydrogen": 1,
     "antigravity": 2,
     "codex_sol": 3,
     "codex": 4,
-    "antigravity_claude": 4,
-    "claude": 4,
-    "cursor_claude": 4,
+    "antigravity_claude": 5,
+}
+
+REVIEW_EFFECTIVENESS_DEFINITIONS: dict[str, str] = {
+    "fail_rounds_followed_by_pass": (
+        "某轮 FAIL 之后，同条目最终有 PASS 审核（或合入）的轮数——只表示「之后通过了」，不声称每条问题都修了。"
+    ),
+    "confirmed_fixed_findings": (
+        "后续审核答案中明确确认修复的条数（如「第 N 条已修复」「P1-x 已修复」「已确认修好」逐条计数），没有明确确认的不计。"
+    ),
 }
 
 # Batch request_id patterns:
@@ -60,32 +68,46 @@ P01_RE = re.compile(
     r"^(?:[-*•]|\d+[.)]|#{1,4})?\s*(?:\*\*|\[)?(?:(?:新增|新发现|遗留)\s*)?(P[01])(?:-[A-Za-z0-9]+)?(?:\*\*|\])?(?=[\s：:—\-`(\[（\u4e00-\u9fff]|$)"
 )
 PRIOR_ISSUE_CONFIRM_RE = re.compile(
-    r"(?<![未没不])(?:已修复|已修好|已解决|已闭环|已关闭|已修(?=$|[。，,；;\s）)]))|"
-    r"第\s*[0-9一二三四五六七八九十]+\s*条.*(?:已修|修复|解决|通过|确认)|"
-    r"无回退|未回退|确认修复|修复有效|不再复现|不单列\s*P[01]|非\s*P[01]|无新增\s*P[01]"
+    r"^(?:[-*•]|\d+[.)]|#{1,4})?\s*(?:\*\*|\[)?P[01](?:-[A-Za-z0-9]+)?(?:\*\*|\])?"
+    r"(?:\s*[、,，/]\s*P[01](?:-[A-Za-z0-9]+)?)*"
+    r"(?:[\s：:—\-]*"
+    r"(?:第\s*[0-9一二三四五六七八九十]+(?:\s*[、,，/]\s*[0-9一二三四五六七八九十]+)*\s*[条项]\s*)?"
+    r"(?:均|都)?"
+    r"(?<![未没不])(?:已修复|已修好|已解决|已闭环|已关闭|已确认修好|已确认修复|确认已修复|确认修复|修复有效|不再复现|无回退|未回退|已修(?=$|[。，,；;\s）)])))"
 )
-FIXED_CONFIRM_RE = re.compile(r"(?<![未没不])(?:已修复|已修好)")
+CONFIRMED_FIXED_NUM_RE = re.compile(
+    r"第\s*([0-9一二三四五六七八九十]+(?:\s*[、,，/]\s*[0-9一二三四五六七八九十]+)*)\s*[条项]\s*"
+    r"(?:均|都)?\s*(?<![未没不])(?:已确认修好|已确认修复|确认已修复|确认修好|确认修复|已修复|已修好|已解决|已闭环|修复通过|已修(?=$|[。，,；;\s）)]))"
+)
+CONFIRMED_FIXED_P01_RE = re.compile(
+    r"((?:P[01](?:-[A-Za-z0-9]+)?)(?:\s*[、,，/]\s*P[01](?:-[A-Za-z0-9]+)?)*)\s*"
+    r"(?:均|都)?\s*(?<![未没不])(?:已确认修好|已确认修复|确认已修复|确认修好|确认修复|已修复|已修好|已解决|已闭环|已修(?=$|[。，,；;\s）)]))"
+)
+CONFIRMED_FIXED_GENERIC_RE = re.compile(
+    r"(?<![未没不])(?:已确认修好|已确认修复|确认已修复|确认修好)"
+)
+QUOTED_SPAN_RE = re.compile(r"「[^」]*」")
 REVIEWER_WAIT_RE = re.compile(r"等待审核|审核者?额度|等审核")
 
 REVIEW_BLOCKER_QUOTA_PATTERNS = (
     "http 429",
-    "429 ",
-    "429\n",
-    "rate limit",
+    "429",
     "usage limit",
+    "rate limit",
     "too many requests",
     "quota reached",
     "quota exceeded",
     "额度耗尽",
     "额度不足",
     "无额度",
-    "限流",
+    "额度",
 )
 REVIEW_BLOCKER_PERMISSION_PATTERNS = (
     "permission denied",
     "eperm",
     "eacces",
     "operation not permitted",
+    "权限拒绝",
     "无权限读取",
     "无权限访问",
     "权限不足",
@@ -98,8 +120,8 @@ REVIEW_BLOCKER_ENV_PATTERNS = (
     "head 不匹配",
     "head不匹配",
     "head mismatch",
+    "无法读取",
     "无法运行",
-    "无法执行",
     "环境不可用",
     "环境异常",
     "找不到工作区",
@@ -173,7 +195,7 @@ CODE_PATTERNS = (
     "pytest",
     "unittest",
 )
-ESCALATION_REASON_KEYWORDS = ("升档", "改派")
+ESCALATION_REASON_KEYWORDS = ("改派", "升档", "换", "接手")
 
 
 def _stat_db_snapshot(data_dir: Path) -> dict[str, tuple[int, int] | None]:
@@ -431,7 +453,7 @@ def _parse_verdict(answer: str) -> str:
     return UNKNOWN
 
 
-def _count_p0_p1(answer: str) -> tuple[int, int]:
+def _count_p0_p1(answer: str, *, filter_prior_confirm: bool = False) -> tuple[int, int]:
     if not isinstance(answer, str) or not answer:
         return 0, 0
     lines = [raw_line.strip() for raw_line in answer.splitlines() if raw_line.strip()]
@@ -446,7 +468,7 @@ def _count_p0_p1(answer: str) -> tuple[int, int]:
         m = P01_RE.match(line)
         if not m:
             continue
-        if PRIOR_ISSUE_CONFIRM_RE.search(line):
+        if filter_prior_confirm and PRIOR_ISSUE_CONFIRM_RE.match(line):
             continue
         if m.group(1) == "P0":
             p0 += 1
@@ -455,16 +477,47 @@ def _count_p0_p1(answer: str) -> tuple[int, int]:
     return p0, p1
 
 
+def _count_confirmed_fixed_findings(answer: str) -> int:
+    """Count findings explicitly confirmed fixed in a subsequent review answer."""
+    if not isinstance(answer, str) or not answer.strip():
+        return 0
+    total = 0
+    for raw_line in answer.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        cleaned = QUOTED_SPAN_RE.sub("", line)
+        num_matches = list(CONFIRMED_FIXED_NUM_RE.finditer(cleaned))
+        if num_matches:
+            for m in num_matches:
+                items = [tok for tok in re.split(r"[、,，/]", m.group(1)) if tok.strip()]
+                total += len(items)
+            continue
+        p01_matches = list(CONFIRMED_FIXED_P01_RE.finditer(cleaned))
+        if p01_matches:
+            for m in p01_matches:
+                items = [tok for tok in re.split(r"[、,，/]", m.group(1)) if tok.strip()]
+                total += len(items)
+            continue
+        if not P01_RE.match(cleaned) and CONFIRMED_FIXED_GENERIC_RE.search(cleaned):
+            total += 1
+    return total
+
+
 def _classify_failure(task: dict[str, Any], result_json: dict[str, Any], verdict: str) -> str:
     state = task["state"]
     if state == "succeeded" and verdict == "FAIL":
-        ans_lower = str(task.get("answer") or "").lower()
-        if any(pat in ans_lower for pat in REVIEW_BLOCKER_QUOTA_PATTERNS):
-            return "quota"
-        if any(pat in ans_lower for pat in REVIEW_BLOCKER_PERMISSION_PATTERNS):
-            return "permission"
-        if any(pat in ans_lower for pat in REVIEW_BLOCKER_ENV_PATTERNS):
-            return "env"
+        answer = str(task.get("answer") or "")
+        p0, p1 = _count_p0_p1(answer, filter_prior_confirm=False)
+        if p0 + p1 == 0:
+            non_empty = [ln.strip() for ln in answer.splitlines() if ln.strip()]
+            top3_lower = "\n".join(non_empty[:3]).lower()
+            if any(pat in top3_lower for pat in REVIEW_BLOCKER_QUOTA_PATTERNS):
+                return "quota"
+            if any(pat in top3_lower for pat in REVIEW_BLOCKER_PERMISSION_PATTERNS):
+                return "permission"
+            if any(pat in top3_lower for pat in REVIEW_BLOCKER_ENV_PATTERNS):
+                return "env"
         return "code"
 
     parts = [
@@ -678,9 +731,14 @@ def _find_escalation_reason(
     task_ids: set[str],
     *,
     switch_ts: float | None,
-    from_agent: str,
     to_agent: str,
+    new_request_id: str,
 ) -> str:
+    to_agent_re = (
+        re.compile(rf"(?<![A-Za-z0-9_]){re.escape(to_agent)}(?![A-Za-z0-9_])", re.IGNORECASE)
+        if to_agent and to_agent != UNKNOWN
+        else None
+    )
     eligible: list[dict[str, Any]] = []
     for ckpt in checkpoints:
         ts = ckpt.get("timestamp")
@@ -689,8 +747,17 @@ def _find_escalation_reason(
         text = ckpt.get("text") or ""
         title = ckpt.get("title") or ""
         obj = ckpt.get("obj")
+        mentions_new_req = bool(new_request_id) and (new_request_id in text or new_request_id in title)
+        mentions_to_agent = bool(to_agent_re and (to_agent_re.search(text) or to_agent_re.search(title)))
+        if not (mentions_new_req or mentions_to_agent):
+            continue
+        has_switch_kw = any(kw in text for kw in ESCALATION_REASON_KEYWORDS)
+        has_quota_kw = ("额度" in text) and not REVIEWER_WAIT_RE.search(text)
+        if not (has_switch_kw or has_quota_kw):
+            continue
         same_item = (
-            item_id is None
+            mentions_new_req
+            or item_id is None
             or f":{item_id}:" in title
             or (isinstance(obj, dict) and str(obj.get("item")) == item_id)
             or any(tid[:8] in text for tid in task_ids)
@@ -701,22 +768,11 @@ def _find_escalation_reason(
     if not eligible:
         return UNKNOWN
 
-    # Only inspect the nearest checkpoint before the reassignment for this item.
+    # Only adopt the nearest matching checkpoint created before the reassignment task.
     nearest = max(eligible, key=lambda c: float(c["timestamp"]) if c.get("timestamp") is not None else -1.0)
     text = nearest.get("text") or ""
     title = nearest.get("title") or ""
     obj = nearest.get("obj")
-    lower = text.lower()
-
-    mentions_agent = (
-        (from_agent != UNKNOWN and from_agent.lower() in lower)
-        or (to_agent != UNKNOWN and to_agent.lower() in lower)
-    )
-    mentions_switch = any(kw in text for kw in ESCALATION_REASON_KEYWORDS)
-    mentions_quota = ("额度" in text) and not REVIEWER_WAIT_RE.search(text)
-
-    if not (mentions_agent or mentions_switch or mentions_quota):
-        return UNKNOWN
 
     if isinstance(obj, dict):
         for field in ("reason", "note", "user_decision", "escalation_reason"):
@@ -1081,13 +1137,14 @@ def analyze(
         item_id = next((t["item_id"] for t in tasks if t["item_id"]), None)
         tids = {t["id"] for t in tasks}
         first_esc_prev, first_esc_curr = esc_switches[0]
+        _ = first_esc_prev
         reason = _find_escalation_reason(
             ckpts["checkpoints_by_wi"].get(wi, []) if wi else [],
             item_id,
             tids,
             switch_ts=first_esc_curr.get("created"),
-            from_agent=first_esc_prev["agent"],
             to_agent=first_esc_curr["agent"],
+            new_request_id=first_esc_curr.get("request_id") or "",
         )
         rev_verdicts = [t["verdict"] for t in tasks if t["is_review"] and t["verdict"] in ("PASS", "FAIL")]
         last_verdict = rev_verdicts[-1] if rev_verdicts else None
@@ -1227,9 +1284,11 @@ def analyze(
         for entry in fail_cats.values():
             entry["ratio"] = round(entry["count"] / fail_total, 4)
 
-    # Metric 7: Review effectiveness (per-round attribution for FAIL reviews).
-    # If rework follows a FAIL review and any subsequent review concludes PASS or explicitly confirms "已修复",
-    # attribute as "discovered_and_fixed"; else if item is withdrawn -> "withdrawn"; else "discovered_unfixed".
+    # Metric 7: Review effectiveness.
+    # Two explicit, honest metrics:
+    # - fail_rounds_followed_by_pass: FAIL rounds after which the same item eventually had a PASS review or landed.
+    # - confirmed_fixed_findings: findings explicitly confirmed fixed in subsequent review answers (attributed to
+    #   the immediately preceding FAIL round of the same item, avoiding double-counting).
     fail_review_details: list[dict[str, Any]] = []
     by_reviewer: dict[str, dict[str, int]] = defaultdict(
         lambda: {
@@ -1237,8 +1296,8 @@ def analyze(
             "p0": 0,
             "p1": 0,
             "with_rework": 0,
-            "discovered_and_fixed": 0,
-            "discovered_unfixed": 0,
+            "fail_rounds_followed_by_pass": 0,
+            "confirmed_fixed_findings": 0,
             "withdrawn": 0,
         }
     )
@@ -1250,30 +1309,38 @@ def analyze(
             (batch is not None and item_id is not None and (batch, item_id) in ckpts["withdrawn_batch_items"])
             or (wi is not None and item_id is not None and (wi, item_id) in ckpts["withdrawn_wi_items"])
         )
+        is_landed = (
+            (batch is not None and item_id is not None and (batch, item_id) in ckpts["landed_batch_items"])
+            or (wi is not None and item_id is not None and (wi, item_id) in ckpts["landed_wi_items"])
+        )
+
+        item_fail_indices = [
+            idx
+            for idx, t in enumerate(tasks)
+            if t["is_review"] and t["state"] == "succeeded" and t["verdict"] == "FAIL"
+        ]
+        # Attribute confirmed-fixed counts from each subsequent succeeded review to its immediately preceding FAIL.
+        confirmed_for_fail: dict[int, int] = defaultdict(int)
+        last_fail_idx: int | None = None
         for idx, t in enumerate(tasks):
-            if not (t["is_review"] and t["state"] == "succeeded" and t["verdict"] == "FAIL"):
+            if not (t["is_review"] and t["state"] == "succeeded"):
                 continue
-            p0, p1 = _count_p0_p1(t["answer"])
+            if last_fail_idx is not None:
+                confirmed_for_fail[last_fail_idx] += _count_confirmed_fixed_findings(t["answer"])
+            if t["verdict"] == "FAIL":
+                last_fail_idx = idx
+
+        for fail_pos, idx in enumerate(item_fail_indices):
+            t = tasks[idx]
+            p0, p1 = _count_p0_p1(t["answer"], filter_prior_confirm=(fail_pos > 0))
             subsequent = tasks[idx + 1 :]
             has_rework = any(st["is_rework"] for st in subsequent)
-
-            fixed = False
-            for r_pos, st in enumerate(subsequent):
-                if not (st["is_review"] and st["state"] == "succeeded"):
-                    continue
-                rework_before_this_rev = any(mid["is_rework"] for mid in subsequent[:r_pos])
-                if not rework_before_this_rev:
-                    continue
-                if st["verdict"] == "PASS" or FIXED_CONFIRM_RE.search(st["answer"]):
-                    fixed = True
-                    break
-
-            if fixed:
-                status = "discovered_and_fixed"
-            elif is_withdrawn:
-                status = "withdrawn"
-            else:
-                status = "discovered_unfixed"
+            has_subsequent_pass = any(
+                st["is_review"] and st["state"] == "succeeded" and st["verdict"] == "PASS"
+                for st in subsequent
+            )
+            followed_by_pass = has_subsequent_pass or (is_landed and not is_withdrawn)
+            confirmed_fixed = confirmed_for_fail.get(idx, 0)
 
             fail_review_details.append(
                 {
@@ -1283,8 +1350,9 @@ def analyze(
                     "p0": p0,
                     "p1": p1,
                     "has_rework": has_rework,
-                    "status": status,
-                    "discovered_and_fixed": fixed,
+                    "followed_by_pass": followed_by_pass,
+                    "confirmed_fixed_findings": confirmed_fixed,
+                    "withdrawn": is_withdrawn,
                 }
             )
             rv = by_reviewer[t["agent"]]
@@ -1292,15 +1360,17 @@ def analyze(
             rv["p0"] += p0
             rv["p1"] += p1
             rv["with_rework"] += int(has_rework)
-            rv[status] += 1
+            rv["fail_rounds_followed_by_pass"] += int(followed_by_pass)
+            rv["confirmed_fixed_findings"] += confirmed_fixed
+            rv["withdrawn"] += int(is_withdrawn)
 
     rev_fail_cnt = len(fail_review_details)
     total_p0 = sum(d["p0"] for d in fail_review_details)
     total_p1 = sum(d["p1"] for d in fail_review_details)
     with_rework_cnt = sum(int(d["has_rework"]) for d in fail_review_details)
-    fixed_cnt = sum(1 for d in fail_review_details if d["status"] == "discovered_and_fixed")
-    unfixed_cnt = sum(1 for d in fail_review_details if d["status"] == "discovered_unfixed")
-    withdrawn_cnt = sum(1 for d in fail_review_details if d["status"] == "withdrawn")
+    followed_by_pass_cnt = sum(int(d["followed_by_pass"]) for d in fail_review_details)
+    confirmed_fixed_total = sum(d["confirmed_fixed_findings"] for d in fail_review_details)
+    withdrawn_cnt = sum(int(d["withdrawn"]) for d in fail_review_details)
 
     report: dict[str, Any] = {
         "meta": {
@@ -1350,15 +1420,18 @@ def analyze(
         },
         "review_effectiveness": {
             "denominator": "结论为 FAIL 的审核任务数",
+            "definitions": dict(REVIEW_EFFECTIVENESS_DEFINITIONS),
             "sample_size": rev_fail_cnt,
             "total_p0": total_p0,
             "total_p1": total_p1,
             "total_p0_p1": total_p0 + total_p1,
             "with_rework": with_rework_cnt,
-            "discovered_and_fixed": fixed_cnt,
-            "discovered_unfixed": unfixed_cnt,
+            "fail_rounds_followed_by_pass": followed_by_pass_cnt,
+            "fail_rounds_followed_by_pass_rate": round(followed_by_pass_cnt / rev_fail_cnt, 4)
+            if rev_fail_cnt > 0
+            else None,
+            "confirmed_fixed_findings": confirmed_fixed_total,
             "withdrawn": withdrawn_cnt,
-            "fix_rate": round(fixed_cnt / rev_fail_cnt, 4) if rev_fail_cnt > 0 else None,
             "by_reviewer": dict(sorted(by_reviewer.items())),
             "details": fail_review_details,
         },
@@ -1513,12 +1586,14 @@ def format_report(report: dict[str, Any]) -> str:
     out.append(
         f"\n[7] 审核有效性（分母：{rev['denominator']}，n={rev['sample_size']}，"
         f"P0={rev['total_p0']}，P1={rev['total_p1']}，有返工={rev['with_rework']}，"
-        f"发现并修复={rev['discovered_and_fixed']}，发现未修复={rev['discovered_unfixed']}，"
-        f"撤下={rev['withdrawn']}，修复率={_fmt_pct(rev['fix_rate'])}）"
+        f"后续通过轮数(fail_rounds_followed_by_pass)={rev['fail_rounds_followed_by_pass']}，"
+        f"占比={_fmt_pct(rev['fail_rounds_followed_by_pass_rate'])}，"
+        f"明确确认修复条数(confirmed_fixed_findings)={rev['confirmed_fixed_findings']}，"
+        f"撤下={rev['withdrawn']}）"
     )
     out.append(
         _fmt_table(
-            ["审核执行器", "FAIL数(n)", "P0", "P1", "有返工", "发现并修复", "发现未修复", "撤下"],
+            ["审核执行器", "FAIL数(n)", "P0", "P1", "有返工", "后续通过轮数", "确认修复条数", "撤下"],
             [
                 [
                     ag,
@@ -1526,8 +1601,8 @@ def format_report(report: dict[str, Any]) -> str:
                     str(v["p0"]),
                     str(v["p1"]),
                     str(v["with_rework"]),
-                    str(v["discovered_and_fixed"]),
-                    str(v["discovered_unfixed"]),
+                    str(v["fail_rounds_followed_by_pass"]),
+                    str(v["confirmed_fixed_findings"]),
                     str(v["withdrawn"]),
                 ]
                 for ag, v in rev["by_reviewer"].items()
@@ -1543,18 +1618,24 @@ def format_report(report: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
-def _format_tier_order_help() -> str:
+def _format_cli_epilog() -> str:
     by_rank: dict[int, list[str]] = defaultdict(list)
     for ag, rk in AGENT_TIER_RANK.items():
         by_rank[rk].append(ag)
     chain = " < ".join("/".join(sorted(ags)) for _, ags in sorted(by_rank.items()))
-    return f"升档判定档位顺序（AGENT_TIER_RANK）：{chain}（同档改派、降档与未定义执行器单独计数，不计入升档）。"
+    return (
+        f"升档判定档位顺序（AGENT_TIER_RANK）：{chain}"
+        "（claude 与未定义执行器单列为 unknown 档，不参与升档判定；同档改派与降档单独计数）。\n"
+        "审核有效性指标定义：\n"
+        f"  - fail_rounds_followed_by_pass：{REVIEW_EFFECTIVENESS_DEFINITIONS['fail_rounds_followed_by_pass']}\n"
+        f"  - confirmed_fixed_findings：{REVIEW_EFFECTIVENESS_DEFINITIONS['confirmed_fixed_findings']}"
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="只读统计 Agent Hub 各执行器/模型/档位的路由效能，不修改任何 Hub 数据或配置。",
-        epilog=_format_tier_order_help(),
+        epilog=_format_cli_epilog(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
