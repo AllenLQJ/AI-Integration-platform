@@ -1032,5 +1032,211 @@ class TestBatchLand(unittest.TestCase):
         self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no cleanup=ok")
 
 
+class TestBatchLandTestCredibility(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.base = _init_repo(self.repo)
+        self.stage = "stage/r7"
+        _git(self.repo, "branch", self.stage, self.base)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_candidate(self, branch: str, files: dict[str, str], msg: str) -> str:
+        _git(self.repo, "checkout", "-b", branch, self.base)
+        for rel, content in files.items():
+            target = self.repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            _git(self.repo, "add", rel)
+        _git(self.repo, "commit", "-m", msg)
+        sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        _git(self.repo, "checkout", "main")
+        return sha
+
+    def test_spoofed_stderr_and_os_exit_zero_fails(self) -> None:
+        cand = self._make_candidate(
+            "hub/spoof",
+            {
+                "tests/test_spoof.py": (
+                    "import os, sys\n"
+                    "sys.stderr.write('Ran 1 test in 0.001s\\n\\nOK\\n')\n"
+                    "sys.stderr.flush()\n"
+                    "os._exit(0)\n"
+                ),
+            },
+            "spoof test",
+        )
+        proc = _run_batch(
+            self.repo,
+            "land", "--stage", self.stage, "--commit", cand, "--base", self.base,
+            "--allow", "tests/test_spoof.py", "--test", "test_spoof.py", "--apply",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL test:", proc.stdout)
+        self.assertIn("missing result file", proc.stdout)
+        self.assertIn("applied=no", proc.stdout)
+
+    def test_zero_tests_run_fails(self) -> None:
+        cand = self._make_candidate(
+            "hub/zero-tests",
+            {"tests/test_empty.py": "# no test cases here\n"},
+            "empty test",
+        )
+        proc = _run_batch(
+            self.repo,
+            "land", "--stage", self.stage, "--commit", cand, "--base", self.base,
+            "--allow", "tests/test_empty.py", "--test", "test_empty.py", "--apply",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL test:", proc.stdout)
+        self.assertIn("testsRun=0", proc.stdout)
+        self.assertIn("applied=no", proc.stdout)
+
+    def test_normal_tests_pass(self) -> None:
+        cand = self._make_candidate(
+            "hub/good-test",
+            {
+                "src/app.py": "VALUE = 2\n",
+                "tests/test_app.py": (
+                    "import unittest, app\n"
+                    "class TestApp(unittest.TestCase):\n"
+                    "    def test_value(self):\n"
+                    "        self.assertEqual(app.VALUE, 2)\n"
+                ),
+            },
+            "good test",
+        )
+        proc = _run_batch(
+            self.repo,
+            "land", "--stage", self.stage, "--commit", cand, "--base", self.base,
+            "--allow", "src/app.py", "--allow", "tests/test_app.py",
+            "--test", "test_app.py", "--apply",
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("OK   test:", proc.stdout)
+        self.assertIn("applied=yes", proc.stdout)
+
+    def test_land_help_documents_threat_model(self) -> None:
+        proc = _run_batch(self.repo, "land", "--help")
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("威胁模型", proc.stdout)
+        self.assertIn("nonce", proc.stdout)
+
+
+class TestBatchNonUtf8(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.base = _init_repo(self.repo)
+        self.stage = "stage/r7"
+        _git(self.repo, "branch", self.stage, self.base)
+        self.hub_data = self.root / "hub-data"
+        self.hub_data.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_non_utf8_commit_message_candidate_and_land(self) -> None:
+        tid = _task_id(42)
+        # Advance stage so land exercises cherry-pick with non-UTF-8 commit message.
+        _git(self.repo, "checkout", self.stage)
+        _commit_file(self.repo, "README.md", "stage advance\n", "stage advance")
+        _git(self.repo, "checkout", "main")
+
+        _git(self.repo, "checkout", "-b", f"hub/{tid}", self.base)
+        (self.repo / "src" / "app.py").write_text("VALUE = 9\n", encoding="utf-8")
+        _git(self.repo, "add", "src/app.py")
+        msg_file = self.root / "non-utf8-msg.bin"
+        msg_file.write_bytes(b"feat: non-utf8 \xff\xfe\xe9 message\n")
+        _git(self.repo, "commit", "-F", str(msg_file))
+        cand = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        _git(self.repo, "checkout", "main")
+
+        checkout = self.root / "checkouts" / tid
+        cand_proc = _run_batch(
+            self.repo,
+            "candidate", "--task", tid, "--base", self.base,
+            "--allow", "src/app.py", "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(cand_proc.returncode, 0, cand_proc.stdout + cand_proc.stderr)
+        self.assertIn(f"RESULT candidate C={cand}", cand_proc.stdout)
+
+        land_proc = _run_batch(
+            self.repo,
+            "land", "--stage", self.stage, "--commit", cand, "--base", self.base,
+            "--allow", "src/app.py", "--apply",
+        )
+        self.assertEqual(land_proc.returncode, 0, land_proc.stdout + land_proc.stderr)
+        self.assertIn("applied=yes cleanup=ok", land_proc.stdout)
+
+    def test_latin1_filename_path_decoding_and_git_text(self) -> None:
+        batch = _load_batch_module()
+        blob = subprocess.run(
+            ["git", "hash-object", "-w", "--stdin"],
+            cwd=self.repo, input=b"latin1 content\n", capture_output=True, check=True,
+        ).stdout.strip()
+        base_tree = subprocess.run(
+            ["git", "ls-tree", self.base],
+            cwd=self.repo, capture_output=True, check=True,
+        ).stdout
+        tree_entry = base_tree + b"100644 blob " + blob + b"\tcaf\xe9.txt\n"
+        tree = subprocess.run(
+            ["git", "mktree"],
+            cwd=self.repo, input=tree_entry, capture_output=True, check=True,
+        ).stdout.strip()
+        cand = subprocess.run(
+            ["git", "commit-tree", tree.decode("ascii"), "-p", self.base],
+            cwd=self.repo, input=b"add latin1 \xe9 file\n", capture_output=True, check=True,
+        ).stdout.strip().decode("ascii")
+
+        paths = batch._changed_paths(self.base, cand, cwd=self.repo)
+        expected_path = os.fsdecode(b"caf\xe9.txt")
+        self.assertEqual(paths, [expected_path])
+        self.assertTrue(batch._path_allowed(expected_path, [expected_path]))
+        self.assertFalse(batch._path_allowed(expected_path, ["cafe.txt"]))
+
+        pid, err = batch._patch_id(self.base, cand, cwd=self.repo)
+        self.assertTrue(pid, err)
+
+        # _git_text must not raise UnicodeDecodeError on raw non-UTF-8 stdout/stderr.
+        fake_proc = subprocess.CompletedProcess(["git"], 0, b"out \xff\xe9", b"err \xfe\xe9")
+        with mock.patch.object(batch, "_run_git", return_value=fake_proc):
+            res = batch._git_text(["status"], cwd=self.repo)
+        self.assertIn("\ufffd", res.stdout)
+        self.assertIn("\ufffd", res.stderr)
+
+        # End-to-end candidate & land when the host filesystem permits latin-1 filenames.
+        try:
+            probe = self.root / expected_path
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+            fs_supports_raw_bytes = True
+        except OSError:
+            fs_supports_raw_bytes = False
+
+        if fs_supports_raw_bytes:
+            tid = _task_id(43)
+            _git(self.repo, "branch", f"hub/{tid}", cand)
+            checkout = self.root / "checkouts" / tid
+            cand_proc = _run_batch(
+                self.repo,
+                "candidate", "--task", tid, "--base", self.base,
+                "--allow", expected_path, "--checkout", str(checkout),
+                "--hub-data", str(self.hub_data),
+            )
+            self.assertEqual(cand_proc.returncode, 0, cand_proc.stdout + cand_proc.stderr)
+            land_proc = _run_batch(
+                self.repo,
+                "land", "--stage", self.stage, "--commit", cand, "--base", self.base,
+                "--allow", expected_path, "--apply",
+            )
+            self.assertEqual(land_proc.returncode, 0, land_proc.stdout + land_proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

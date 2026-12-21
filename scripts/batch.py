@@ -10,8 +10,10 @@ Standard library only; safe to run from any git repository root.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -21,6 +23,29 @@ from pathlib import Path
 _TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _STAGE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+# Threat model: test code runs in the same Python process as this unittest wrapper,
+# so malicious test code could still locate and forge the result file. This layer
+# only prevents false positives (e.g. testsRun=0) and crude spoofing (e.g. printing
+# fake "Ran N tests / OK" lines to stderr followed by os._exit(0)); final trust
+# rests on code review and controller re-runs.
+_TEST_RUNNER_CODE = """\
+import json, pathlib, sys, unittest
+
+result_file, nonce, pattern = sys.argv[1], sys.argv[2], sys.argv[3]
+suite = unittest.TestLoader().discover(start_dir="tests", pattern=pattern)
+result = unittest.TextTestRunner(stream=sys.stderr).run(suite)
+payload = {
+    "nonce": nonce,
+    "testsRun": result.testsRun,
+    "failures": len(result.failures),
+    "errors": len(result.errors),
+    "skipped": len(result.skipped),
+    "wasSuccessful": result.wasSuccessful(),
+}
+pathlib.Path(result_file).write_text(json.dumps(payload), encoding="utf-8")
+sys.exit(0 if result.wasSuccessful() else 1)
+"""
 
 
 def _run_git(
@@ -37,12 +62,22 @@ def _run_git(
     )
 
 
-def _git_text(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
+def _safe_display(text: str) -> str:
+    return text.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+
+
+def _git_text(
+    args: list[str],
+    *,
+    cwd: Path,
+    errors: str = "replace",
+) -> subprocess.CompletedProcess[str]:
+    proc = _run_git(args, cwd=cwd)
+    return subprocess.CompletedProcess(
+        args=proc.args,
+        returncode=proc.returncode,
+        stdout=proc.stdout.decode("utf-8", errors=errors),
+        stderr=proc.stderr.decode("utf-8", errors="replace"),
     )
 
 
@@ -97,7 +132,7 @@ def _changed_paths(base: str, head: str, *, cwd: Path) -> list[str] | None:
     raw = proc.stdout
     if not raw:
         return []
-    return [p.decode("utf-8", errors="surrogateescape") for p in raw.split(b"\x00") if p]
+    return [os.fsdecode(p) for p in raw.split(b"\x00") if p]
 
 
 def _normalize_allow(entry: str) -> str:
@@ -127,10 +162,11 @@ def _check_no_replace_or_grafts(*, cwd: Path) -> tuple[bool, str]:
     if replace_refs:
         return False, f"found replace refs: {', '.join(replace_refs[:5])}"
 
-    common_proc = _git_text(["rev-parse", "--git-common-dir"], cwd=cwd)
+    common_proc = _run_git(["rev-parse", "--git-common-dir"], cwd=cwd)
     if common_proc.returncode != 0:
-        return False, f"rev-parse --git-common-dir failed: {common_proc.stderr.strip()}"
-    common_dir = (cwd / common_proc.stdout.strip()).resolve()
+        err = common_proc.stderr.decode("utf-8", errors="replace").strip()
+        return False, f"rev-parse --git-common-dir failed: {err}"
+    common_dir = (cwd / os.fsdecode(common_proc.stdout.rstrip(b"\r\n"))).resolve()
     grafts = common_dir / "info" / "grafts"
     if grafts.exists():
         return False, f"grafts file exists: {grafts}"
@@ -167,7 +203,7 @@ def _status_clean(worktree: Path) -> tuple[bool, str]:
 def _print_check(ok: bool, name: str, detail: str = "") -> bool:
     tag = "OK  " if ok else "FAIL"
     suffix = f": {detail}" if detail else ""
-    print(f"{tag} {name}{suffix}")
+    print(_safe_display(f"{tag} {name}{suffix}"))
     return ok
 
 
@@ -380,11 +416,63 @@ def cmd_candidate(args: argparse.Namespace) -> int:
                 print(f"WARN cleanup: {c_err}")
         else:
             cleanup_state = "none"
-        checkout_display = str(checkout_path)
+        checkout_display = _safe_display(str(checkout_path))
         if len(checkout_display.splitlines()) != 1 or not checkout_display.isprintable():
             checkout_display = repr(checkout_display)
         print(f"RESULT candidate C={cand_sha} checkout={checkout_display} cleanup={cleanup_state}")
     return exit_code
+
+
+def _run_unittest_pattern(worktree: Path, pattern: str, test_env: dict[str, str]) -> tuple[bool, str]:
+    with tempfile.TemporaryDirectory(prefix="batch-test-") as result_dir:
+        nonce = secrets.token_hex(16)
+        result_path = Path(result_dir) / f"result-{nonce}.json"
+        proc = subprocess.run(
+            [sys.executable, "-c", _TEST_RUNNER_CODE, str(result_path), nonce, pattern],
+            cwd=worktree,
+            env=test_env,
+            capture_output=True,
+        )
+        stderr_text = proc.stderr.decode("utf-8", errors="replace")
+        stderr_lines = [line for line in stderr_text.splitlines() if line.strip()]
+        ran_matches = list(re.finditer(r"^Ran (\d+) tests? in .*$", stderr_text, re.M))
+        ran_line = ran_matches[-1].group(0) if ran_matches else "Ran ? tests"
+        last_line = stderr_lines[-1] if stderr_lines else ""
+
+        reason = ""
+        payload: dict[str, object] | None = None
+        if not result_path.is_file():
+            reason = "missing result file"
+        else:
+            try:
+                loaded = json.loads(result_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                reason = f"invalid result file ({exc})"
+            else:
+                if not isinstance(loaded, dict):
+                    reason = "result payload not a JSON object"
+                else:
+                    payload = loaded
+
+        if payload is not None:
+            tests_run = payload.get("testsRun")
+            if payload.get("nonce") != nonce:
+                reason = "nonce mismatch"
+            elif type(tests_run) is not int or tests_run <= 0:
+                reason = f"testsRun={tests_run!r}"
+            elif payload.get("wasSuccessful") is not True:
+                reason = (
+                    f"wasSuccessful={payload.get('wasSuccessful')!r} "
+                    f"failures={payload.get('failures')!r} errors={payload.get('errors')!r}"
+                )
+
+        t_ok = proc.returncode == 0 and payload is not None and not reason
+        detail = f"pattern={pattern} exit={proc.returncode} {ran_line}"
+        if reason:
+            detail += f" ({reason})"
+        if last_line:
+            detail += f" | {last_line}"
+        return t_ok, detail
 
 
 def cmd_land(args: argparse.Namespace) -> int:
@@ -537,31 +625,8 @@ def cmd_land(args: argparse.Namespace) -> int:
                 test_env["PYTHONPATH"] = "src"
                 test_env["PYTHONDONTWRITEBYTECODE"] = "1"
                 for pattern in args.test:
-                    proc = subprocess.run(
-                        [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", pattern],
-                        cwd=worktree,
-                        env=test_env,
-                        capture_output=True,
-                        text=True,
-                    )
-                    stderr_text = proc.stderr
-                    stderr_lines = [line for line in stderr_text.splitlines() if line.strip()]
-                    ran_matches = list(re.finditer(r"^Ran (\d+) tests? in .*$", stderr_text, re.M))
-                    last_ran = ran_matches[-1] if ran_matches else None
-                    ran_count = int(last_ran.group(1)) if last_ran else None
-                    ran_line = last_ran.group(0) if last_ran else "Ran ? tests"
-                    last_line = stderr_lines[-1] if stderr_lines else ""
-                    t_ok = (
-                        proc.returncode == 0
-                        and ran_count is not None
-                        and ran_count > 0
-                        and last_line.startswith("OK")
-                    )
-                    all_ok &= _print_check(
-                        t_ok,
-                        "test",
-                        f"pattern={pattern} exit={proc.returncode} {ran_line} | {last_line}",
-                    )
+                    t_ok, t_detail = _run_unittest_pattern(worktree, pattern, test_env)
+                    all_ok &= _print_check(t_ok, "test", t_detail)
 
             clean_after, after_detail = _status_clean(worktree)
             all_ok &= _print_check(clean_after, "status-after-tests", after_detail)
@@ -641,7 +706,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cand.set_defaults(func=cmd_candidate)
 
-    p_land = sub.add_parser("land", help="Verify/cherry-pick a candidate onto stage, run tests, and optionally apply.")
+    p_land = sub.add_parser(
+        "land",
+        help="Verify/cherry-pick a candidate onto stage, run tests, and optionally apply.",
+        description=(
+            "Verify/cherry-pick a candidate onto stage, run unittest via an out-of-checkout "
+            "wrapper writing a nonce-tagged JSON result file, and optionally apply. "
+            "威胁模型：测试代码与运行器同进程，恶意测试仍能伪造结果文件，这一层只防误报与粗糙伪造，"
+            "最终以审核和总控复跑为准。"
+        ),
+    )
     p_land.add_argument("--stage", required=True, help="Stage branch name (must be stage/<name>).")
     p_land.add_argument("--commit", required=True, help="Candidate commit full SHA (C).")
     p_land.add_argument("--base", required=True, help="Original base commit full SHA of C.")

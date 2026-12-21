@@ -1,3 +1,4 @@
+import concurrent.futures
 import json
 import os
 import subprocess
@@ -234,36 +235,88 @@ class WorkItemClient:
         return self.client.call('reconcile_task', self._lease(dict(request_id=request_id, task_id=task_id)))
 
 
+def _apply_wait_snapshot(cursors, status, ident, snapshot):
+    if not isinstance(snapshot, dict):
+        raise HubError('INVALID_RESPONSE', 'wait_for_task 返回格式不正确')
+    if type(snapshot.get('next_seq')) is int:
+        cursors[ident] = snapshot['next_seq']
+    status[ident].update(state=snapshot.get('state'), needs_user=bool(snapshot.get('needs_user')))
+
+
 def wait_for_tasks(client, task_ids, timeout_seconds, clock=time.monotonic):
     """Block until every task is terminal, any task needs the user, or the deadline passes.
 
     For background shells: one process replaces a controller polling
     wait_for_task (10 s per call). Only incremental events are fetched.
-    Returns (outcome, tasks) with outcome 'done' | 'needs_user' | 'timeout'.
+    Multiple tasks are polled concurrently so total wait time does not multiply.
+    Returns (outcome, tasks) with outcome 'done' | 'needs_user' | 'timeout'
+    (priority: needs_user > timeout > done).
     """
     deadline = clock() + timeout_seconds
     cursors = {ident: 0 for ident in task_ids}
     status = {ident: {'task_id': ident, 'state': None, 'needs_user': False} for ident in task_ids}
-    while True:
-        pending = [i for i in task_ids if status[i]['state'] not in TERMINAL]
-        if not pending:
-            return 'done', [status[i] for i in task_ids]
+    if not task_ids:
+        return 'done', []
+    if len(task_ids) == 1:
+        ident = task_ids[0]
+        while status[ident]['state'] not in TERMINAL:
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return 'timeout', [status[ident]]
+            snapshot = client.call('wait_for_task', {'task_id': ident, 'after_seq': cursors[ident],
+                                                     'timeout_seconds': max(0, min(10, remaining))})
+            _apply_wait_snapshot(cursors, status, ident, snapshot)
+            if status[ident]['needs_user']:
+                return 'needs_user', [status[ident]]
+        return 'done', [status[ident]]
+
+    ensure = getattr(client, 'ensure', None)
+    if callable(ensure):
+        ensure()
+
+    def _poll(ident, after_seq, slice_s):
+        return client.call('wait_for_task', {'task_id': ident, 'after_seq': after_seq,
+                                             'timeout_seconds': slice_s})
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(task_ids), 32))
+    active = {}
+    try:
         remaining = deadline - clock()
         if remaining <= 0:
             return 'timeout', [status[i] for i in task_ids]
-        # One task: long waits. Several: short slices so any waiting_for_user surfaces quickly.
-        slice_seconds = 10 if len(pending) == 1 else 2
-        for ident in pending:
-            # Re-check per call so N tasks cannot stretch the deadline by N slices.
+        slice_seconds = max(0, min(2, remaining))
+        for ident in task_ids:
+            fut = executor.submit(_poll, ident, cursors[ident], slice_seconds)
+            active[fut] = ident
+
+        while active:
             remaining = deadline - clock()
             if remaining <= 0:
                 return 'timeout', [status[i] for i in task_ids]
-            snapshot = client.call('wait_for_task', {'task_id': ident, 'after_seq': cursors[ident],
-                                                     'timeout_seconds': max(0, min(slice_seconds, remaining))})
-            if not isinstance(snapshot, dict):
-                raise HubError('INVALID_RESPONSE', 'wait_for_task 返回格式不正确')
-            if type(snapshot.get('next_seq')) is int:
-                cursors[ident] = snapshot['next_seq']
-            status[ident].update(state=snapshot.get('state'), needs_user=bool(snapshot.get('needs_user')))
-            if status[ident]['needs_user']:
+            done, _ = concurrent.futures.wait(
+                active,
+                timeout=remaining,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                return 'timeout', [status[i] for i in task_ids]
+            for fut in done:
+                ident = active.pop(fut)
+                _apply_wait_snapshot(cursors, status, ident, fut.result())
+            if any(status[i]['needs_user'] for i in task_ids):
                 return 'needs_user', [status[i] for i in task_ids]
+            pending = [i for i in task_ids if status[i]['state'] not in TERMINAL]
+            if not pending:
+                return 'done', [status[i] for i in task_ids]
+            remaining = deadline - clock()
+            if remaining <= 0:
+                return 'timeout', [status[i] for i in task_ids]
+            in_flight = set(active.values())
+            slice_seconds = max(0, min(2, remaining))
+            for ident in pending:
+                if ident not in in_flight:
+                    fut = executor.submit(_poll, ident, cursors[ident], slice_seconds)
+                    active[fut] = ident
+        return 'done', [status[i] for i in task_ids]
+    finally:
+        executor.shutdown(wait=False, cancel_futures=True)

@@ -67,7 +67,8 @@ def status(client):
 def main():
     parser = argparse.ArgumentParser(description='Local Agent Hub')
     parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait'])
-    parser.add_argument('tool', nargs='?')
+    parser.add_argument('tool', nargs='*', metavar='TARGET',
+                        help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id（空格或逗号分隔）')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')
     parser.add_argument('--data-dir')
     parser.add_argument('--older-than', type=int, metavar='DAYS', help='prune：只处理最后活动早于 DAYS 天的已结束任务组')
@@ -80,7 +81,7 @@ def main():
     parser.add_argument('--drain', action='store_true',
                         help='stop：先排空（不再派发新任务，等在途任务与验收结束）再退出；超时则保持运行')
     parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
-                        help='wait：最长等待秒数（1–86400）；退出码 0=全部结束，3=需人工介入，2=超时。stop --drain / restart：排空最长等待秒数')
+                        help='wait：最长等待秒数（1–86400）；并发等待一个或多个 task_id；退出码 0=done（全部终态），3=needs_user（任一需人工介入），2=timeout（超时），多任务取最需要关注的状态（needs_user > timeout > done）。stop --drain / restart：排空最长等待秒数')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
     parser.add_argument('--ssh-host', help='已有 SSH 主机别名；调用目标机 Hub')
     parser.add_argument('--remote-python', help='目标机虚拟环境 Python 绝对路径')
@@ -88,11 +89,15 @@ def main():
     parser.add_argument('--remote-platform', choices=['posix', 'darwin', 'linux', 'windows'])
     parser.add_argument('--remote-shell', choices=['posix', 'cmd', 'powershell'])
     args = parser.parse_args()
-    if args.command == 'rpc' and not args.tool:
+    if args.command in {'rpc', 'show', 'clear-quarantine'} and len(args.tool) > 1:
+        parser.error(f'{args.command} 只接受一个目标参数')
+    target = args.tool[0] if args.tool else None
+    wait_ids = list(dict.fromkeys(part for arg in args.tool for part in arg.split(',') if part)) if args.command == 'wait' else []
+    if args.command == 'rpc' and not target:
         parser.error('rpc 需要工具名称')
-    if args.command == 'rpc' and args.tool not in TOOLS:
+    if args.command == 'rpc' and target not in TOOLS:
         parser.error('未知 RPC 工具')
-    if args.command == 'show' and not args.tool:
+    if args.command == 'show' and not target:
         parser.error('show 需要 task_id')
     if args.command == 'prune' and args.older_than is None:
         parser.error('prune 需要 --older-than 天数')
@@ -100,11 +105,11 @@ def main():
         parser.error('--controller/--history/--print-url/--orca 只用于 dashboard')
     if args.orca and (args.history or args.print_url or args.ssh_host):
         parser.error('--orca 不能与 --history/--print-url/--ssh-host 同用')
-    if args.command == 'wait' and not args.tool:
-        parser.error('wait 需要 task_id（多个用逗号分隔）')
+    if args.command == 'wait' and not wait_ids:
+        parser.error('wait 需要至少一个 task_id（空格或逗号分隔）')
     if not 1 <= args.timeout <= 86400:
         parser.error('--timeout 须为 1–86400 秒')
-    if args.command == 'clear-quarantine' and not args.tool:
+    if args.command == 'clear-quarantine' and not target:
         parser.error('clear-quarantine 需要 task_id 或工作区路径')
     if args.command != 'prune' and (args.older_than is not None or args.vacuum):
         parser.error('--older-than/--vacuum 只用于 prune')
@@ -143,7 +148,7 @@ def main():
         root = data_dir()
         store = Store(root / 'tasks.db')
         try:
-            result = clear(store, root, args.tool, args.reason, apply_changes=args.apply)
+            result = clear(store, root, target, args.reason, apply_changes=args.apply)
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
             raise SystemExit(1) from None
@@ -208,10 +213,7 @@ def main():
                 client = Client()
             if args.command == 'wait':
                 from .client import wait_for_tasks
-                ids = [i for i in args.tool.split(',') if i]
-                if not ids:
-                    parser.error('wait 需要 task_id（多个用逗号分隔）')
-                outcome, tasks = wait_for_tasks(client, ids, args.timeout)
+                outcome, tasks = wait_for_tasks(client, wait_ids, args.timeout)
                 print(json.dumps({'outcome': outcome, 'tasks': tasks}, ensure_ascii=False, indent=2))
                 raise SystemExit({'done': 0, 'needs_user': 3, 'timeout': 2}[outcome])
             if args.command == 'dashboard':
@@ -231,8 +233,8 @@ def main():
             result = (open_dashboard(client, label or None, args.history, args.print_url) if args.command == 'dashboard' else
                       client.stop(drain=args.drain, timeout_seconds=args.timeout) if args.command == 'stop' else
                       client.restart(args.timeout) if args.command == 'restart' else
-                      client.call(args.tool, arguments) if args.command == 'rpc' else
-                      client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else status(client))
+                      client.call(target, arguments) if args.command == 'rpc' else
+                      client.call('get_work_item', {'task_id': target}) if args.command == 'show' else status(client))
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
             raise SystemExit(1) from None
