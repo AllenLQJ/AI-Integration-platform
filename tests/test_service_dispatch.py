@@ -163,9 +163,8 @@ class SubmitBaseRefTests(unittest.TestCase):
     def wait(self, ident):
         import time
         for _ in range(250):
-            task = self.service.store.get(ident)
             if self.service.call('get_result', {'task_id': ident})['ready']:
-                return task
+                return self.service.store.get(ident)
             time.sleep(.02)
         self.fail('task did not finish')
 
@@ -223,6 +222,24 @@ class SubmitBaseRefTests(unittest.TestCase):
         arguments['agent'] = 'remote'
         self.assertEqual(self.code(arguments), 'INVALID_ARGUMENT')
         self.assertIsNone(self.service.store.by_request('remote-agent'))
+
+    def test_remote_machine_workspace_executor_rejects_base_ref(self):
+        from hub_fixtures import git
+
+        class RemoteMachinePlugin(Fake):
+            cancel_scope = 'remote_session'
+
+            def permission_policy(self, mode):
+                return {'enforced_by': 'plugin', 'enforced': False, 'workspace': 'remote_machine'}
+
+        self.service.adapters['remote_plugin'] = RemoteMachinePlugin()
+        arguments = self.args('remote-ws-agent', base_ref='stage/b')
+        arguments['agent'] = 'remote_plugin'
+        self.assertEqual(self.code(arguments), 'INVALID_ARGUMENT')
+        self.assertIsNone(self.service.store.by_request('remote-ws-agent'))
+        self.assertEqual(git(self.repo, 'branch', '--list', 'hub/*').strip(), b'')
+        worktrees = self.root / 'data' / 'worktrees'
+        self.assertFalse(worktrees.exists() and any(worktrees.iterdir()))
 
 
 if __name__ == '__main__':

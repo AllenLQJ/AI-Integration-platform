@@ -531,12 +531,17 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if agent not in self.adapters:
             raise HubError('AGENT_UNAVAILABLE', '执行器未配置')
         adapter = self.adapters[agent]
-        # cancel_scope='remote_session' 仅表示模型会话在云端，与工作区位置无关；只有转发到另一台 Hub 的 remote_hub_task 才不在本机建 worktree。
-        if base_ref is not None and getattr(adapter, 'cancel_scope', None) == 'remote_hub_task':
-            raise HubError('INVALID_ARGUMENT', '远程执行器不支持 base_ref；仅本机 edit_worktree 可指定基线')
         if mode == 'continue' or mode not in adapter.capabilities:
             raise HubError('UNSUPPORTED_MODE', '执行器不支持此模式；可提交模式：' +
                            ', '.join(m for m in adapter.capabilities if m != 'continue'))
+        if base_ref is not None:
+            # 仅拒绝不在本机 Hub worktree 执行的执行器（remote_hub_task 或 workspace='remote_machine'）；
+            # cancel_scope='remote_session' 且工作区在本机的执行器（如 Antigravity）允许使用 base_ref。
+            remote_hub = getattr(adapter, 'cancel_scope', None) == 'remote_hub_task'
+            policy = (adapter.permission_policy(mode) if not remote_hub and hasattr(adapter, 'permission_policy')
+                      else None)
+            if remote_hub or (isinstance(policy, dict) and policy.get('workspace') == 'remote_machine'):
+                raise HubError('INVALID_ARGUMENT', '该执行器不在本机 Hub worktree 执行，不支持 base_ref')
         if not Path(cwd).is_dir():
             raise HubError('INVALID_WORKSPACE', '目录不存在')
         reject_cwd_in_hub_workspaces(cwd, self.root)
