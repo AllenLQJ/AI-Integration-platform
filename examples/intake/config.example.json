@@ -43,6 +43,7 @@
   "execution": {
     "dev_agent": "antigravity",
     "review_agent": "codex",
+    "controller_id": "event-intake",
     "timeout_seconds": 1800,
     "hub_data_dir": "~/.agent-hub"
   }

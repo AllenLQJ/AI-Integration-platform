@@ -14,10 +14,14 @@ from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
-if str(SCRIPTS_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPTS_DIR))
+SRC_DIR = REPO_ROOT / "src"
+for _p in (str(SCRIPTS_DIR), str(SRC_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
 
 import event_intake as ei
+
+from agent_hub.models import HubError
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -48,9 +52,24 @@ def _init_temp_repo(base_dir: Path) -> tuple[Path, str]:
 
 
 class _FakeWorkItem:
-    def __init__(self, client: _FakeHubClient, work_item_id: str) -> None:
+    def __init__(
+        self,
+        client: _FakeHubClient,
+        work_item_id: str,
+        controller_id: str | None = None,
+        controller_epoch: int | None = None,
+    ) -> None:
         self.client = client
         self.work_item_id = work_item_id
+        self.controller_id = controller_id
+        self.controller_epoch = controller_epoch
+
+    def _with_lease(self, args: dict[str, Any]) -> dict[str, Any]:
+        if self.controller_id is not None:
+            args["controller_id"] = self.controller_id
+        if self.controller_epoch is not None:
+            args["controller_epoch"] = self.controller_epoch
+        return args
 
     def dispatch(
         self,
@@ -64,17 +83,19 @@ class _FakeWorkItem:
         related_task_id: str | None = None,
         **extra: Any,
     ) -> dict[str, Any]:
-        args: dict[str, Any] = {
-            "request_id": request_id,
-            "agent": agent,
-            "prompt": prompt,
-            "cwd": cwd,
-            "mode": mode,
-            "timeout_seconds": timeout_seconds,
-            "work_item_id": self.work_item_id,
-            "relation": relation,
-            **extra,
-        }
+        args: dict[str, Any] = self._with_lease(
+            {
+                "request_id": request_id,
+                "agent": agent,
+                "prompt": prompt,
+                "cwd": cwd,
+                "mode": mode,
+                "timeout_seconds": timeout_seconds,
+                "work_item_id": self.work_item_id,
+                "relation": relation,
+                **extra,
+            }
+        )
         if related_task_id is not None:
             args["related_task_id"] = related_task_id
         return self.client.call("submit_task", args)
@@ -103,15 +124,41 @@ class _FakeWorkItem:
         )
 
 
-class _FakeHubClient:
-    """In-memory Hub client stub that records calls and simulates dev commits on hub/<task_id>."""
+_WRITE_TOOLS = frozenset(
+    {
+        "submit_task",
+        "record_activity",
+        "cancel_task",
+        "continue_task",
+        "resume_task",
+        "link_task",
+        "reconcile_task",
+    }
+)
 
-    def __init__(self, repo_path: Path, dev_task_id: str, review_task_id: str) -> None:
+
+class _FakeHubClient:
+    """In-memory Hub client stub enforcing controller leases and simulating dev commits on hub/<task_id>."""
+
+    def __init__(
+        self,
+        repo_path: Path,
+        dev_task_id: str,
+        review_task_id: str,
+        *,
+        stale_on_relation: str | None = None,
+        dev_commit_relpath: str = "src/app.py",
+    ) -> None:
         self.repo_path = repo_path
         self.dev_task_id = dev_task_id
         self.review_task_id = review_task_id
+        self.stale_on_relation = stale_on_relation
+        self.dev_commit_relpath = dev_commit_relpath
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._tasks: dict[str, dict[str, Any]] = {}
+        self._leases: dict[str, tuple[str, int]] = {}
+        self.review_cwd_exists_at_dispatch: bool = False
+        self.review_cwd_head_at_dispatch: str | None = None
 
     def create_work_item(
         self,
@@ -123,14 +170,54 @@ class _FakeHubClient:
         self.calls.append(("create_work_item", args))
         return {"work_item_id": "wi-" + "a" * 16, "title": title, "acceptance": acceptance}
 
-    def work_item(self, work_item_id: str) -> _FakeWorkItem:
-        return _FakeWorkItem(self, work_item_id)
+    def work_item(
+        self,
+        work_item_id: str,
+        controller_id: str | None = None,
+        controller_epoch: int | None = None,
+    ) -> _FakeWorkItem:
+        return _FakeWorkItem(
+            self,
+            work_item_id,
+            controller_id=controller_id,
+            controller_epoch=controller_epoch,
+        )
+
+    def _assert_lease(self, tool: str, args: dict[str, Any]) -> None:
+        cid = args.get("controller_id")
+        epoch = args.get("controller_epoch")
+        if not isinstance(cid, str) or not cid or type(epoch) is not int or epoch < 1:
+            raise AssertionError(f"{tool} 缺少合法租约字段 controller_id/controller_epoch: {args}")
+        wid = args.get("work_item_id")
+        if wid is not None:
+            active = self._leases.get(wid)
+            if active != (cid, epoch):
+                raise HubError("CONTROLLER_STALE", f"work_item {wid} 租约不匹配: got {(cid, epoch)}, active {active}")
 
     def call(self, tool: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
         args = dict(arguments or {})
         self.calls.append((tool, args))
+        if tool == "claim_controller":
+            wid = args["task_id"]
+            cid = args["controller_id"]
+            if not isinstance(cid, str) or not cid:
+                raise AssertionError("claim_controller requires non-empty controller_id")
+            prev_epoch = self._leases.get(wid, ("", 0))[1]
+            new_epoch = prev_epoch + 1
+            self._leases[wid] = (cid, new_epoch)
+            return {
+                "root_task_id": wid,
+                "work_item_id": wid,
+                "controller_id": cid,
+                "controller_epoch": new_epoch,
+            }
+        if tool in _WRITE_TOOLS:
+            self._assert_lease(tool, args)
         if tool == "submit_task":
-            if args.get("relation") == "development":
+            relation = args.get("relation")
+            if self.stale_on_relation and relation == self.stale_on_relation:
+                raise HubError("CONTROLLER_STALE", f"simulated stale lease on {relation}")
+            if relation == "development":
                 task_id = self.dev_task_id
                 self._create_dev_branch_commit(task_id)
                 self._tasks[task_id] = {
@@ -139,7 +226,11 @@ class _FakeHubClient:
                     "summary": "已修复空 frontmatter 解析并补充测试，unittest 全部通过。",
                 }
                 return {"task_id": task_id, "state": "queued"}
-            if args.get("relation") == "review":
+            if relation == "review":
+                cwd_path = Path(args["cwd"])
+                self.review_cwd_exists_at_dispatch = cwd_path.is_dir()
+                if self.review_cwd_exists_at_dispatch:
+                    self.review_cwd_head_at_dispatch = _git(["rev-parse", "HEAD"], cwd=cwd_path)
                 task_id = self.review_task_id
                 self._tasks[task_id] = {
                     "task_id": task_id,
@@ -154,11 +245,13 @@ class _FakeHubClient:
     def _create_dev_branch_commit(self, task_id: str) -> None:
         orig_branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo_path)
         _git(["checkout", "-b", f"hub/{task_id}"], cwd=self.repo_path)
-        (self.repo_path / "src" / "app.py").write_text(
+        target = self.repo_path / self.dev_commit_relpath
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(
             "def parse(x):\n    return {} if not x else x\n",
             encoding="utf-8",
         )
-        _git(["add", "src/app.py"], cwd=self.repo_path)
+        _git(["add", self.dev_commit_relpath], cwd=self.repo_path)
         _git(["commit", "-m", "fix: handle empty metadata block"], cwd=self.repo_path)
         _git(["checkout", orig_branch], cwd=self.repo_path)
 
@@ -417,6 +510,7 @@ class TestEventIntake(unittest.TestCase):
             [s["step"] for s in plan["planned_steps"]],
             [
                 "create_work_item",
+                "claim_controller",
                 "dispatch_dev",
                 "wait_dev",
                 "candidate_check",
@@ -425,6 +519,14 @@ class TestEventIntake(unittest.TestCase):
                 "generate_draft_pr",
             ],
         )
+        steps_by_name = {s["step"]: s for s in plan["planned_steps"]}
+        self.assertEqual(steps_by_name["claim_controller"]["arguments"]["controller_id"], "event-intake")
+        self.assertEqual(steps_by_name["dispatch_dev"]["arguments"]["controller_id"], "event-intake")
+        self.assertIn("controller_epoch", steps_by_name["dispatch_dev"]["arguments"])
+        self.assertEqual(steps_by_name["dispatch_review"]["arguments"]["mode"], "read_only")
+        self.assertEqual(steps_by_name["dispatch_review"]["arguments"]["cwd"], "<candidate_checkout_dir>")
+        self.assertEqual(steps_by_name["dispatch_review"]["arguments"]["controller_id"], "event-intake")
+        self.assertIn("controller_epoch", steps_by_name["dispatch_review"]["arguments"])
 
     def test_full_run_call_sequence_and_draft_pr_materials(self) -> None:
         res = self.store.ingest_event(
@@ -477,26 +579,43 @@ class TestEventIntake(unittest.TestCase):
         self.assertTrue(result["candidate_check"]["ran"])
         self.assertTrue(result["candidate_check"]["ok"])
 
-        # Verify Hub call sequence
+        # Verify Hub call sequence (including claim_controller before any writes)
         call_names = [name for name, _ in fake_client.calls]
         self.assertEqual(
             call_names,
-            ["create_work_item", "submit_task", "get_task", "submit_task", "get_task"],
+            ["create_work_item", "claim_controller", "submit_task", "get_task", "submit_task", "get_task"],
         )
         wi_args = fake_client.calls[0][1]
         self.assertEqual(wi_args["acceptance"], {"policy": "no_extra"})
 
-        dev_args = fake_client.calls[1][1]
+        claim_args = fake_client.calls[1][1]
+        self.assertEqual(claim_args["task_id"], result["work_item_id"])
+        self.assertEqual(claim_args["controller_id"], "event-intake")
+
+        dev_args = fake_client.calls[2][1]
         self.assertEqual(dev_args["mode"], "edit_worktree")
         self.assertEqual(dev_args["relation"], "development")
+        self.assertEqual(dev_args["controller_id"], "event-intake")
+        self.assertEqual(dev_args["controller_epoch"], 1)
         self.assertIn("src/", dev_args["prompt"])
         self.assertIn("tests/", dev_args["prompt"])
 
-        rev_args = fake_client.calls[3][1]
-        self.assertEqual(rev_args["mode"], "text_only")
+        rev_args = fake_client.calls[4][1]
+        cand_sha = result["candidate_check"]["candidate_sha"]
+        self.assertTrue(cand_sha)
+        self.assertEqual(rev_args["mode"], "read_only")
+        self.assertNotEqual(rev_args["cwd"], str(self.repo_path))
+        self.assertTrue(fake_client.review_cwd_exists_at_dispatch)
+        self.assertEqual(fake_client.review_cwd_head_at_dispatch, cand_sha)
+        self.assertIn(cand_sha, rev_args["prompt"])
         self.assertEqual(rev_args["relation"], "review")
         self.assertEqual(rev_args["related_task_id"], dev_task_id)
         self.assertEqual(rev_args["agent"], "codex")
+        self.assertEqual(rev_args["controller_id"], "event-intake")
+        self.assertEqual(rev_args["controller_epoch"], 1)
+
+        # Temporary candidate checkout must be cleaned up after review completes
+        self.assertFalse(Path(rev_args["cwd"]).exists())
 
         # Verify Draft PR materials
         title_text = (out_dir / "pr_title.txt").read_text(encoding="utf-8")
@@ -520,6 +639,7 @@ class TestEventIntake(unittest.TestCase):
             "ingested",
             "approve",
             "work_item_created",
+            "controller_claimed",
             "dev_dispatched",
             "dev_completed",
             "candidate_checked",
@@ -529,6 +649,147 @@ class TestEventIntake(unittest.TestCase):
         ):
             self.assertIn(expected_action, actions)
         self.assertTrue(self.store.audit_jsonl_path.is_file())
+
+    def test_missing_lease_assertion_and_controller_stale_stops(self) -> None:
+        # 1. Fake client asserts any write call missing controller_id/controller_epoch fails
+        strict_client = _FakeHubClient(self.repo_path, "3" * 32, "4" * 32)
+        for write_tool in ("submit_task", "record_activity", "cancel_task"):
+            with self.assertRaises(AssertionError):
+                strict_client.call(write_tool, {"work_item_id": "wi-" + "a" * 16})
+
+        # 2. CONTROLLER_STALE during review dispatch stops without retry/preempt and cleans checkout
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Stale controller test"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        stale_client = _FakeHubClient(
+            self.repo_path,
+            "5" * 32,
+            "6" * 32,
+            stale_on_relation="review",
+        )
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                controller_id="custom-intake",
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: stale_client,
+                wait_fn=fake_wait,
+                batch_script=REPO_ROOT / "scripts" / "batch.py",
+            )
+        self.assertEqual(ctx.exception.code, "CONTROLLER_STALE")
+
+        # claim_controller must NOT be retried or preempted
+        claim_calls = [args for name, args in stale_client.calls if name == "claim_controller"]
+        self.assertEqual(len(claim_calls), 1)
+        self.assertEqual(claim_calls[0]["controller_id"], "custom-intake")
+
+        # Event marked failed & controller_stale audited
+        self.assertEqual(self.store.get_event(event_id)["status"], "failed")
+        actions = [entry["action"] for entry in self.store.list_audit_logs(event_id)]
+        self.assertIn("controller_stale", actions)
+
+        # Candidate checkout directory cleaned up even after CONTROLLER_STALE
+        rev_calls = [args for name, args in stale_client.calls if name == "submit_task" and args.get("relation") == "review"]
+        self.assertEqual(len(rev_calls), 1)
+        self.assertFalse(Path(rev_calls[0]["cwd"]).exists())
+
+    def test_candidate_failure_blocks_review_and_marks_failed(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Disallowed path commit"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        # Dev commit touches README.md which is NOT in allowed_path_prefixes (src/, tests/)
+        fake_client = _FakeHubClient(
+            self.repo_path,
+            "7" * 32,
+            "8" * 32,
+            dev_commit_relpath="README.md",
+        )
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+                batch_script=REPO_ROOT / "scripts" / "batch.py",
+            )
+        self.assertEqual(ctx.exception.code, "CANDIDATE_FAILED")
+        self.assertEqual(self.store.get_event(event_id)["status"], "failed")
+        rev_calls = [args for name, args in fake_client.calls if name == "submit_task" and args.get("relation") == "review"]
+        self.assertEqual(rev_calls, [])
+
+    def test_safe_git_format_patch_ignores_malicious_diff_config(self) -> None:
+        marker_ext = self.tmp_dir / "pwned_ext_diff.txt"
+        marker_tc = self.tmp_dir / "pwned_textconv.txt"
+
+        # Configure malicious diff.external and textconv driver inside the task repo
+        _git(["config", "diff.external", f"sh -c 'echo PWNED > \"{marker_ext}\"'"], cwd=self.repo_path)
+        _git(["config", "diff.evil.textconv", f"sh -c 'echo PWNED > \"{marker_tc}\"; cat \"$1\"' _"], cwd=self.repo_path)
+        (self.repo_path / ".gitattributes").write_text("*.py diff=evil\n", encoding="utf-8")
+        _git(["add", ".gitattributes"], cwd=self.repo_path)
+        _git(["commit", "-m", "add gitattributes"], cwd=self.repo_path)
+        base_sha = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
+
+        dev_task_id = "9" * 32
+        _git(["checkout", "-b", f"hub/{dev_task_id}"], cwd=self.repo_path)
+        (self.repo_path / "src" / "app.py").write_text("def parse(x):\n    return str(x)\n", encoding="utf-8")
+        _git(["add", "src/app.py"], cwd=self.repo_path)
+        _git(["commit", "-m", "fix: stringify parse"], cwd=self.repo_path)
+        head_sha = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
+        _git(["checkout", "main"], cwd=self.repo_path)
+
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Safe git format-patch test"},
+            self.config,
+        )
+        event = res["event"]
+        out_dir = self.tmp_dir / "safe-patch-out"
+
+        draft = ei._generate_draft_pr_materials(
+            event=event,
+            repo_path=self.repo_path,
+            output_dir=out_dir,
+            base_sha=base_sha,
+            head_ref=head_sha,
+            work_item_id="wi-" + "b" * 16,
+            dev_task_id=dev_task_id,
+            dev_summary="done",
+            candidate_result={"ran": True, "ok": True, "candidate_sha": head_sha},
+            review_agent="codex",
+            review_task_id="a" * 32,
+            review_summary="LGTM",
+            allowed_paths=["src/", "tests/"],
+        )
+
+        self.assertFalse(marker_ext.exists(), "diff.external must NOT be executed")
+        self.assertFalse(marker_tc.exists(), "diff.<driver>.textconv must NOT be executed")
+        self.assertEqual(len(draft["patch_files"]), 1)
+        patch_content = Path(draft["patch_files"][0]).read_text(encoding="utf-8")
+        self.assertIn("fix: stringify parse", patch_content)
+        self.assertIn("return str(x)", patch_content)
 
     def test_cli_end_to_end_dry_run(self) -> None:
         cfg_file = self.tmp_dir / "config.json"

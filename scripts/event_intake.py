@@ -141,6 +141,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "execution": {
         "dev_agent": "antigravity",
         "review_agent": "codex",
+        "controller_id": "event-intake",
         "timeout_seconds": 1800,
         "hub_data_dir": "~/.agent-hub",
     },
@@ -1118,14 +1119,14 @@ class IntakeStore:
 # ---------------------------------------------------------------------------
 
 
-def _run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", *args],
-        cwd=cwd,
-        check=False,
-        capture_output=True,
-        text=True,
-    )
+def _run_git(args: list[str], *, cwd: Path, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+    from agent_hub.models import HubError
+    from agent_hub.workspaces import run_safe_git
+
+    try:
+        return run_safe_git(cwd, *args, timeout=timeout, check=False)
+    except HubError as exc:
+        raise IntakeError("GIT_ERROR", f"安全 Git 调用失败: {exc}") from exc
 
 
 def _resolve_commit(repo_path: Path, ref: str = "HEAD") -> str:
@@ -1165,6 +1166,7 @@ def build_review_prompt(
     event: dict[str, Any],
     dev_task_id: str,
     base_sha: str,
+    candidate_sha: str,
     allowed_paths: list[str],
     candidate_summary: str,
 ) -> str:
@@ -1175,9 +1177,11 @@ def build_review_prompt(
         f"- 标题: {event['title']}\n"
         f"- 开发任务 ID: {dev_task_id}\n"
         f"- 基线 SHA: {base_sha}\n"
+        f"- 候选提交 SHA: {candidate_sha}\n"
         f"- 允许路径: {paths_text}\n"
         f"- 候选核对摘要: {candidate_summary}\n\n"
-        f"请输出：审核结论（通过/需返工）、发现的问题（按 P0/P1/P2 分级）及剩余风险。\n"
+        f"当前工作目录已固定检出候选提交 {candidate_sha}，请基于该检出目录与 {base_sha}..{candidate_sha} 改动输出："
+        f"审核结论（通过/需返工）、发现的问题（按 P0/P1/P2 分级）及剩余风险。\n"
     )
 
 
@@ -1193,6 +1197,20 @@ def _find_batch_script(repo_path: Path, override: Path | None = None) -> Path | 
     return None
 
 
+def _cleanup_candidate_checkout(
+    repo_path: Path,
+    checkout_dir: Path | None,
+    tmp_parent: Path | None,
+) -> None:
+    if checkout_dir is not None and checkout_dir.exists():
+        try:
+            _run_git(["worktree", "remove", "--force", "--", str(checkout_dir)], cwd=repo_path)
+        except IntakeError:
+            pass
+    if tmp_parent is not None and tmp_parent.exists():
+        shutil.rmtree(tmp_parent, ignore_errors=True)
+
+
 def _run_batch_candidate(
     batch_script: Path,
     repo_path: Path,
@@ -1201,7 +1219,7 @@ def _run_batch_candidate(
     base_sha: str,
     allowed_paths: list[str],
     hub_data_dir: Path,
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Path | None, Path | None]:
     tmp_parent = Path(tempfile.mkdtemp(prefix="intake-cand-")).resolve()
     checkout_dir = tmp_parent / "checkout"
     cmd = [
@@ -1226,20 +1244,36 @@ def _run_batch_candidate(
     if match:
         candidate_sha = match.group(1)
 
-    # Always clean up the temporary detached worktree so the repo stays clean.
-    if checkout_dir.exists():
-        _run_git(["worktree", "remove", "--force", "--", str(checkout_dir)], cwd=repo_path)
-    if tmp_parent.exists():
-        shutil.rmtree(tmp_parent, ignore_errors=True)
+    ok = proc.returncode == 0 and bool(candidate_sha) and checkout_dir.is_dir()
+    if not ok:
+        _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
+        return (
+            {
+                "ran": True,
+                "ok": False,
+                "returncode": proc.returncode,
+                "candidate_sha": candidate_sha,
+                "checkout_dir": None,
+                "stdout": proc.stdout.strip(),
+                "stderr": proc.stderr.strip(),
+            },
+            None,
+            None,
+        )
 
-    return {
-        "ran": True,
-        "ok": proc.returncode == 0,
-        "returncode": proc.returncode,
-        "candidate_sha": candidate_sha,
-        "stdout": proc.stdout.strip(),
-        "stderr": proc.stderr.strip(),
-    }
+    return (
+        {
+            "ran": True,
+            "ok": True,
+            "returncode": proc.returncode,
+            "candidate_sha": candidate_sha,
+            "checkout_dir": str(checkout_dir),
+            "stdout": proc.stdout.strip(),
+            "stderr": proc.stderr.strip(),
+        },
+        checkout_dir,
+        tmp_parent,
+    )
 
 
 def _generate_draft_pr_materials(
@@ -1269,7 +1303,14 @@ def _generate_draft_pr_materials(
     log_proc = _run_git(["log", "--oneline", f"{base_sha}..{head_sha}"], cwd=repo_path)
     stat_proc = _run_git(["diff", "--stat", f"{base_sha}..{head_sha}"], cwd=repo_path)
     patch_proc = _run_git(
-        ["format-patch", "--output-directory", str(patches_dir), f"{base_sha}..{head_sha}"],
+        [
+            "format-patch",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--output-directory",
+            str(patches_dir),
+            f"{base_sha}..{head_sha}",
+        ],
         cwd=repo_path,
     )
     patch_files = sorted(p.name for p in patches_dir.glob("*.patch"))
@@ -1370,6 +1411,10 @@ def _extract_task_summary(task_info: Any) -> str:
     return ""
 
 
+def _is_controller_stale(exc: BaseException) -> bool:
+    return getattr(exc, "code", None) == "CONTROLLER_STALE"
+
+
 def run_event(
     store: IntakeStore,
     config: dict[str, Any],
@@ -1380,6 +1425,7 @@ def run_event(
     output_dir: Path | None = None,
     dev_agent: str | None = None,
     review_agent: str | None = None,
+    controller_id: str | None = None,
     base_ref: str | None = None,
     hub_data_dir: Path | None = None,
     timeout_seconds: int | None = None,
@@ -1431,6 +1477,9 @@ def run_event(
     exec_cfg = config.get("execution", {})
     chosen_dev_agent = dev_agent or str(exec_cfg.get("dev_agent", "antigravity"))
     chosen_review_agent = review_agent or str(exec_cfg.get("review_agent", "codex"))
+    chosen_controller_id = (
+        controller_id if controller_id is not None else str(exec_cfg.get("controller_id", "event-intake"))
+    ).strip() or "event-intake"
     chosen_timeout = int(timeout_seconds if timeout_seconds is not None else exec_cfg.get("timeout_seconds", 1800))
     chosen_hub_data = Path(
         hub_data_dir if hub_data_dir is not None else exec_cfg.get("hub_data_dir", "~/.agent-hub")
@@ -1457,6 +1506,15 @@ def run_event(
             },
         },
         {
+            "step": "claim_controller",
+            "tool": "claim_controller",
+            "arguments": {
+                "request_id": f"intake-claim-{event_id}",
+                "task_id": "<work_item_id>",
+                "controller_id": chosen_controller_id,
+            },
+        },
+        {
             "step": "dispatch_dev",
             "tool": "submit_task",
             "arguments": {
@@ -1465,6 +1523,8 @@ def run_event(
                 "mode": "edit_worktree",
                 "cwd": str(repo_path),
                 "relation": "development",
+                "controller_id": chosen_controller_id,
+                "controller_epoch": "<from claim_controller>",
                 "timeout_seconds": chosen_timeout,
                 "allowed_paths": allowed_paths,
                 "prompt_preview": dev_prompt[:240],
@@ -1478,7 +1538,12 @@ def run_event(
         {
             "step": "candidate_check",
             "script": str(resolved_batch) if resolved_batch else None,
-            "arguments": {"base": base_sha, "allow": allowed_paths, "hub_data": str(chosen_hub_data)},
+            "arguments": {
+                "base": base_sha,
+                "allow": allowed_paths,
+                "checkout": "<temp_candidate_checkout_dir>",
+                "hub_data": str(chosen_hub_data),
+            },
         },
         {
             "step": "dispatch_review",
@@ -1486,9 +1551,11 @@ def run_event(
             "arguments": {
                 "request_id": f"intake-rev-{event_id}",
                 "agent": chosen_review_agent,
-                "mode": "text_only",
-                "cwd": str(repo_path),
+                "mode": "read_only",
+                "cwd": "<candidate_checkout_dir>",
                 "relation": "review",
+                "controller_id": chosen_controller_id,
+                "controller_epoch": "<from claim_controller>",
                 "timeout_seconds": chosen_timeout,
             },
         },
@@ -1513,6 +1580,7 @@ def run_event(
                 "base_sha": base_sha,
                 "dev_agent": chosen_dev_agent,
                 "review_agent": chosen_review_agent,
+                "controller_id": chosen_controller_id,
                 "output_dir": str(chosen_output_dir),
                 "steps": [s["step"] for s in planned_steps],
             },
@@ -1522,6 +1590,7 @@ def run_event(
             "event_id": event_id,
             "repo": str(repo_path),
             "base_sha": base_sha,
+            "controller_id": chosen_controller_id,
             "allowed_paths": allowed_paths,
             "planned_steps": planned_steps,
         }
@@ -1530,6 +1599,36 @@ def run_event(
     factory = client_factory or _default_client_factory
     waiter = wait_fn or _default_wait_fn
     client = factory(chosen_hub_data)
+
+    work_item_id: str | None = None
+    dev_task_id: str | None = None
+    review_task_id: str | None = None
+    lease_controller_id: str = chosen_controller_id
+    lease_controller_epoch: int | None = None
+
+    def _stop_on_controller_stale(stage: str, exc: BaseException) -> None:
+        store.update_run_result(
+            event_id,
+            status="failed",
+            work_item_id=work_item_id,
+            dev_task_id=dev_task_id,
+            review_task_id=review_task_id,
+        )
+        store.record_audit(
+            "controller_stale",
+            event_id=event_id,
+            details={
+                "stage": stage,
+                "work_item_id": work_item_id,
+                "controller_id": lease_controller_id,
+                "controller_epoch": lease_controller_epoch,
+                "error": str(exc),
+            },
+        )
+        raise IntakeError(
+            "CONTROLLER_STALE",
+            f"主控租约已过期（阶段 {stage}），已停止且不重试/不抢占: {exc}",
+        ) from exc
 
     # 1. Create work item (acceptance: no_extra)
     wi_resp = client.create_work_item(
@@ -1543,25 +1642,83 @@ def run_event(
         event_id=event_id,
         details={"work_item_id": work_item_id, "acceptance": {"policy": "no_extra"}},
     )
-    work_item = client.work_item(work_item_id)
 
-    # 2. Dispatch dev task (edit_worktree)
-    dev_resp = work_item.dispatch(
-        request_id=f"intake-dev-{event_id}-{uuid.uuid4().hex[:8]}",
-        agent=chosen_dev_agent,
-        prompt=dev_prompt,
-        cwd=str(repo_path),
-        mode="edit_worktree",
-        timeout_seconds=chosen_timeout,
+    # 2. Claim work-item controller lease
+    try:
+        claim_resp = client.call(
+            "claim_controller",
+            {
+                "request_id": f"intake-claim-{event_id}-{uuid.uuid4().hex[:8]}",
+                "task_id": work_item_id,
+                "controller_id": chosen_controller_id,
+            },
+        )
+    except Exception as exc:
+        if _is_controller_stale(exc):
+            _stop_on_controller_stale("claim_controller", exc)
+        raise
+
+    claimed_id = claim_resp.get("controller_id") if isinstance(claim_resp, dict) else None
+    claimed_epoch = claim_resp.get("controller_epoch") if isinstance(claim_resp, dict) else None
+    if (
+        not isinstance(claimed_id, str)
+        or not claimed_id
+        or type(claimed_epoch) is not int
+        or claimed_epoch < 1
+    ):
+        store.update_run_result(event_id, status="failed", work_item_id=work_item_id)
+        store.record_audit(
+            "run_failed",
+            event_id=event_id,
+            details={"stage": "claim_controller", "response": claim_resp},
+        )
+        raise IntakeError("INVALID_LEASE", f"claim_controller 返回无效租约: {claim_resp!r}")
+
+    lease_controller_id = claimed_id
+    lease_controller_epoch = claimed_epoch
+    store.record_audit(
+        "controller_claimed",
+        event_id=event_id,
+        details={
+            "work_item_id": work_item_id,
+            "controller_id": lease_controller_id,
+            "controller_epoch": lease_controller_epoch,
+        },
     )
+    work_item = client.work_item(
+        work_item_id,
+        controller_id=lease_controller_id,
+        controller_epoch=lease_controller_epoch,
+    )
+
+    # 3. Dispatch dev task (edit_worktree) with controller lease
+    try:
+        dev_resp = work_item.dispatch(
+            request_id=f"intake-dev-{event_id}-{uuid.uuid4().hex[:8]}",
+            agent=chosen_dev_agent,
+            prompt=dev_prompt,
+            cwd=str(repo_path),
+            mode="edit_worktree",
+            timeout_seconds=chosen_timeout,
+        )
+    except Exception as exc:
+        if _is_controller_stale(exc):
+            _stop_on_controller_stale("dispatch_dev", exc)
+        raise
     dev_task_id = dev_resp["task_id"]
     store.record_audit(
         "dev_dispatched",
         event_id=event_id,
-        details={"work_item_id": work_item_id, "dev_task_id": dev_task_id, "agent": chosen_dev_agent},
+        details={
+            "work_item_id": work_item_id,
+            "dev_task_id": dev_task_id,
+            "agent": chosen_dev_agent,
+            "controller_id": lease_controller_id,
+            "controller_epoch": lease_controller_epoch,
+        },
     )
 
-    # 3. Wait for dev task
+    # 4. Wait for dev task
     outcome, statuses = waiter(client, [dev_task_id], chosen_timeout)
     dev_state = statuses[0].get("state") if statuses else None
     dev_info = client.call("get_task", {"task_id": dev_task_id})
@@ -1576,9 +1733,21 @@ def run_event(
         store.record_audit("run_failed", event_id=event_id, details={"stage": "dev", "state": dev_state})
         raise IntakeError("DEV_TASK_FAILED", f"开发任务 {dev_task_id} 未成功完成 (outcome={outcome}, state={dev_state})")
 
-    # 4. Verify candidate via scripts/batch.py candidate (when available)
-    if resolved_batch is not None:
-        candidate_result = _run_batch_candidate(
+    # 5. Verify candidate via scripts/batch.py candidate and create fixed checkout for review
+    checkout_dir: Path | None = None
+    tmp_parent: Path | None = None
+    if resolved_batch is None:
+        candidate_result = {
+            "ran": False,
+            "ok": False,
+            "returncode": None,
+            "candidate_sha": None,
+            "checkout_dir": None,
+            "stdout": "",
+            "stderr": "scripts/batch.py not found",
+        }
+    else:
+        candidate_result, checkout_dir, tmp_parent = _run_batch_candidate(
             resolved_batch,
             repo_path,
             dev_task_id=dev_task_id,
@@ -1586,8 +1755,6 @@ def run_event(
             allowed_paths=allowed_paths,
             hub_data_dir=chosen_hub_data,
         )
-    else:
-        candidate_result = {"ran": False, "ok": True, "candidate_sha": None, "stdout": "", "stderr": ""}
 
     store.record_audit(
         "candidate_checked",
@@ -1598,69 +1765,95 @@ def run_event(
             "candidate_sha": candidate_result.get("candidate_sha"),
         },
     )
-    if candidate_result["ran"] and not candidate_result["ok"]:
+    candidate_sha = candidate_result.get("candidate_sha")
+    if not candidate_result["ok"] or not candidate_sha or checkout_dir is None:
+        _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
         store.update_run_result(event_id, status="failed", work_item_id=work_item_id, dev_task_id=dev_task_id)
-        store.record_audit("run_failed", event_id=event_id, details={"stage": "candidate_check"})
+        store.record_audit(
+            "run_failed",
+            event_id=event_id,
+            details={"stage": "candidate_check", "returncode": candidate_result.get("returncode")},
+        )
+        detail = candidate_result.get("stdout") or candidate_result.get("stderr") or "candidate checkout missing"
         raise IntakeError(
             "CANDIDATE_FAILED",
-            f"batch.py candidate 核对失败 (exit={candidate_result['returncode']}): {candidate_result['stdout']}",
+            f"batch.py candidate 核对失败，未派发审核 (exit={candidate_result.get('returncode')}): {detail}",
         )
 
-    # 5. Dispatch cross-family review task
-    candidate_summary = (
-        f"OK (C={candidate_result['candidate_sha'][:12]})"
-        if candidate_result.get("candidate_sha")
-        else ("skipped (no batch.py)" if not candidate_result["ran"] else "OK")
-    )
-    review_prompt = build_review_prompt(event, dev_task_id, base_sha, allowed_paths, candidate_summary)
-    review_resp = work_item.review(
-        request_id=f"intake-rev-{event_id}-{uuid.uuid4().hex[:8]}",
-        agent=chosen_review_agent,
-        prompt=review_prompt,
-        cwd=str(repo_path),
-        related_task_id=dev_task_id,
-        mode="text_only",
-        timeout_seconds=chosen_timeout,
-    )
-    review_task_id = review_resp["task_id"]
-    store.record_audit(
-        "review_dispatched",
-        event_id=event_id,
-        details={"work_item_id": work_item_id, "review_task_id": review_task_id, "agent": chosen_review_agent},
-    )
-
-    # 6. Wait for review task
-    rev_outcome, rev_statuses = waiter(client, [review_task_id], chosen_timeout)
-    rev_state = rev_statuses[0].get("state") if rev_statuses else None
-    rev_info = client.call("get_task", {"task_id": review_task_id})
-    rev_summary = _extract_task_summary(rev_info)
-    store.record_audit(
-        "review_completed",
-        event_id=event_id,
-        details={"review_task_id": review_task_id, "outcome": rev_outcome, "state": rev_state},
-    )
-    if rev_outcome != "done" or rev_state != "succeeded":
-        store.update_run_result(
-            event_id,
-            status="failed",
-            work_item_id=work_item_id,
-            dev_task_id=dev_task_id,
-            review_task_id=review_task_id,
+    # 6. Dispatch cross-family review task (read_only on candidate checkout) & wait
+    try:
+        candidate_summary = f"OK (C={candidate_sha[:12]})"
+        review_prompt = build_review_prompt(
+            event,
+            dev_task_id,
+            base_sha,
+            candidate_sha,
+            allowed_paths,
+            candidate_summary,
         )
-        store.record_audit("run_failed", event_id=event_id, details={"stage": "review", "state": rev_state})
-        raise IntakeError(
-            "REVIEW_TASK_FAILED",
-            f"审核任务 {review_task_id} 未成功完成 (outcome={rev_outcome}, state={rev_state})",
+        try:
+            review_resp = work_item.review(
+                request_id=f"intake-rev-{event_id}-{uuid.uuid4().hex[:8]}",
+                agent=chosen_review_agent,
+                prompt=review_prompt,
+                cwd=str(checkout_dir),
+                related_task_id=dev_task_id,
+                mode="read_only",
+                timeout_seconds=chosen_timeout,
+            )
+        except Exception as exc:
+            if _is_controller_stale(exc):
+                _stop_on_controller_stale("dispatch_review", exc)
+            raise
+        review_task_id = review_resp["task_id"]
+        store.record_audit(
+            "review_dispatched",
+            event_id=event_id,
+            details={
+                "work_item_id": work_item_id,
+                "review_task_id": review_task_id,
+                "agent": chosen_review_agent,
+                "mode": "read_only",
+                "cwd": str(checkout_dir),
+                "candidate_sha": candidate_sha,
+                "controller_id": lease_controller_id,
+                "controller_epoch": lease_controller_epoch,
+            },
         )
 
-    # 7. Generate Draft PR materials
-    head_ref = candidate_result.get("candidate_sha") or f"refs/heads/hub/{dev_task_id}"
+        # 7. Wait for review task
+        rev_outcome, rev_statuses = waiter(client, [review_task_id], chosen_timeout)
+        rev_state = rev_statuses[0].get("state") if rev_statuses else None
+        rev_info = client.call("get_task", {"task_id": review_task_id})
+        rev_summary = _extract_task_summary(rev_info)
+        store.record_audit(
+            "review_completed",
+            event_id=event_id,
+            details={"review_task_id": review_task_id, "outcome": rev_outcome, "state": rev_state},
+        )
+        if rev_outcome != "done" or rev_state != "succeeded":
+            store.update_run_result(
+                event_id,
+                status="failed",
+                work_item_id=work_item_id,
+                dev_task_id=dev_task_id,
+                review_task_id=review_task_id,
+            )
+            store.record_audit("run_failed", event_id=event_id, details={"stage": "review", "state": rev_state})
+            raise IntakeError(
+                "REVIEW_TASK_FAILED",
+                f"审核任务 {review_task_id} 未成功完成 (outcome={rev_outcome}, state={rev_state})",
+            )
+    finally:
+        _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
+
+    # 8. Generate Draft PR materials
     draft = _generate_draft_pr_materials(
         event=event,
         repo_path=repo_path,
         output_dir=chosen_output_dir,
         base_sha=base_sha,
-        head_ref=head_ref,
+        head_ref=candidate_sha,
         work_item_id=work_item_id,
         dev_task_id=dev_task_id,
         dev_summary=dev_summary,
@@ -1683,6 +1876,8 @@ def run_event(
         "dry_run": False,
         "event_id": event_id,
         "work_item_id": work_item_id,
+        "controller_id": lease_controller_id,
+        "controller_epoch": lease_controller_epoch,
         "dev_task_id": dev_task_id,
         "review_task_id": review_task_id,
         "candidate_check": candidate_result,
@@ -1804,6 +1999,7 @@ def _cmd_run(args: argparse.Namespace, store: IntakeStore, config: dict[str, Any
         output_dir=Path(args.output_dir) if args.output_dir else None,
         dev_agent=args.dev_agent,
         review_agent=args.review_agent,
+        controller_id=args.controller_id,
         base_ref=args.base,
         hub_data_dir=Path(args.hub_data) if args.hub_data else None,
         timeout_seconds=args.timeout,
@@ -1880,6 +2076,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--output-dir", default=None, help="Output directory for Draft PR materials.")
     p_run.add_argument("--dev-agent", default=None, help="Override development executor.")
     p_run.add_argument("--review-agent", default=None, help="Override cross-family review executor.")
+    p_run.add_argument("--controller-id", default=None, help="Override work-item controller_id (default: event-intake).")
     p_run.add_argument("--base", default=None, help="Override base git ref (default: HEAD).")
     p_run.add_argument("--hub-data", default=None, help="Override Hub data directory.")
     p_run.add_argument("--timeout", type=int, default=None, help="Override task timeout in seconds.")

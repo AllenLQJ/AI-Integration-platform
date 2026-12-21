@@ -19,7 +19,7 @@
   - `dedup_window_seconds`：去重窗口期（默认 `3600` 秒）。
   - `rate_limit`：全局（`global`）与按事件源（`per_source`）令牌桶参数（`capacity`、`refill_per_second`）。超限事件进入 `rate_limited` 队列而不丢弃，可通过 `drain-queue` 放行。
   - `classification`：可配置的分类关键字、核心模块列表（命中自动提升优先级）、`severity` 映射与重复次数升级阈值（`escalation_count`）。
-  - `execution`：默认开发执行器（`dev_agent`）、跨家族审核执行器（`review_agent`）、超时时间与 `hub_data_dir`。
+  - `execution`：默认开发执行器（`dev_agent`）、跨家族审核执行器（`review_agent`）、工作项主控标识（`controller_id`，默认 `"event-intake"`）、超时时间与 `hub_data_dir`。
 
 ---
 
@@ -64,10 +64,14 @@ python scripts/event_intake.py --state-dir /tmp/intake-state reject <event_id> -
 python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json \
   run <event_id> --enable
 
-# 6. 实际派发到本机 Hub 并生成 Draft PR 本地材料（需显式 --execute）
+# 6. 实际派发到测试 Hub daemon 并生成 Draft PR 本地材料（需显式 --execute）
+# 注意：真实执行需先启动独立数据目录/端口的测试 daemon 进行验证，避免直接连到生产 ~/.agent-hub：
+#   python -m agent_hub daemon --data-dir /tmp/hub-test-data
 python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json \
-  run <event_id> --enable --execute --output-dir /tmp/draft-pr
+  run <event_id> --enable --execute --hub-data /tmp/hub-test-data --output-dir /tmp/draft-pr
 ```
+
+> **测试验证提醒**：`run` 默认关闭且默认 `--dry-run`。需要真实执行（`--enable --execute`）时，请务必连到独立数据目录与独立监听端口的**测试 daemon**（例如 `python -m agent_hub daemon --data-dir /tmp/hub-test-data`，配合 `--hub-data /tmp/hub-test-data`）进行验证，不要直接指向真实 `~/.agent-hub`。
 
 ---
 
@@ -76,12 +80,12 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
 执行 `run <event_id> --enable --execute` 时按以下顺序编排并全程写入审计日志：
 
 1. 创建 Hub 工作项（`acceptance: {"policy": "no_extra"}`）。
-2. 派发开发任务（`mode="edit_worktree"`，提示词由事件与允许修改路径生成）。
-3. 等待开发任务完成并获取结果摘要。
-4. 若仓库或脚本目录存在 `scripts/batch.py`，调用 `scripts/batch.py candidate` 核对候选分支与路径白名单（核对后自动清理临时检出）。
-5. 派发跨家族审核任务（`mode="text_only"`，`relation="review"`，审核执行器可配置）并等待完成。
-6. 在输出目录生成 Draft PR 本地材料：
+2. 调用 `claim_controller(task_id=<work_item_id>, controller_id=<controller_id>)` 获取工作项主控租约（`controller_id` 与递增整型 `controller_epoch`）。后续所有写调用（`submit_task` 等）均携带该租约字段；若 Hub 返回 `CONTROLLER_STALE`，立即停止并记录审计日志，不重试、不抢占。
+3. 派发开发任务（`mode="edit_worktree"`，携带租约字段，提示词由事件与允许修改路径生成）并等待完成。
+4. 调用 `scripts/batch.py candidate --checkout <dir>` 核对候选分支与路径白名单，并生成固定检出目录；若 `candidate` 失败或缺少候选检出目录，直接标记失败并停止，不派发审核。
+5. 派发跨家族审核任务（`mode="read_only"`，`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段，提示词写明精确候选 SHA）并等待完成；审核结束或异常退出后自动清理临时检出目录。
+6. 在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`，不读取任务可控的 git 配置/hook/diff 驱动）：
    - `pr_title.txt`：PR 标题（含优先级与类型前缀）。
    - `pr_body.md`：包含问题摘要、改动、测试证据、审核结论与风险。
    - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、任务 ID 与核对结果。
-   - `patches/*.patch`：`git format-patch` 生成的本地补丁文件。
+   - `patches/*.patch`：`git format-patch --no-ext-diff --no-textconv` 生成的本地补丁文件。
