@@ -98,7 +98,7 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 node_id: str | None = None, work_item_id: str | None = None,
                 relation: str | None = None, related_task_id: str | None = None,
                 controller: str | None = None, base_ref: str | None = None,
-                controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
+                controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
@@ -238,7 +238,7 @@ def get_result(task_id: str, include_diff: bool = False) -> dict:
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def continue_task(request_id: str, task_id: str, prompt: str, timeout_seconds: int = 1800,
                   acceptance: dict | None = None, controller_id: str | None = None,
-                  controller_epoch: int | None = None) -> dict:
+                  controller_epoch: StrictInt | None = None) -> dict:
     """续接原生会话并创建子任务，保留旧结果和同一工作区；已被续接的验收尝试返回 ATTEMPT_SUPERSEDED。
 
     可选 acceptance 仅作用于新子任务（不追改旧 attempt）；省略则继承父任务验收。
@@ -249,7 +249,7 @@ def continue_task(request_id: str, task_id: str, prompt: str, timeout_seconds: i
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-def cancel_task(task_id: str, reason: str = '用户取消', controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
+def cancel_task(task_id: str, reason: str = '用户取消', controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
     """请求取消；get_result 确认 remote_cancelled。
     Muse 尝试原会话中断；SSH 执行器取消原目标机任务。已发生操作不自动回滚。
     """
@@ -292,7 +292,7 @@ def get_artifact(artifact_id: str, target_host_id: str | None = None, target_nod
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def resume_task(request_id: str, task_id: str, intervention_id: str,
-                controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
+                controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
     """仅在用户明确确认人工验证/登录/审批已处理后调用；恢复原 Muse 任务。
 
     intervention_id 来自 get_task/wait_for_task 的 intervention；同一介入只恢复一次。
@@ -304,7 +304,7 @@ def resume_task(request_id: str, task_id: str, intervention_id: str,
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
-def verify_task(request_id: str, task_id: str, controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
+def verify_task(request_id: str, task_id: str, controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
     """由 Hub 重新检查当前执行尝试；相同请求键只检查一次；非 succeeded 任务返回 INVALID_STATE。"""
     return invoke('verify_task', locals())
 
@@ -334,7 +334,7 @@ def claim_controller(request_id: str, task_id: str, controller_id: str) -> dict:
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def switch_executor(request_id: str, task_id: str, agent: str, mode: str, prompt: str,
-                    controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
+                    controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
     """从当前已终止尝试交接到新执行器，不复用原生 session_id。"""
     return invoke('switch_executor', locals())
 
@@ -347,7 +347,7 @@ def list_nodes() -> dict:
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def record_activity(request_id: str, task_id: str, event_id: str, activity: dict,
-                    controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
+                    controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
     """向任务时间线追加一条活动记录（消息/读文件/命令/测试/变更/系统），不执行命令也不改任务状态。
 
     需要本机管理认证。若工作项已有 controller 租约，必须提供匹配的 controller_id/epoch。
@@ -362,7 +362,7 @@ def record_activity(request_id: str, task_id: str, event_id: str, activity: dict
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 'linked',
               related_task_id: str | None = None, controller_id: str | None = None,
-              controller_epoch: int | None = None) -> dict:
+              controller_epoch: StrictInt | None = None) -> dict:
     """显式将历史任务补关联到工作项：只改分组元数据，不重发、不改执行结果/验收。
 
     需要管理认证与（若有）任务自身及目标工作项的 controller 租约。拒绝跨工作项、未知 task、自环，以及伪造内部 review 字段。
@@ -373,7 +373,7 @@ def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def reconcile_task(request_id: str, task_id: str, controller_id: str | None = None,
-                   controller_epoch: int | None = None) -> dict:
+                   controller_epoch: StrictInt | None = None) -> dict:
     """核对/回收已 accepted 但本地观测中断的远端任务（如 Muse/SSH 的 REMOTE_STATE_UNKNOWN）。
 
     仅使用已持久化 session/baseline/marker 做有界 GET；禁止 POST 新消息/新会话/interrupt/重复派发。

@@ -8,6 +8,7 @@ import threading
 import time
 import uuid
 import weakref
+from contextlib import ExitStack, contextmanager
 from pathlib import Path, PureWindowsPath
 from .models import HubError
 
@@ -177,6 +178,24 @@ class Verification:
     def task_lock(self, task_id):
         with self.lock:
             return self.task_locks.setdefault(task_id, threading.RLock())
+
+    @contextmanager
+    def lease_locks(self, resolve_keys, *, max_attempts=8):
+        """Acquire lease locks in canonical sorted order and re-verify key stability.
+
+        If task membership changes while waiting for a lock (e.g. concurrent link_task),
+        release all held locks and retry up to max_attempts; fail closed if exceeded.
+        """
+        for _ in range(max_attempts):
+            keys = tuple(sorted(set(resolve_keys())))
+            with ExitStack() as stack:
+                for key in keys:
+                    stack.enter_context(self.task_lock(key))
+                actual = tuple(sorted(set(resolve_keys())))
+                if actual == keys:
+                    yield keys
+                    return
+        raise HubError('CONTROLLER_STALE', '工作项归属持续变更，无法稳定获取租约锁，请重试')
 
     def ensure(self, task):
         state = ('awaiting_verification' if task['state'] == 'succeeded' and has_verifiable_acceptance(task)
@@ -776,7 +795,12 @@ class Verification:
                 session_id=t.get('session_id'), workspace=t.get('workspace'), criteria=(t.get('acceptance') or {}).get('criteria', []),
                 **self.fields(t, self.summary_from_row(t, summaries.get(t['id']))),
                 checks=checks[t['id']], artifacts=artifacts[t['id']], events=list(reversed(events[t['id']]))) for t in tasks]
-            wid = self._work_item_id_db(db, task_id, root)
+            chain, cur, seen_chain = [], task_id, set()
+            while cur and cur in indexed and cur not in seen_chain:
+                seen_chain.add(cur)
+                chain.append((cur, indexed[cur]))
+                cur = indexed[cur].get('parent_id')
+            wid = self._work_item_id_db(db, task_id, chain)
             controller_row = (db.execute('SELECT controller_id,epoch FROM work_item_controllers WHERE work_item_id=?', (wid,)).fetchone()
                               if wid else None)
             if not controller_row:
@@ -795,13 +819,14 @@ class Verification:
         return any(c['kind'] == 'sha256' and c.get('expected', '').lower() == digest
                    and c['path'] == path for c in task['acceptance']['criteria'])
 
-    def _root_id_db(self, db, task_id):
+    def _task_chain_db(self, db, task_id):
         row = db.execute('SELECT id, data FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not row:
             raise HubError('TASK_NOT_FOUND', '任务不存在')
-        current_id = row['id']
-        parent_id = json.loads(row['data']).get('parent_id')
-        seen = {current_id}
+        data = json.loads(row['data'])
+        chain = [(row['id'], data)]
+        parent_id = data.get('parent_id')
+        seen = {row['id']}
         while parent_id:
             row = db.execute('SELECT id, data FROM tasks WHERE id=?', (parent_id,)).fetchone()
             if not row:
@@ -810,31 +835,53 @@ class Verification:
             if current_id in seen:
                 raise HubError('INVALID_TASK_GRAPH', '任务祖先缺失或存在循环，请核对历史数据')
             seen.add(current_id)
-            parent_id = json.loads(row['data']).get('parent_id')
-        return current_id
+            data = json.loads(row['data'])
+            chain.append((current_id, data))
+            parent_id = data.get('parent_id')
+        return chain
+
+    def _root_id_db(self, db, task_id):
+        return self._task_chain_db(db, task_id)[-1][0]
 
     def root_id(self, task_id):
         with self.store.connection() as db:
             return self._root_id_db(db, task_id)
 
-    @staticmethod
-    def _work_item_id_db(db, task_id, root=None):
-        row = db.execute('SELECT work_item_id FROM work_item_members WHERE task_id=?', (task_id,)).fetchone()
-        if row:
-            return row['work_item_id']
-        if root and root != task_id:
-            row = db.execute('SELECT work_item_id FROM work_item_members WHERE task_id=?', (root,)).fetchone()
-            if row:
-                return row['work_item_id']
-        return None
+    def _work_item_id_db(self, db, task_id, chain=None):
+        if chain is None:
+            chain = self._task_chain_db(db, task_id)
+        tids = [tid for tid, _ in chain]
+        member_wids = set()
+        for offset in range(0, len(tids), 400):
+            group = tids[offset:offset + 400]
+            marks = ','.join('?' for _ in group)
+            for row in db.execute(f'SELECT work_item_id FROM work_item_members WHERE task_id IN ({marks})', group):
+                if row['work_item_id']:
+                    member_wids.add(row['work_item_id'])
+        data_wids = set()
+        for _, data in chain:
+            raw_wid = data.get('work_item_id')
+            if raw_wid is not None:
+                if not isinstance(raw_wid, str) or not raw_wid:
+                    raise HubError('WORK_ITEM_CONFLICT', '任务数据中的 work_item_id 无效，已拒绝操作')
+                data_wids.add(raw_wid)
+        all_wids = member_wids | data_wids
+        if len(all_wids) > 1:
+            raise HubError('WORK_ITEM_CONFLICT', '任务工作项归属记录不一致（成员表与任务数据/父链冲突），已拒绝操作')
+        return next(iter(all_wids)) if all_wids else None
+
+    def work_item_id_for_task(self, task_id):
+        with self.store.connection() as db:
+            return self._work_item_id_db(db, task_id)
 
     def _resolve_lease_target_db(self, db, target_id, *, allow_work_item=True):
         if allow_work_item:
             wi = db.execute('SELECT id FROM work_items WHERE id=?', (target_id,)).fetchone()
             if wi:
                 return 'work_item', wi['id'], wi['id']
-        root = self._root_id_db(db, target_id)
-        wid = self._work_item_id_db(db, target_id, root)
+        chain = self._task_chain_db(db, target_id)
+        root = chain[-1][0]
+        wid = self._work_item_id_db(db, target_id, chain)
         if wid:
             return 'work_item', wid, root
         return 'root', None, root
@@ -846,11 +893,13 @@ class Verification:
 
     def _max_member_legacy_epoch_db(self, db, work_item_id):
         rows = db.execute('SELECT task_id FROM work_item_members WHERE work_item_id=?', (work_item_id,)).fetchall()
-        if not rows:
+        task_ids = {row['task_id'] for row in rows}
+        for row in db.execute("SELECT id FROM tasks WHERE json_extract(data, '$.work_item_id')=?", (work_item_id,)):
+            task_ids.add(row['id'])
+        if not task_ids:
             return 0
         roots = set()
-        for row in rows:
-            tid = row['task_id']
+        for tid in task_ids:
             roots.add(tid)
             try:
                 roots.add(self._root_id_db(db, tid))
@@ -903,8 +952,9 @@ class Verification:
             self.check_work_item_controller_db(db, work_item_id, controller_id, controller_epoch)
 
     def check_controller_db(self, db, task_id, controller_id=None, controller_epoch=None):
-        root = self._root_id_db(db, task_id)
-        wid = self._work_item_id_db(db, task_id, root)
+        chain = self._task_chain_db(db, task_id)
+        root = chain[-1][0]
+        wid = self._work_item_id_db(db, task_id, chain)
         if wid:
             wi_lease = self._work_item_controller_db(db, wid)
             if wi_lease:

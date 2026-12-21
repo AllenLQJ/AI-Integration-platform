@@ -148,7 +148,7 @@ class WorkItems:
         item = db.execute('SELECT id FROM work_items WHERE id=?', (work_item_id,)).fetchone()
         if not item:
             raise HubError('WORK_ITEM_NOT_FOUND', '工作项不存在')
-        task_row = db.execute('SELECT id FROM tasks WHERE id=?', (task_id,)).fetchone()
+        task_row = db.execute('SELECT id, data FROM tasks WHERE id=?', (task_id,)).fetchone()
         if not task_row:
             raise HubError('TASK_NOT_FOUND', '任务不存在')
         # Existing members: idempotent/conflict before cycle checks (historical rings must not
@@ -162,6 +162,11 @@ class WorkItems:
                 raise HubError('REQUEST_CONFLICT', '任务已关联且 relation/related_task_id 与请求不一致')
             return dict(work_item_id=work_item_id, task_id=task_id, relation=existing['relation'],
                         related_task_id=existing['related_task_id'], already_linked=True)
+        task_data = json.loads(task_row['data']) if task_row['data'] else {}
+        task_wid = task_data.get('work_item_id')
+        if task_wid is not None:
+            if not isinstance(task_wid, str) or not task_wid or task_wid != work_item_id:
+                raise HubError('WORK_ITEM_CONFLICT', '任务数据已记录另一工作项，禁止跨工作项关联')
         if related_task_id is not None:
             if not isinstance(related_task_id, str) or not related_task_id:
                 raise HubError('INVALID_ARGUMENT', 'related_task_id 无效')
@@ -215,11 +220,16 @@ class WorkItems:
 
     def inherit_from_parent(self, parent_task):
         member = self.membership(parent_task['id'])
+        data_wid = parent_task.get('work_item_id')
+        if data_wid is not None and (not isinstance(data_wid, str) or not data_wid):
+            raise HubError('WORK_ITEM_CONFLICT', '任务数据中的 work_item_id 无效，已拒绝操作')
+        if member and data_wid and member['work_item_id'] != data_wid:
+            raise HubError('WORK_ITEM_CONFLICT', '任务工作项归属记录不一致（成员表与任务数据冲突），已拒绝操作')
+        relation = 'continuation' if parent_task.get('resume_session') else 'switch'
         if member:
-            return member['work_item_id'], 'continuation' if parent_task.get('resume_session') else 'switch', parent_task['id']
-        wid = parent_task.get('work_item_id')
-        if isinstance(wid, str) and wid:
-            return wid, 'continuation' if parent_task.get('resume_session') else 'switch', parent_task['id']
+            return member['work_item_id'], relation, parent_task['id']
+        if data_wid:
+            return data_wid, relation, None
         return None, None, None
 
     def acceptance_for_dispatch(self, work_item_id, relation):
