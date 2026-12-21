@@ -500,28 +500,6 @@ def worktree_admin_lock(common_dir):
         yield
 
 
-def _discard_fresh_worktree(cwd, target, branch, baseline, common_dir):
-    """Best effort: drop a worktree and branch prepare just created, only while both are untouched.
-
-    Nothing is forced: the pointers are re-verified, `worktree remove` refuses a worktree holding
-    any change, and the branch is deleted only if it still points at the baseline (compare-and-
-    delete) and its worktree is gone, so nothing written meanwhile is lost. Failures are logged
-    and never replace the caller's error.
-    """
-    try:
-        with worktree_admin_lock(common_dir):
-            verify_worktree_git_pointers(target, expected_commondir=common_dir)
-            removed = run_safe_git(cwd, 'worktree', 'remove', str(target), timeout=60)
-        if removed.returncode:
-            _log.warning('prepare 失败后保留新建工作区 %s：%s', target, removed.stderr.strip()[:200])
-            return
-        deleted = run_safe_git(cwd, 'update-ref', '-d', 'refs/heads/' + branch, baseline, timeout=30)
-        if deleted.returncode:
-            _log.warning('prepare 失败后保留分支 %s：%s', branch, deleted.stderr.strip()[:200])
-    except Exception:  # noqa: BLE001 - cleanup must not replace the original failure
-        _log.warning('prepare 失败后未能清理新建工作区 %s', target, exc_info=True)
-
-
 def snapshot_refs(cwd):
     """Snapshot refs/heads/* and refs/replace/* (including packed-refs) using a hardened git call."""
     output = git(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/replace')
@@ -1053,13 +1031,7 @@ class WorktreeBackend(IsolationBackend):
             git(cwd, 'worktree', 'add', '-b', branch, str(target), baseline)
         actual_gitdir, actual_common = verify_worktree_git_pointers(
             target, expected_commondir=expected_commondir)
-        try:
-            ref_snapshot = snapshot_refs(cwd)
-        except Exception:
-            # Nothing has run in the fresh, verified worktree yet, and no task record will
-            # point at it if prepare fails: remove it and its branch instead of leaving an orphan.
-            _discard_fresh_worktree(cwd, target, branch, baseline, expected_commondir)
-            raise
+        ref_snapshot = snapshot_refs(cwd)
         return {
             'workspace': str(target),
             'baseline': baseline,
