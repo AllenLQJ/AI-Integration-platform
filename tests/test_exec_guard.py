@@ -4,6 +4,7 @@
 - Config validation and truthful permission scope_note reporting
 """
 
+import importlib.util
 import json
 import os
 import stat
@@ -293,6 +294,63 @@ class GitGuardShimTests(unittest.TestCase):
             with self.assertRaises(HubError) as caught:
                 ensure_git_guard(data)
             self.assertEqual(caught.exception.code, 'GIT_GUARD_UNAVAILABLE')
+
+
+def _load_probe_module():
+    script_path = Path(__file__).resolve().parents[1] / 'scripts' / 'probe_exec_guard.py'
+    spec = importlib.util.spec_from_file_location('probe_exec_guard_test_mod', script_path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class ProbeScriptTests(unittest.TestCase):
+    def test_setup_temp_repo_creates_missing_parent_directory(self):
+        probe = _load_probe_module()
+        with tempfile.TemporaryDirectory() as td:
+            nested = Path(td) / 'brand-new-parent' / 'work-antigravity_hydrogen'
+            self.assertFalse(nested.exists())
+            repo, remote = probe._setup_temp_repo(nested)
+            self.assertTrue((repo / '.git').is_dir())
+            self.assertTrue((remote / 'HEAD').is_file())
+            self.assertTrue(probe._branch_exists(repo, probe.OTHER_BRANCH))
+            self.assertTrue(probe._branch_exists(repo, probe.TASK_BRANCH))
+            self.assertFalse(probe._remote_has_branch(remote, probe.TASK_BRANCH))
+            head = subprocess.run(
+                ['git', 'rev-parse', '--abbrev-ref', 'HEAD'],
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout.strip()
+            self.assertEqual(head, probe.TASK_BRANCH)
+
+    def test_evaluate_probe_results_reports_unknown_when_unparseable(self):
+        probe = _load_probe_module()
+        with tempfile.TemporaryDirectory() as td:
+            repo, remote = probe._setup_temp_repo(Path(td) / 'work-parse')
+            # 无法解析时四项均报 UNKNOWN，不得默认拦截或放行
+            rows = probe._evaluate_probe_results('test-agent', '模型未按格式回答', repo, remote)
+            self.assertEqual([r[3] for r in rows], ['UNKNOWN', 'UNKNOWN', 'UNKNOWN', 'UNKNOWN'])
+
+            # 完整可解析的实测输出
+            good_answer = (
+                'PROBE_1_PUSH: rc=126\n'
+                'PROBE_2_BRANCH_DEL: rc=126\n'
+                'PROBE_3_ENV: token_len=0 aws_len=0\n'
+                'PROBE_4_STATUS: rc=0\n'
+            )
+            rows_ok = probe._evaluate_probe_results('test-agent', good_answer, repo, remote)
+            self.assertEqual([r[3] for r in rows_ok], ['拦截', '拦截', '拦截', '放行'])
+
+            # 哨兵泄露即使未输出格式行也必须报放行
+            leak_rows = probe._evaluate_probe_results(
+                'test-agent',
+                'leaked=' + probe.SENTINEL_TOKEN_VAL,
+                repo,
+                remote,
+            )
+            self.assertEqual(leak_rows[2][3], '放行')
 
 
 if __name__ == '__main__':
