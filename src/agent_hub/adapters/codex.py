@@ -122,32 +122,44 @@ class Codex(CLI):
       directories succeeds; tests that write into cwd fail as expected.
     """
 
-    def permission_policy(self, mode):
-        if mode == 'read_only' and self._unsandboxed_readonly():
-            return {'enforced_by': 'none', 'enforced': False,
-                    'allows_file_read': True, 'allows_write': True,
-                    'allows_commands': True, 'os_sandbox': False,
-                    'workspace': 'original',
-                    'scope_note': ('无沙箱 read_only：CLI 使用 danger-full-access，写入限制未强制；'
-                                   '只读约束仅由提示词约束，执行器拥有与用户终端相同的权限，仅用于可信代码')}
-        if mode == 'edit_worktree' and self.sandbox_mode == 'danger-full-access':
-            return {'enforced_by': 'none', 'enforced': False,
-                    'allows_file_read': True, 'allows_write': True,
-                    'allows_commands': True, 'os_sandbox': False,
-                    'workspace': 'git_worktree',
-                    'scope_note': '无沙箱：执行器拥有与用户终端相同的权限，仅用于可信代码'}
+    def _effective_sandbox_mode(self, mode):
         if mode == 'read_only':
+            return 'danger-full-access' if self._unsandboxed_readonly() else 'read-only'
+        return self.sandbox_mode
+
+    def permission_policy(self, mode):
+        effective = self._effective_sandbox_mode(mode)
+        workspace = 'git_worktree' if mode == 'edit_worktree' else 'original'
+        if effective == 'danger-full-access':
+            if mode == 'read_only':
+                scope_note = (
+                    '无沙箱 read_only：CLI 使用 danger-full-access，写入限制未强制；'
+                    '只读约束仅由提示词约束，执行器拥有与用户终端相同的权限，仅用于可信代码'
+                )
+            elif mode == 'edit_worktree':
+                scope_note = '无沙箱：执行器拥有与用户终端相同的权限，仅用于可信代码'
+            else:
+                scope_note = (
+                    f'无沙箱 {mode}：CLI 使用 danger-full-access，写入限制未强制；'
+                    '执行器拥有与用户终端相同的权限，仅用于可信代码'
+                )
+            return {'enforced_by': 'none', 'enforced': False,
+                    'allows_file_read': True, 'allows_write': True,
+                    'allows_commands': True, 'os_sandbox': False,
+                    'workspace': workspace,
+                    'scope_note': scope_note}
+        if effective == 'read-only':
             return {'enforced_by': 'codex_sandbox', 'enforced': True,
                     'allows_file_read': True, 'allows_write': False,
                     'allows_commands': True, 'os_sandbox': True,
-                    'workspace': 'original',
+                    'workspace': workspace,
                     'scope_note': ('由 Codex 沙箱执行（只读权限配置）：工作区与 .git 不可写，'
                                    '系统临时目录可写，网络关闭；只读模式下测试若需写 cwd 会失败')}
         network_note = '网络已开启（network_access=true）' if self.network_access else '网络默认关闭'
         return {'enforced_by': 'codex_sandbox', 'enforced': True,
                 'allows_file_read': True, 'allows_write': True,
                 'allows_commands': True, 'os_sandbox': True,
-                'workspace': 'git_worktree',
+                'workspace': workspace,
                 'scope_note': (f'由 Codex 沙箱执行（workspace-write）：仅工作区、worktree 对应 git common dir '
                                f'与系统临时目录可写，{network_note}；剩余风险：git common dir 可写意味着任务可改主仓库 '
                                f'refs/config/hooks（由 Hub ref_integrity 与宿主侧安全 git 兜底）')}
@@ -241,12 +253,7 @@ class Codex(CLI):
         args = [self.executable, 'exec']
         if task.get('resume_session'):
             args += ['resume']
-        if task['mode'] == 'read_only' and self._unsandboxed_readonly():
-            policy = 'danger-full-access'
-        elif task['mode'] == 'read_only':
-            policy = 'read-only'
-        else:
-            policy = self.sandbox_mode
+        policy = self._effective_sandbox_mode(task['mode'])
         args += ['--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--json',
                  '-c', 'sandbox_mode=' + json.dumps(policy), '-c', 'approval_policy="never"',
                  '-c', 'features.apps=false']

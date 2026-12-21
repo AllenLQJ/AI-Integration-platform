@@ -347,6 +347,60 @@ class CodexSandboxTests(unittest.TestCase):
                     load_adapters(cfg_dir)
                 self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
+    def test_permission_policy_matches_command_across_all_sandbox_and_mode_combinations(self):
+        combos = (
+            ('workspace-write', 'enabled'),
+            ('danger-full-access', 'enabled'),
+            ('danger-full-access', 'disabled'),
+        )
+        modes = ('read_only', 'edit_worktree', 'text_only', 'delegate')
+        with tempfile.TemporaryDirectory() as td:
+            _, wt, _, _ = _make_git_worktree(td)
+            for sandbox_mode, readonly_sandbox in combos:
+                adapter = Codex(
+                    'codex',
+                    sandbox_mode=sandbox_mode,
+                    readonly_sandbox=readonly_sandbox,
+                )
+                for mode in modes:
+                    with self.subTest(
+                        sandbox_mode=sandbox_mode,
+                        readonly_sandbox=readonly_sandbox,
+                        mode=mode,
+                    ):
+                        policy = adapter.permission_policy(mode)
+                        argv = adapter.command({'prompt': 'probe', 'mode': mode, 'workspace': str(wt)})
+                        overrides = _extract_c_overrides(argv)
+                        cli_sandbox = json.loads(overrides['sandbox_mode'])
+
+                        expected_ws = 'git_worktree' if mode == 'edit_worktree' else 'original'
+                        self.assertEqual(policy['workspace'], expected_ws)
+
+                        if cli_sandbox == 'danger-full-access':
+                            self.assertEqual(policy['enforced_by'], 'none')
+                            self.assertFalse(policy['enforced'])
+                            self.assertFalse(policy['os_sandbox'])
+                            self.assertTrue(policy['allows_write'])
+                            self.assertIn('无沙箱', policy['scope_note'])
+                            self.assertNotIn('default_permissions', overrides)
+                            self.assertNotIn('sandbox_workspace_write.writable_roots', overrides)
+                            if mode != 'edit_worktree':
+                                self.assertIn('danger-full-access', policy['scope_note'])
+                        elif cli_sandbox == 'read-only':
+                            self.assertEqual(policy['enforced_by'], 'codex_sandbox')
+                            self.assertTrue(policy['enforced'])
+                            self.assertTrue(policy['os_sandbox'])
+                            self.assertFalse(policy['allows_write'])
+                            self.assertEqual(overrides.get('default_permissions'), '"hub_readonly"')
+                        elif cli_sandbox == 'workspace-write':
+                            self.assertEqual(policy['enforced_by'], 'codex_sandbox')
+                            self.assertTrue(policy['enforced'])
+                            self.assertTrue(policy['os_sandbox'])
+                            self.assertTrue(policy['allows_write'])
+                            self.assertIn('sandbox_workspace_write.writable_roots', overrides)
+                        else:
+                            self.fail(f'Unexpected CLI sandbox_mode: {cli_sandbox!r}')
+
 
 if __name__ == '__main__':
     unittest.main()
