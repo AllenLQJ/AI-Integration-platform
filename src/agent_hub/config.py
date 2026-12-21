@@ -2,11 +2,13 @@ import json
 import re
 import os
 from pathlib import Path
+from .adapters.base import CLI
 from .adapters.codex import Codex
 from .adapters.antigravity import Antigravity
 from .adapters.claude import Claude
 from .adapters.muse import Muse
 from .adapters.remote import Remote
+from .container import parse_container_isolation
 from .git_guard import ensure_git_guard, git_guard_supported
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_WORKSPACE_ISOLATION,
                      WORKSPACE_ISOLATIONS, HubError)
@@ -180,8 +182,11 @@ def _build_claude(name, item, root, git_guard_dir=None):
 
 
 def _build_antigravity(name, item, root, git_guard_dir=None):
+    os_sandbox = item.get('os_sandbox')
+    if os_sandbox is None and _configured_container_isolation(name, item) is not None:
+        os_sandbox = 'off'
     return Antigravity(_executable(item, 'Antigravity'), item.get('env'), item.get('args'),
-                       model=item.get('model'), os_sandbox=item.get('os_sandbox'),
+                       model=item.get('model'), os_sandbox=os_sandbox,
                        env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir)
 
 
@@ -194,6 +199,8 @@ def _build_plugin(name, item, root, git_guard_dir=None):
     from .plugins import load_plugin
     # Type, enum, and unimplemented isolation must fail before plugin create().
     _configured_isolation(name, item)
+    if _configured_container_isolation(name, item) is not None:
+        raise HubError('INVALID_CONFIG', f'执行器 {name} 不支持容器隔离（仅 CLI 执行器支持 isolation.kind=container）')
     return load_plugin(name, item, root)
 
 
@@ -264,6 +271,9 @@ def adapters(root):
         result[name] = builder(name, item, root, git_guard_dir=guard_dir)
     for name, adapter in result.items():
         adapter.isolation = resolve_agent_isolation(name, items[name], adapter)
+        container_cfg = _configured_container_isolation(name, items[name])
+        if container_cfg is not None:
+            adapter.container_isolation = container_cfg
     return result
 
 
@@ -282,20 +292,30 @@ def _adapter_isolation_spec(adapter):
     return default, supported
 
 
+def _configured_container_isolation(name, item):
+    raw = item.get('isolation')
+    if isinstance(raw, dict):
+        return parse_container_isolation(raw, name=name)
+    return None
+
+
 def _configured_isolation(name, item):
     """Return an explicit isolation string, or None when the key is absent.
 
-    Explicit null and any non-string fail closed. Container is rejected here so
-    plugin create() is not reached; adapter supported_isolation is checked in
-    resolve_agent_isolation().
+    Explicit null and any non-string (other than a validated isolation dict) fail
+    closed. Bare string ``"container"`` is rejected here so plugin create() is
+    not reached; adapter supported_isolation is checked in resolve_agent_isolation().
     """
     if 'isolation' not in item:
         return None
     raw = item['isolation']
+    if isinstance(raw, dict):
+        parse_container_isolation(raw, name=name)
+        return None
     if raw == 'clone':
         raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=clone 已移除（2026-12-18，从未启用）；请删除该项或改为 worktree')
     if not isinstance(raw, str) or raw not in WORKSPACE_ISOLATIONS:
-        raise HubError('INVALID_CONFIG', f'agents.{name}.isolation 必须为 worktree 或 container')
+        raise HubError('INVALID_CONFIG', f'agents.{name}.isolation 必须为 worktree 或配置对象')
     if raw == 'container':
         raise HubError('INVALID_CONFIG', f'agents.{name}.isolation=container 尚未实现')
     return raw
@@ -304,6 +324,9 @@ def _configured_isolation(name, item):
 def resolve_agent_isolation(name, item, adapter):
     """Validate agents.<name>.isolation against valid enum values and adapter capabilities."""
     raw = _configured_isolation(name, item)
+    container_cfg = _configured_container_isolation(name, item)
+    if container_cfg is not None and not isinstance(adapter, CLI):
+        raise HubError('INVALID_CONFIG', f'执行器 {name} 不支持容器隔离（仅 CLI 执行器支持 isolation.kind=container）')
     default_isolation, supported_isolation = _adapter_isolation_spec(adapter)
     if not isinstance(default_isolation, str) or default_isolation not in WORKSPACE_ISOLATIONS:
         raise HubError('INVALID_CONFIG', f'执行器 {name} 声明的 default_isolation 无效')

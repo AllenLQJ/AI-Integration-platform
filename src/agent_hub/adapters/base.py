@@ -7,6 +7,15 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
+from ..container import (
+    ContainerConfig,
+    build_docker_command,
+    check_container_runtime,
+    container_permission_policy,
+    diagnose_container,
+    make_container_name,
+    stop_container,
+)
 from ..git_guard import TASK_BRANCH_ENV
 from ..models import HubError
 from ..processes import SpawnError, environment, run_process
@@ -74,16 +83,31 @@ class CLI:
     default_isolation = 'worktree'
     supported_isolation = ('worktree',)
 
-    def __init__(self, executable, env=None, *, env_passthrough=None, git_guard_dir=None):
+    def __init_subclass__(cls, **kwargs):
+        super().__init_subclass__(**kwargs)
+        orig_policy = cls.__dict__.get('permission_policy')
+        if callable(orig_policy):
+            def _wrapped_permission_policy(self, mode, _orig=orig_policy):
+                base = _orig(self, mode)
+                cfg = getattr(self, 'container_isolation', None)
+                if cfg is not None:
+                    return container_permission_policy(cfg, mode, base_policy=base)
+                return base
+            cls.permission_policy = _wrapped_permission_policy
+
+    def __init__(self, executable, env=None, *, env_passthrough=None, git_guard_dir=None, container_isolation=None):
         self._pin = threading.local()
         self.env = env or {}
         self.env_passthrough = tuple(env_passthrough or ())
         self.git_guard_dir = str(git_guard_dir) if git_guard_dir else None
+        if container_isolation is not None and not isinstance(container_isolation, ContainerConfig):
+            raise HubError('INVALID_CONFIG', 'container_isolation 必须为 ContainerConfig 或 None')
+        self.container_isolation = container_isolation
         self.executable = executable
 
     def _process_env(self, task=None):
         env = environment(self.env, passthrough=self.env_passthrough)
-        if self.git_guard_dir and os.name != 'nt':
+        if self.git_guard_dir and os.name != 'nt' and getattr(self, 'container_isolation', None) is None:
             current_path = env.get('PATH', '')
             parts = [p for p in current_path.split(os.pathsep) if p]
             guard = self.git_guard_dir
@@ -128,7 +152,10 @@ class CLI:
         if getattr(self._pin, 'value', None) is not None:
             yield self._pin.value
             return
-        self._pin.value = self.resolve_executable()
+        if getattr(self, 'container_isolation', None) is not None:
+            self._pin.value = self.executable_spec
+        else:
+            self._pin.value = self.resolve_executable()
         try:
             yield self._pin.value
         finally:
@@ -146,7 +173,11 @@ class CLI:
         self.executable_spec = str(value)
 
     def permission_policy(self, mode):
-        return {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None}
+        base = {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None}
+        cfg = getattr(self, 'container_isolation', None)
+        if cfg is not None:
+            return container_permission_policy(cfg, mode, base_policy=base)
+        return base
 
     def version_command(self):
         return [self.executable, '--version']
@@ -156,6 +187,21 @@ class CLI:
             return self._diagnose(resolved)
 
     def _diagnose(self, resolved):
+        cfg = getattr(self, 'container_isolation', None)
+        if cfg is not None:
+            container_diag = diagnose_container(cfg)
+            return {
+                'available': container_diag['available'],
+                'version': None,
+                'platform': os.name,
+                'executable_spec': self.executable_spec,
+                'resolved_executable': self.executable_spec,
+                'authentication': '容器模式：仅按 extra_ro_mounts 挂载认证目录；默认不挂载宿主机家目录',
+                'capabilities': self.capabilities,
+                'isolation': 'container',
+                'container': container_diag,
+                'permissions': {mode: self.permission_policy(mode) for mode in self.capabilities if mode != 'continue'},
+            }
         exists = executable_available(resolved)
         version = None
         if exists:
@@ -181,7 +227,72 @@ class CLI:
     def _run_env(self, task):
         return self._process_env(task)
 
+    def _run_container(self, cfg, task, cancel, event):
+        # Fail closed before launching anything; never fall back to host execution.
+        runtime_bin = check_container_runtime(cfg)
+        session_id = None
+
+        def observed(kind, data):
+            nonlocal session_id
+            if kind == 'session':
+                if data.get('source') != 'cli_init' or session_id is not None:
+                    return
+                session_id = data['session_id']
+            event(kind, data)
+
+        inner_argv = self.command(task)
+        container_env = self._process_env(task)
+        container_name = make_container_name(task.get('id'))
+        argv = build_docker_command(
+            cfg,
+            inner_argv,
+            task,
+            container_env,
+            runtime_bin=runtime_bin,
+            container_name=container_name,
+            explicit_env_keys=self.env.keys(),
+        )
+        host_env = dict(os.environ)
+        try:
+            rc, out, err, logs = run_process(
+                argv,
+                task['workspace'],
+                host_env,
+                cancel,
+                task['deadline'],
+                task['log_dir'],
+                observed,
+                allow_hub_events=False,
+            )
+        except SpawnError as error:
+            raise HubError(
+                'CONTAINER_UNAVAILABLE',
+                f'容器运行时启动失败: {error}',
+                {'runtime': cfg.runtime, 'runtime_bin': runtime_bin, 'image': cfg.image},
+            ) from error.cause
+        except BaseException:
+            stop_container(runtime_bin, container_name)
+            raise
+        if rc:
+            raise HubError('CLI_FAILED', '执行器退出码 ' + str(rc) + ': ' + self.failure_detail(out, err),
+                           {'exit_code': rc, 'artifacts': {'logs': logs}})
+        try:
+            result = self.parse(out)
+        except HubError as error:
+            error.details.update(exit_code=rc, artifacts={'logs': logs})
+            raise
+        result['session_id'] = session_id
+        if 'blocked by policy' in err or 'Failed to write' in err or 'Failed to delete' in err:
+            result['warnings'] = ['执行日志包含工具失败，请检查差异和日志；CLI 回合结束不等于任务目标已完成']
+        if logs.get('stderr_truncated'):
+            result.setdefault('warnings', []).append('stderr 返回内容已截断，完整已采集记录见任务日志')
+        result.update(exit_code=rc, artifacts={'logs': logs})
+        return result
+
     def _run(self, resolved, task, cancel, event):
+        cfg = getattr(self, 'container_isolation', None)
+        if cfg is not None:
+            return self._run_container(cfg, task, cancel, event)
         if not executable_available(resolved):
             raise self.unavailable(resolved, 'not found')
         session_id = None

@@ -64,6 +64,23 @@
       "readonly_sandbox": "enabled",
       "network_access": false
     },
+    "codex_container_example": {
+      "enabled": false,
+      "kind": "codex",
+      "executable": "codex",
+      "reasoning_effort": "medium",
+      "isolation": {
+        "kind": "container",
+        "runtime": "docker",
+        "image": "your-registry/agent-hub-codex:latest",
+        "network": "none",
+        "memory": "4g",
+        "cpus": 2,
+        "extra_ro_mounts": [
+          "/Users/your-name/.codex"
+        ]
+      }
+    },
     "claude": {
       "executable": "claude"
     },
