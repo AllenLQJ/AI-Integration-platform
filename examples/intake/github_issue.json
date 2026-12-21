@@ -1,0 +1,10 @@
+{
+  "source": "github_issue",
+  "repo": "/tmp/demo-repo",
+  "issue_number": 142,
+  "url": "https://example.local/org/demo-repo/issues/142",
+  "title": "Fix crash when parsing empty YAML frontmatter in docs loader",
+  "body": "When a markdown file starts with empty frontmatter (`---\\n---`), `src/demo/loader.py` raises `ValueError: empty metadata block` instead of returning `{}`.\n\nSteps to reproduce:\n1. Call `load_doc('docs/empty.md')`\n2. Observe unhandled ValueError",
+  "labels": ["bug", "area:parser", "severity:high"],
+  "created_at": "2026-12-21T08:15:00Z"
+}

@@ -1,0 +1,87 @@
+# 外部事件驱动的开发闭环（`scripts/event_intake.py`）
+
+本工具提供一套**默认关闭、人工审批、仅限本地仓库**的外部事件接入与闭环脚手架：将模拟或导出的外部事件 JSON 归一化、去重、限流、分类定级，经人工 `approve` 后通过 `agent_hub.client` 编排 Hub 开发与跨家族审核任务，最终在本地输出 Draft PR 所需材料。
+
+> **安全边界**：本工具不连接 GitHub / CI / 告警等真实外部系统，不执行 `git push`，不创建真实 PR，也不发送任何外部网络请求。
+
+---
+
+## 1. 状态目录与配置
+
+- **独立状态目录**：默认 `~/.agent-hub/intake/`，可通过 `--state-dir <dir>` 指定（测试与演练应使用临时目录）。
+  - `intake.db`：SQLite 数据库，保存事件表（`events`）、令牌桶状态（`rate_limit_buckets`）与审计日志（`audit_logs`）。
+  - `audit.jsonl`：同步追加的 JSONL 审计日志。
+  - `drafts/<event_id>/`：默认 Draft PR 本地材料输出目录。
+- **配置文件**：通过 `--config <path>` 指定，或自动读取 `<state-dir>/config.json`（示例见 `examples/intake/config.example.json`）。
+  - `enabled`：默认 `false`；未设为 `true` 且未传 `--enable` 时，`run` 子命令会被拒绝。
+  - `allowed_repos`：允许派发的本地仓库路径白名单（为空时拒绝所有派发）。
+  - `allowed_path_prefixes` / `repo_allowed_paths`：允许执行器修改的路径前缀列表。
+  - `dedup_window_seconds`：去重窗口期（默认 `3600` 秒）。
+  - `rate_limit`：全局（`global`）与按事件源（`per_source`）令牌桶参数（`capacity`、`refill_per_second`）。超限事件进入 `rate_limited` 队列而不丢弃，可通过 `drain-queue` 放行。
+  - `classification`：可配置的分类关键字、核心模块列表（命中自动提升优先级）、`severity` 映射与重复次数升级阈值（`escalation_count`）。
+  - `execution`：默认开发执行器（`dev_agent`）、跨家族审核执行器（`review_agent`）、超时时间与 `hub_data_dir`。
+
+---
+
+## 2. 事件源适配与扩展
+
+内置三类事件源适配器（示例文件见 `examples/intake/`）：
+
+| 事件源 (`source`) | 示例文件 | 说明 |
+|---|---|---|
+| `github_issue` | `examples/intake/github_issue.json` | Issue 标题、正文、标签、编号/URL |
+| `ci_failure` | `examples/intake/ci_failure.json` | Workflow/Job、Run ID、失败测试名、错误日志摘要 |
+| `app_alert` | `examples/intake/app_alert.json` | 服务名、告警名、告警消息、堆栈与严重级别 |
+
+所有事件统一归一化为 8 个标准字段：
+`{source, repo, title, body, labels, severity, occurred_at, raw_ref}`。
+
+**新增事件源**：在 `scripts/event_intake.py` 中使用 `@register_adapter("<name>")` 或调用 `register_source("<name>", parser_fn)` 注册一个解析函数即可，无需修改核心流程。
+
+---
+
+## 3. 常用命令
+
+```bash
+# 1. 导入事件（支持单文件或多文件）
+python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json \
+  ingest examples/intake/github_issue.json examples/intake/ci_failure.json
+
+# 2. 查看事件列表与详情（含分类理由、去重指纹、白名单状态）
+python scripts/event_intake.py --state-dir /tmp/intake-state list
+python scripts/event_intake.py --state-dir /tmp/intake-state show <event_id>
+
+# 3. 限流队列放行（当令牌桶补充后）
+python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json drain-queue
+
+# 4. 人工审批（未 approve 的事件无法派发）
+python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json \
+  approve <event_id> --by alice --note "confirmed"
+# 或拒绝：
+python scripts/event_intake.py --state-dir /tmp/intake-state reject <event_id> --reason "duplicate"
+
+# 5. 运行闭环（默认关闭且默认 --dry-run；仅打印计划的 Hub 调用）
+python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json \
+  run <event_id> --enable
+
+# 6. 实际派发到本机 Hub 并生成 Draft PR 本地材料（需显式 --execute）
+python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intake.json \
+  run <event_id> --enable --execute --output-dir /tmp/draft-pr
+```
+
+---
+
+## 4. 闭环流程与 Draft PR 本地材料
+
+执行 `run <event_id> --enable --execute` 时按以下顺序编排并全程写入审计日志：
+
+1. 创建 Hub 工作项（`acceptance: {"policy": "no_extra"}`）。
+2. 派发开发任务（`mode="edit_worktree"`，提示词由事件与允许修改路径生成）。
+3. 等待开发任务完成并获取结果摘要。
+4. 若仓库或脚本目录存在 `scripts/batch.py`，调用 `scripts/batch.py candidate` 核对候选分支与路径白名单（核对后自动清理临时检出）。
+5. 派发跨家族审核任务（`mode="text_only"`，`relation="review"`，审核执行器可配置）并等待完成。
+6. 在输出目录生成 Draft PR 本地材料：
+   - `pr_title.txt`：PR 标题（含优先级与类型前缀）。
+   - `pr_body.md`：包含问题摘要、改动、测试证据、审核结论与风险。
+   - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、任务 ID 与核对结果。
+   - `patches/*.patch`：`git format-patch` 生成的本地补丁文件。
