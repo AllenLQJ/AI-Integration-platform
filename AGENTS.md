@@ -17,7 +17,8 @@
 - `src/agent_hub/client.py`：本地/SSH RPC 客户端与 CLI 命令分发（`src/agent_hub/__main__.py` 入口）
 - `src/agent_hub/adapters/`：执行器适配器（`codex`、`claude`、`antigravity`、`muse`、`remote`、`command` 等）
 - `src/agent_hub/dashboard.py`、`src/agent_hub/dashboard_http.py`、`src/agent_hub/dashboard_live.py`、`src/agent_hub/dashboard_chains.py`、`src/agent_hub/dashboard_timeline.py`：本机只读看板后端与 HTTP API（静态资源在 `src/agent_hub/dashboard_static/`）
-- `src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/plugins.py`、`src/agent_hub/prune.py`、`src/agent_hub/quarantine.py`：进程生命周期、macOS 沙箱、插件加载白名单、清理与工作区隔离
+- `src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/plugins.py`、`src/agent_hub/prune.py`、`src/agent_hub/quarantine.py`：进程生命周期（含凭据环境变量剔除）、macOS 沙箱、插件加载白名单、清理与工作区隔离
+- `src/agent_hub/git_guard.py`（git PATH shim，尽力而为）、`src/agent_hub/container.py`（可选容器隔离，默认关）、`src/agent_hub/quick_check.py`（编辑任务收尾快检，仅报告）
 
 ## 2. 核心不变量与禁止事项
 
@@ -32,10 +33,14 @@
 ## 3. 常用开发与验证命令
 
 - 相关单元测试：`PYTHONPATH=src python -m unittest discover -s tests -p '<pattern>'`
-- 静态检查：`python -m ruff check src scripts tests`
-- 完整 CI 等价验证：`python scripts/check.py <SHA>`（在仓库外建 detached worktree 核对 SHA，依次执行 `scripts/sync_skills.py --check`、`unittest` 全量、`node --test tests/frontend/*.mjs` 并检查检出干净）
+- 静态检查：`python -m ruff check src scripts tests`（架构约束见 `tests/test_architecture.py`：宿主 git 与动态命令须走白名单/登记）
+- 完整 CI 等价验证：`python scripts/check.py <SHA>`（在仓库外建 detached worktree 核对 SHA，依次执行 `scripts/sync_skills.py --check`、`ruff check`、`unittest` 全量、`node --test tests/frontend/*.mjs` 并检查检出干净）
 - Skill 同步：`python scripts/sync_skills.py`（修改 `skills/` 后必须运行；`python scripts/sync_skills.py --check` 仅校验）
 - 批次推进助手：`python scripts/batch.py`（提供 `candidate` 候选验收与 `land` CAS 快进 `stage` 分支，标准库实现）
+- 代码导航与影响面：`python scripts/codemap.py defs|refs|deps|impact|outline`（`impact --git <BASE>` 给出相关测试命令）
+- 只读度量与复盘：`scripts/route_metrics.py`（路由效果）、`scripts/retro.py`（批次复盘建议）、`scripts/inspect_repo.py`（工程巡检）
+- 默认关闭的工具：`scripts/overnight.py`（前台过夜队列）、`scripts/event_intake.py`（模拟外部事件闭环，见 `docs/event-intake.md` 已知限制）
+- 实测探针（不在 CI）：`scripts/probe_codex_sandbox.py --sandbox-only`、`scripts/probe_exec_guard.py --run`；可选 hook：`scripts/install_hooks.py`
 
 ## 4. 文档入口
 
@@ -43,9 +48,10 @@
 - `docs/architecture/`：核心架构索引（`docs/architecture/README.md`、`docs/architecture/task-state-machine.md`、`docs/architecture/controller-lease.md`、`docs/architecture/batch-flow.md`）
 - `docs/runtime-hardening.md`：运行时环境变量、SQLite 并发、插件白名单、进程/Git 加固
 - `docs/dashboard.md`：本机只读看板使用、Orca 自动打开与实时/任务链视图说明
+- `docs/container-isolation.md`、`docs/overnight.md`、`docs/event-intake.md`、`docs/retro.md`：容器隔离、过夜队列、事件接入与复盘工具
 - `skills/plan-code-review-workflow/`：多模型协作与风险分级流程（含 `skills/plan-code-review-workflow/SKILL.md`、`skills/plan-code-review-workflow/references/batch-mode.md`）
 
 ## 5. 核心模块的审核要求
 
-- **核心模块范围**：`src/agent_hub/store.py`、`src/agent_hub/service.py`、`src/agent_hub/verification.py`、`src/agent_hub/workspaces.py`、`src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py` 及鉴权/权限/沙箱/密钥相关改动。
+- **核心模块范围**：`src/agent_hub/store.py`、`src/agent_hub/service.py`、`src/agent_hub/verification.py`、`src/agent_hub/workspaces.py`、`src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/git_guard.py`、`src/agent_hub/container.py`、`src/agent_hub/quick_check.py` 及鉴权/权限/沙箱/密钥相关改动。
 - **验证与终审**：涉及核心模块的改动，合并前必须完成本机完整全量验证（`scripts/check.py`），并执行跨家族终审（作者非 Claude 时先由 Claude 借用额度审一轮，再由 `codex`（Astra）最终把关；`P0`/`P1` 阻塞合并）。

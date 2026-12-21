@@ -466,6 +466,10 @@ The current task branch is passed via `AGENT_HUB_TASK_BRANCH`.
   any write allowance. Real enforcement boundaries are OS sandboxes (Codex sandbox /
   Antigravity Seatbelt / container isolation) and Hub's post-execution `ref_integrity`
   check.
+- **Known bypasses (Astra final review, 2026-12-21)**: the shim intercepts `git push`
+  (including `--git-dir=... push`), deleting other branches, and `remote set-url`; it does
+  **not** intercept user-defined aliases (`git -c alias.x=push x`), `git send-pack`, or
+  `git fetch`, in addition to absolute-path invocation. Treat it as an accident guard only.
 
 ### 3. Out-of-Workspace Deletion (`rm -rf` — 无法执行前拦截)
 
