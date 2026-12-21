@@ -76,6 +76,7 @@ _ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _STAGE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _CANDIDATE_RESULT_RE = re.compile(r"^RESULT candidate C=(\S+)", re.MULTILINE)
+_CHECKOUT_NONCE_RE = re.compile(r"^[0-9a-f]{8}$")
 
 # Heuristic text check for dangerous git/branch instructions in prompts.
 _DANGEROUS_PROMPT_RE = re.compile(
@@ -518,53 +519,55 @@ class OvernightRunner:
             self.client = Client(self.hub_data)
 
         saved_wid = self._state.get("work_item_id")
-        if isinstance(saved_wid, str) and saved_wid:
+        raw_tasks = self._state.get("tasks")
+        saved_tasks: list[tuple[str, str]] = []
+        if isinstance(raw_tasks, dict):
+            for item_id, rec in raw_tasks.items():
+                if isinstance(rec, dict):
+                    known_tid = rec.get("task_id")
+                    if isinstance(known_tid, str) and known_tid:
+                        saved_tasks.append((str(item_id), known_tid))
+
+        if isinstance(saved_wid, str) and saved_wid and saved_tasks:
             saved_epoch = self._state.get("controller_epoch")
             self.work_item_id = saved_wid
             if type(saved_epoch) is not int:
                 self._mark_controller_stale("missing saved controller_epoch on restart")
             self.controller_epoch = saved_epoch
-            probe_task_id = self._state.get("root_task_id")
-            if not isinstance(probe_task_id, str) or not probe_task_id:
-                probe_task_id = saved_wid
-            # Probe the work item root task itself with saved controller_id/epoch
+            # Verify all previously recorded tasks belong to this work_item_id before probing
+            for item_id, known_tid in saved_tasks:
+                try:
+                    existing = self.client.call("get_task", {"task_id": known_tid})
+                except (HubError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    self._mark_controller_stale(
+                        f"failed to verify recorded task {known_tid}: {exc}",
+                    )
+                if not isinstance(existing, dict) or existing.get("work_item_id") != self.work_item_id:
+                    self._mark_controller_stale(
+                        f"recorded task {known_tid} work_item_id mismatch",
+                        reason="work_item_mismatch",
+                        note=f"状态记录任务 {item_id}({known_tid}) 不属于工作项 {self.work_item_id}；已被在线主控接管/租约无效",
+                    )
+            # Probe lease against a verified real task with saved controller_id/epoch
+            probe_task_id = saved_tasks[0][1]
             try:
                 self._record_activity(probe_task_id, "system", "overnight 恢复核验")
             except _ControllerStaleStop:
                 raise
             except (HubError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 self._mark_controller_stale(f"restart lease probe failed: {exc}")
-            # Verify all previously recorded tasks belong to this work_item_id
-            for item_id, rec in self._state.get("tasks", {}).items():
-                if not isinstance(rec, dict):
-                    continue
-                known_tid = rec.get("task_id")
-                if not isinstance(known_tid, str) or not known_tid:
-                    continue
-                try:
-                    existing = self.client.call("get_task", {"task_id": known_tid})
-                except (HubError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
-                    self._mark_controller_stale(
-                        f"failed to verify recorded task {known_tid}: {exc}",
-                        reason="work_item_mismatch",
-                        note=f"状态记录任务 {item_id}({known_tid}) 核验失败",
-                    )
-                if not isinstance(existing, dict) or existing.get("work_item_id") != self.work_item_id:
-                    self._mark_controller_stale(
-                        f"recorded task {known_tid} work_item_id mismatch",
-                        reason="work_item_mismatch",
-                        note=f"状态记录任务 {item_id}({known_tid}) 不属于工作项 {self.work_item_id}",
-                    )
             return
 
-        wi_req = f"overnight-wi:{self.date_str}"
+        # Fresh run or saved work item without dispatched tasks: create a new work item and claim a fresh lease.
+        run_nonce = uuid.uuid4().hex[:8]
+        wi_req = f"overnight-wi:{self.date_str}:{run_nonce}"
         wi = self.client.call(
             "create_work_item",
             {"request_id": wi_req, "title": f"Overnight {self.date_str}"},
         )
         self.work_item_id = wi["work_item_id"]
         self._state["work_item_id"] = self.work_item_id
-        claim_req = f"overnight-claim:{self.date_str}"
+        claim_req = f"overnight-claim:{self.date_str}:{run_nonce}"
         try:
             lease = self.client.call(
                 "claim_controller",
@@ -580,7 +583,7 @@ class OvernightRunner:
             raise
         self.controller_epoch = lease["controller_epoch"]
         self._state["controller_epoch"] = self.controller_epoch
-        self._state["root_task_id"] = lease.get("root_task_id") or self.work_item_id
+        self._state.pop("root_task_id", None)
         self._save_state()
 
     def _make_entry(self, item: dict, **overrides) -> dict:
@@ -622,7 +625,7 @@ class OvernightRunner:
         return [
             str(p)
             for p in sorted(checkouts_root.iterdir(), key=lambda x: x.name)
-            if p.name == item_id or p.name.startswith(prefix)
+            if p.name.startswith(prefix) and _CHECKOUT_NONCE_RE.fullmatch(p.name[len(prefix) :]) is not None
         ]
 
     def _finalize_task(self, item: dict, entry: dict, task: dict) -> None:
@@ -817,7 +820,28 @@ class OvernightRunner:
                 if item["mode"] == "edit_worktree":
                     submit_args["base_ref"] = item["base_ref"]
 
-                task = self._call_write("submit_task", submit_args)
+                try:
+                    task = self._call_write("submit_task", submit_args)
+                except HubError as exc:
+                    if exc.code == "REQUEST_CONFLICT":
+                        entry["status"] = "needs_manual"
+                        entry["failure_category"] = "needs_manual"
+                        self._skip_remaining(
+                            pending_items,
+                            idx,
+                            f"needs_manual: REQUEST_CONFLICT on {item['id']}",
+                        )
+                        for rec in in_flight:
+                            ent = rec["entry"]
+                            if ent["status"] == "pending":
+                                ent["status"] = "running"
+                            ent["still_running"] = True
+                        self._mark_controller_stale(
+                            str(exc),
+                            reason="needs_manual",
+                            note=f"任务 {item['id']} 提交返回 REQUEST_CONFLICT，可能已在旧工作项提交，需人工核查",
+                        )
+                    raise
                 self.dispatched_count += 1
                 task_id = task["id"]
                 entry["task_id"] = task_id

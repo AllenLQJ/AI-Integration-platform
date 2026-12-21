@@ -62,10 +62,13 @@ class FakeClient:
         self.lease_epoch: int | None = None
         self.initial_controller_id = controller_id
         self.work_item_id = "wi" + "0" * 30
+        self.wi_seq = 0
+        self.wi_requests: dict[str, tuple[dict, dict]] = {}
         self.calls: list[tuple[str, dict]] = []
         self.tasks: dict[str, dict] = {}
         self.results: dict[str, dict] = {}
         self.req_to_task: dict[str, str] = {}
+        self.req_to_params: dict[str, dict] = {}
         self.seq = 0
         self.stale_on_tool: str | None = None
         self.stale_after_calls: int | None = None
@@ -90,13 +93,24 @@ class FakeClient:
             self.stale_after_calls -= 1
 
         if tool == "create_work_item":
-            return {
-                "work_item_id": self.work_item_id,
-                "title": args.get("title", "工作项"),
+            req_id = args["request_id"]
+            wi_sig = {"title": args.get("title", "工作项"), "acceptance": args.get("acceptance")}
+            if req_id in self.wi_requests:
+                prev_sig, prev_resp = self.wi_requests[req_id]
+                if prev_sig != wi_sig:
+                    raise HubError("REQUEST_CONFLICT", "request_id 已用于不同工作项内容")
+                return dict(prev_resp)
+            wid = self.work_item_id if self.wi_seq == 0 else f"wi{self.wi_seq:030x}"
+            self.wi_seq += 1
+            resp = {
+                "work_item_id": wid,
+                "title": wi_sig["title"],
                 "created": 1700000000.0,
                 "updated": 1700000000.0,
-                "acceptance": args.get("acceptance"),
+                "acceptance": wi_sig["acceptance"],
             }
+            self.wi_requests[req_id] = (wi_sig, resp)
+            return dict(resp)
         if tool == "claim_controller":
             self.lease_controller_id = args["controller_id"]
             self.lease_epoch = self.epoch
@@ -127,13 +141,29 @@ class FakeClient:
             if "base_ref" in args and args["base_ref"] is not None and args.get("mode") != "edit_worktree":
                 raise HubError("INVALID_ARGUMENT", "base_ref 仅适用于 edit_worktree 模式")
             req_id = args["request_id"]
+            submit_sig = {
+                k: args.get(k)
+                for k in (
+                    "work_item_id",
+                    "agent",
+                    "prompt",
+                    "cwd",
+                    "mode",
+                    "timeout_seconds",
+                    "base_ref",
+                    "controller",
+                )
+            }
             if req_id in self.req_to_task:
+                if req_id in self.req_to_params and self.req_to_params[req_id] != submit_sig:
+                    raise HubError("REQUEST_CONFLICT", "request_id 已用于不同任务参数")
                 tid = self.req_to_task[req_id]
                 return dict(self.tasks[tid])
             self._check_lease(args)
             self.seq += 1
             tid = f"{self.seq:032x}"
             self.req_to_task[req_id] = tid
+            self.req_to_params[req_id] = submit_sig
             preset = self.next_task_results.get(req_id, {})
             nested_result: dict = {}
             if "result" in preset and isinstance(preset["result"], dict):
@@ -168,6 +198,8 @@ class FakeClient:
             return dict(task)
         if tool == "get_task":
             tid = args["task_id"]
+            if tid not in self.tasks:
+                raise HubError("TASK_NOT_FOUND", "任务不存在")
             task = self.tasks[tid]
             if task["state"] == "cancelling" and tid in self.cancel_stays_cancelling_polls:
                 remaining = self.cancel_stays_cancelling_polls[tid]
@@ -195,6 +227,9 @@ class FakeClient:
                 "contract_version": "1.0",
             }
         if tool == "record_activity":
+            tid = args.get("task_id")
+            if tid not in self.tasks:
+                raise HubError("TASK_NOT_FOUND", "任务不存在")
             self._check_lease(args)
             normalize_activity(args.get("activity"), "", force_provenance="controller_reported")
             return {"ok": True}
@@ -506,7 +541,12 @@ class OvernightRunnerTests(unittest.TestCase):
         client.lease_controller_id = "mini-03"
         client.lease_epoch = 9
         tid = "b" * 32
-        client.tasks[tid] = {"id": tid, "state": "succeeded", "result": {"answer": "done"}}
+        client.tasks[tid] = {
+            "id": tid,
+            "work_item_id": client.work_item_id,
+            "state": "succeeded",
+            "result": {"answer": "done"},
+        }
         self.out.mkdir(parents=True)
         (self.out / "state.json").write_text(
             json.dumps(
@@ -797,12 +837,53 @@ class OvernightRunnerTests(unittest.TestCase):
         self.assertIn("timed out", detail)
         self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 15)
 
-    def test_restart_probes_root_work_item_and_rejects_mismatched_task_work_item_id(self) -> None:
+    def test_fake_client_enforces_task_not_found_and_request_conflict(self) -> None:
+        client = FakeClient(epoch=5)
+        client.lease_controller_id = "overnight"
+        client.lease_epoch = 5
+        # record_activity against nonexistent task_id (including work_item_id) must raise TASK_NOT_FOUND
+        with self.assertRaises(HubError) as ctx_act:
+            client.call(
+                "record_activity",
+                {
+                    "request_id": "act-1",
+                    "task_id": client.work_item_id,
+                    "event_id": "evt-1",
+                    "activity": {"kind": "system", "title": "probe"},
+                    "controller_id": "overnight",
+                    "controller_epoch": 5,
+                },
+            )
+        self.assertEqual(ctx_act.exception.code, "TASK_NOT_FOUND")
+
+        base_submit = {
+            "request_id": "overnight:2026-12-21:t1",
+            "work_item_id": client.work_item_id,
+            "agent": "codex",
+            "prompt": "inspect",
+            "cwd": str(self.repo),
+            "mode": "read_only",
+            "timeout_seconds": 60,
+            "controller": "overnight",
+            "controller_id": "overnight",
+            "controller_epoch": 5,
+        }
+        first = client.call("submit_task", base_submit)
+        # Replaying identical params returns the same task
+        replay = client.call("submit_task", dict(base_submit))
+        self.assertEqual(replay["id"], first["id"])
+        # Reusing request_id with different params (e.g. different work_item_id) raises REQUEST_CONFLICT
+        conflict_submit = dict(base_submit, work_item_id="wi" + "1" * 30)
+        with self.assertRaises(HubError) as ctx_sub:
+            client.call("submit_task", conflict_submit)
+        self.assertEqual(ctx_sub.exception.code, "REQUEST_CONFLICT")
+
+    def test_restart_probes_real_task_and_rejects_mismatched_work_item_id(self) -> None:
+        # Case A: recorded task belongs to a DIFFERENT work item -> stop before record_activity
         client = FakeClient(epoch=7)
         client.lease_controller_id = "overnight"
         client.lease_epoch = 7
         tid = "f" * 32
-        # Recorded task belongs to a DIFFERENT work item
         client.tasks[tid] = {
             "id": tid,
             "work_item_id": "wi" + "9" * 30,
@@ -833,72 +914,41 @@ class OvernightRunnerTests(unittest.TestCase):
             client=client,
         )
         report = runner.run()
-        self.assertNotEqual(report["stopped_reason"], "completed")
+        self.assertEqual(report["stopped_reason"], "work_item_mismatch")
         self.assertEqual([t for t, _ in client.calls if t == "submit_task"], [])
-        act_calls = [args for tool, args in client.calls if tool == "record_activity"]
-        self.assertEqual(len(act_calls), 1)
-        self.assertEqual(act_calls[0]["task_id"], client.work_item_id)
-        self.assertEqual(act_calls[0]["activity"], {"kind": "system", "title": "overnight 恢复核验"})
-        self.assertNotIn(tid, [a["task_id"] for a in act_calls])
+        self.assertEqual([t for t, _ in client.calls if t == "record_activity"], [])
+        md_text = (self.out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("已被在线主控接管/租约无效", md_text)
 
-    def test_restart_without_saved_tasks_probes_root_lease_and_stops_on_stale_or_error(self) -> None:
-        # Case A: empty tasks in state.json, online controller took over lease -> CONTROLLER_STALE
-        client_a = FakeClient(epoch=9)
-        client_a.lease_controller_id = "mini-03"
-        client_a.lease_epoch = 9
-        self.out.mkdir(parents=True)
-        (self.out / "state.json").write_text(
-            json.dumps(
-                {
-                    "date": "2026-12-21",
-                    "work_item_id": client_a.work_item_id,
-                    "controller_epoch": 7,
-                    "tasks": {},
-                }
-            ),
-            encoding="utf-8",
-        )
-        runner_a = overnight.OvernightRunner(
-            queue_items=[_make_item("doc-1", mode="read_only", kind="inspect")],
-            repo_root=self.repo,
-            output_dir=self.out,
-            date_str="2026-12-21",
-            dry_run=False,
-            client=client_a,
-        )
-        rep_a = runner_a.run()
-        self.assertEqual(rep_a["stopped_reason"], "controller_stale")
-        self.assertEqual([t for t, _ in client_a.calls if t == "submit_task"], [])
-        self.assertEqual([t for t, _ in client_a.calls if t == "claim_controller"], [])
-        act_calls_a = [args for tool, args in client_a.calls if tool == "record_activity"]
-        self.assertEqual(len(act_calls_a), 1)
-        self.assertEqual(act_calls_a[0]["task_id"], client_a.work_item_id)
-        self.assertEqual(act_calls_a[0]["activity"], {"kind": "system", "title": "overnight 恢复核验"})
-        md_a = (self.out / "report.md").read_text(encoding="utf-8")
-        self.assertIn("已被在线主控接管/租约无效", md_a)
-
-        # Case B: empty tasks in state.json, probe raises non-stale error -> also stops
-        out_b = self.root / "out_probe_err"
+        # Case B: recorded task matches work_item_id -> probes that real task; error stops with stale note
+        out_b = self.root / "out_probe_real"
         out_b.mkdir(parents=True)
         client_b = FakeClient(epoch=7)
         client_b.lease_controller_id = "overnight"
         client_b.lease_epoch = 7
-        orig_call = client_b.call
+        tid_b = "e" * 32
+        client_b.tasks[tid_b] = {
+            "id": tid_b,
+            "work_item_id": client_b.work_item_id,
+            "state": "succeeded",
+            "result": {"answer": "done"},
+        }
+        orig_call_b = client_b.call
 
-        def fail_probe(tool: str, arguments: dict | None = None) -> dict:
+        def fail_probe_b(tool: str, arguments: dict | None = None) -> dict:
             if tool == "record_activity":
                 client_b.calls.append((tool, dict(arguments or {})))
-                raise HubError("TASK_NOT_FOUND", "root task missing")
-            return orig_call(tool, arguments)
+                raise HubError("INTERNAL_ERROR", "probe failed")
+            return orig_call_b(tool, arguments)
 
-        client_b.call = fail_probe  # type: ignore[method-assign]
+        client_b.call = fail_probe_b  # type: ignore[method-assign]
         (out_b / "state.json").write_text(
             json.dumps(
                 {
                     "date": "2026-12-21",
                     "work_item_id": client_b.work_item_id,
                     "controller_epoch": 7,
-                    "tasks": {},
+                    "tasks": {"doc-1": {"request_id": "overnight:2026-12-21:doc-1", "task_id": tid_b}},
                 }
             ),
             encoding="utf-8",
@@ -914,8 +964,102 @@ class OvernightRunnerTests(unittest.TestCase):
         rep_b = runner_b.run()
         self.assertEqual(rep_b["stopped_reason"], "controller_stale")
         self.assertEqual([t for t, _ in client_b.calls if t == "submit_task"], [])
+        act_calls_b = [args for tool, args in client_b.calls if tool == "record_activity"]
+        self.assertEqual(len(act_calls_b), 1)
+        self.assertEqual(act_calls_b[0]["task_id"], tid_b)
+        self.assertEqual(act_calls_b[0]["activity"], {"kind": "system", "title": "overnight 恢复核验"})
         md_b = (out_b / "report.md").read_text(encoding="utf-8")
         self.assertIn("已被在线主控接管/租约无效", md_b)
+
+    def test_restart_without_saved_tasks_creates_new_work_item_and_handles_request_conflict(self) -> None:
+        # Case A: saved work_item_id with no dispatched tasks -> creates NEW work item and claims new lease
+        client_a = FakeClient(epoch=9)
+        old_wid = "wi" + "a" * 30
+        self.out.mkdir(parents=True)
+        (self.out / "state.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-12-21",
+                    "work_item_id": old_wid,
+                    "controller_epoch": 7,
+                    "tasks": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner_a = overnight.OvernightRunner(
+            queue_items=[_make_item("doc-1", mode="read_only", kind="inspect")],
+            repo_root=self.repo,
+            output_dir=self.out,
+            date_str="2026-12-21",
+            dry_run=False,
+            client=client_a,
+        )
+        rep_a = runner_a.run()
+        self.assertEqual(rep_a["stopped_reason"], "completed")
+        self.assertNotEqual(rep_a["work_item_id"], old_wid)
+        self.assertEqual([t for t, _ in client_a.calls if t == "create_work_item"], ["create_work_item"])
+        self.assertEqual([t for t, _ in client_a.calls if t == "claim_controller"], ["claim_controller"])
+        self.assertEqual([t for t, _ in client_a.calls if t == "record_activity"], [])
+
+        # Case B: prior run crashed after submitting doc-1 to old_wid before saving state.json ->
+        # new work item submit_task hits REQUEST_CONFLICT -> stops with needs_manual, no retry.
+        out_b = self.root / "out_conflict"
+        out_b.mkdir(parents=True)
+        client_b = FakeClient(epoch=10)
+        old_wid_b = "wi" + "b" * 30
+        # Seed Hub with a prior submission of doc-1 under old_wid_b
+        client_b.lease_controller_id = "overnight"
+        client_b.lease_epoch = 7
+        client_b.call(
+            "submit_task",
+            {
+                "request_id": "overnight:2026-12-21:doc-1",
+                "work_item_id": old_wid_b,
+                "agent": "antigravity_hydrogen",
+                "prompt": "Update docs/overnight.md safely.",
+                "cwd": str(self.repo),
+                "mode": "read_only",
+                "timeout_seconds": 300,
+                "controller": "overnight",
+                "controller_id": "overnight",
+                "controller_epoch": 7,
+            },
+        )
+        client_b.calls.clear()
+        (out_b / "state.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-12-21",
+                    "work_item_id": old_wid_b,
+                    "controller_epoch": 7,
+                    "tasks": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner_b = overnight.OvernightRunner(
+            queue_items=[
+                _make_item("doc-1", mode="read_only", kind="inspect"),
+                _make_item("doc-2", mode="read_only", kind="inspect"),
+            ],
+            repo_root=self.repo,
+            output_dir=out_b,
+            date_str="2026-12-21",
+            dry_run=False,
+            client=client_b,
+        )
+        rep_b = runner_b.run()
+        self.assertEqual(rep_b["stopped_reason"], "needs_manual")
+        self.assertNotEqual(rep_b["work_item_id"], old_wid_b)
+        submits_b = [args for tool, args in client_b.calls if tool == "submit_task"]
+        self.assertEqual(len(submits_b), 1)
+        by_id_b = {i["id"]: i for i in rep_b["items"]}
+        self.assertEqual(by_id_b["doc-1"]["status"], "needs_manual")
+        self.assertEqual(by_id_b["doc-1"]["failure_category"], "needs_manual")
+        self.assertEqual(by_id_b["doc-2"]["status"], "skipped")
+        md_b = (out_b / "report.md").read_text(encoding="utf-8")
+        self.assertIn("needs_manual", md_b)
 
     def test_cancelling_task_keeps_concurrency_slot_and_stops_dispatch_after_grace(self) -> None:
         client = FakeClient()
@@ -958,10 +1102,12 @@ class OvernightRunnerTests(unittest.TestCase):
 
     def test_candidate_always_uses_unique_checkout_dir_and_lists_old_dirs(self) -> None:
         client = FakeClient()
-        old_dir_1 = self.out / "checkouts" / "doc-1"
-        old_dir_2 = self.out / "checkouts" / "doc-1-oldnonce"
-        old_dir_1.mkdir(parents=True)
-        old_dir_2.mkdir(parents=True)
+        old_match = self.out / "checkouts" / "doc-1-deadbeef"
+        other_bare = self.out / "checkouts" / "doc-1"
+        other_prefix = self.out / "checkouts" / "doc-10-deadbeef"
+        other_nested = self.out / "checkouts" / "doc-1-sub-deadbeef"
+        for d in (old_match, other_bare, other_prefix, other_nested):
+            d.mkdir(parents=True)
         seen_dirs: list[Path] = []
 
         def fake_candidate(repo_root, task_id, base_ref, allowed_paths, checkout_dir, hub_data, **kwargs):
@@ -980,19 +1126,16 @@ class OvernightRunnerTests(unittest.TestCase):
         report = runner.run()
         self.assertEqual(len(seen_dirs), 1)
         new_dir = seen_dirs[0]
-        self.assertNotEqual(new_dir, old_dir_1)
-        self.assertNotEqual(new_dir, old_dir_2)
+        self.assertNotEqual(new_dir, old_match)
         self.assertTrue(new_dir.name.startswith("doc-1-"))
-        self.assertTrue(old_dir_1.exists())
-        self.assertTrue(old_dir_2.exists())
+        self.assertTrue(old_match.exists())
         item_rep = report["items"][0]
         self.assertEqual(item_rep["candidate_result"], "passed")
-        self.assertEqual(
-            sorted(item_rep.get("previous_checkouts", [])),
-            sorted([str(old_dir_1), str(old_dir_2)]),
-        )
+        self.assertEqual(item_rep.get("previous_checkouts", []), [str(old_match)])
         md_text = (self.out / "report.md").read_text(encoding="utf-8")
-        self.assertIn("doc-1-oldnonce", md_text)
+        self.assertIn("doc-1-deadbeef", md_text)
+        self.assertNotIn("doc-10-deadbeef", md_text)
+        self.assertNotIn("doc-1-sub-deadbeef", md_text)
 
     def test_candidate_timeout_respects_deadline_and_skips_when_expired(self) -> None:
         # Case A: 4s left before --until -> timeout_seconds <= 4.0 (not 10.0 or 300.0)
