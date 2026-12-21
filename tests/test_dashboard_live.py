@@ -79,9 +79,9 @@ class LiveEndpointTests(unittest.TestCase):
             alert = data['attention'][0]
             self.assertEqual((alert['attention'], alert['verdict'], alert['blocking_findings']), ('审核未通过', 'REVISION_REQUIRED', 2))
             self.assertEqual(alert['related_task_id'], dev['id'])
-            self.assertEqual([c['id'] for c in data['recent']], [dev['id']])
-            self.assertEqual(data['recent'][0]['title'], 'first task line')
-            self.assertEqual(data['recent'][0]['answer_head'], 'first task line')
+            self.assertEqual([c['id'] for c in data['recent']], [review['id'], dev['id']])
+            self.assertEqual(data['recent'][1]['title'], 'first task line')
+            self.assertEqual(data['recent'][1]['answer_head'], 'first task line')
             self.assertEqual([c['id'] for c in data['queued']], [queued['id']])
             self.assertEqual(data['queued'][0]['queue_reason'], 'fake 并发已满（1/1）')
             self.assertEqual(data['capacity']['global'], {'limit': 10, 'used': 1, 'queued': 1})
@@ -151,6 +151,78 @@ class LiveEndpointTests(unittest.TestCase):
         self.assertEqual((stats['files'], stats['new_files'], stats['insertions'], stats['deletions'], stats['commits']),
                          (2, 1, 1, 0, 0))
         self.assertEqual(sorted(stats['file_names']), ['a.txt', 'new.txt'])
+
+    def _make_task(self, request_id, controller='mini-03', **initial):
+        spec = dict(agent='fake', prompt=request_id, cwd=str(self.root), mode='read_only', timeout_seconds=10)
+        return self.service.store.create(request_id, spec, initial=dict(controller=controller, **initial))
+
+    def test_handled_failed_review_moves_out_of_attention_but_stays_in_recent(self):
+        dev = self._make_task('dev-1')
+        self.service.store.finish(dev['id'], 'succeeded', {'answer': 'done'})
+        review = self._make_task('rev-1', work_relation='review', work_related_task_id=dev['id'])
+        self.service.store.finish(review['id'], 'succeeded', {'answer': 'FAIL\n- P1 bug'})
+        time.sleep(0.005)
+        rework = self._make_task('rework-1', parent_id=dev['id'])
+        self.service.store.finish(rework['id'], 'succeeded', {'answer': 'fixed'})
+
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual(data['attention'], [])
+        self.assertEqual([c['id'] for c in data['recent']], [rework['id'], review['id'], dev['id']])
+
+    def test_unhandled_failed_review_appears_in_both_attention_and_recent(self):
+        dev = self._make_task('dev-2')
+        self.service.store.finish(dev['id'], 'succeeded', {'answer': 'done'})
+        review = self._make_task('rev-2', work_relation='review', work_related_task_id=dev['id'])
+        self.service.store.finish(review['id'], 'succeeded', {'answer': 'FAIL\n- P1 bug'})
+
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual([c['id'] for c in data['attention']], [review['id']])
+        self.assertEqual([c['id'] for c in data['recent']], [review['id'], dev['id']])
+
+    def test_parallel_task_created_before_review_updated_keeps_review_in_attention(self):
+        dev = self._make_task('dev-3')
+        self.service.store.finish(dev['id'], 'succeeded', {'answer': 'done'})
+        review = self._make_task('rev-3', work_relation='review', work_related_task_id=dev['id'])
+        parallel = self._make_task('parallel-3', parent_id=dev['id'])
+        time.sleep(0.005)
+        self.service.store.finish(review['id'], 'succeeded', {'answer': 'FAIL\n- P1 bug'})
+        self.service.store.finish(parallel['id'], 'succeeded', {'answer': 'parallel done'})
+
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual([c['id'] for c in data['attention']], [review['id']])
+
+    def test_attention_overflow_still_appears_in_recent(self):
+        import agent_hub.dashboard_live as live
+        tasks = []
+        for i in range(4):
+            t = self._make_task('fail-%d' % i)
+            self.service.store.finish(t['id'], 'failed', {'error': 'boom'})
+            tasks.append(t)
+            time.sleep(0.002)
+        orig_att, orig_rec = live.ATTENTION_LIMIT, live.RECENT_LIMIT
+        live.ATTENTION_LIMIT, live.RECENT_LIMIT = 2, 10
+        try:
+            _, data = self.live('?controller=mini-03')
+        finally:
+            live.ATTENTION_LIMIT, live.RECENT_LIMIT = orig_att, orig_rec
+        self.assertEqual(len(data['attention']), 2)
+        self.assertEqual([c['id'] for c in data['recent']], [t['id'] for t in reversed(tasks)])
+
+    def test_review_answer_head_skips_preamble_to_line_after_verdict(self):
+        codex_review = self._make_task('rev-codex', work_relation='review')
+        self.service.store.finish(codex_review['id'], 'succeeded', {'answer': '我会先核对 HEAD\nFAIL\n- P1 xxx'})
+        verdict_only = self._make_task('rev-only', work_relation='review')
+        self.service.store.finish(verdict_only['id'], 'succeeded', {'answer': '开场白\nPASS\n\n'})
+        normal_task = self._make_task('dev-normal')
+        self.service.store.finish(normal_task['id'], 'succeeded', {'answer': 'first line\nFAIL\n- P1 xxx'})
+
+        _, data = self.live('?controller=mini-03')
+        by_id = {c['id']: c for c in data['recent']}
+        self.assertEqual(by_id[codex_review['id']]['verdict'], 'FAIL')
+        self.assertEqual(by_id[codex_review['id']]['answer_head'], 'P1 xxx')
+        self.assertEqual(by_id[verdict_only['id']]['verdict'], 'PASS')
+        self.assertEqual(by_id[verdict_only['id']]['answer_head'], 'PASS')
+        self.assertEqual(by_id[normal_task['id']]['answer_head'], 'first line')
 
 if __name__ == '__main__':
     unittest.main()

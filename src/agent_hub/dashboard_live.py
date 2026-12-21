@@ -195,13 +195,19 @@ class LiveView:
         outcome = {}
         answer = result.get('answer') if isinstance(result.get('answer'), str) else ''
         head = next((line.strip(' #*>-') for line in answer.splitlines() if line.strip(' #*>-')), '')
-        if head:
-            outcome['answer_head'] = _clip(head, 200)
         if task.get('work_relation') == 'review' and answer:
             match = _VERDICT.search(answer[:600])
             if match:
                 outcome['verdict'] = match.group(1)
+                line_start = answer.rfind('\n', 0, match.start()) + 1
+                line_end = answer.find('\n', match.end())
+                after = answer[line_end + 1:].splitlines() if line_end != -1 else ()
+                verdict_line = answer[line_start:] if line_end == -1 else answer[line_start:line_end]
+                head = (next((line.strip(' #*>-') for line in after if line.strip(' #*>-')), '')
+                        or verdict_line.strip(' #*>-'))
             outcome['blocking_findings'] = len(_PRIORITY.findall(answer))
+        if head:
+            outcome['answer_head'] = _clip(head, 200)
         if isinstance(result.get('error'), str):
             outcome['error'] = _clip(result['error'], 300)
         if isinstance(result.get('error_code'), str):
@@ -251,6 +257,17 @@ class LiveView:
             pass
         return '等待调度'
 
+    @staticmethod
+    def _is_handled(task, followups):
+        updated = task['updated']
+        for ref in (task.get('id'), task.get('work_related_task_id'), task.get('parent_id')):
+            if not ref:
+                continue
+            for created, uid in followups.get(ref, ()):
+                if uid != task['id'] and created > updated:
+                    return True
+        return False
+
     # ---- snapshot -----------------------------------------------------------
     def snapshot(self, controller=None, hours=2):
         now = time.time()
@@ -270,9 +287,17 @@ class LiveView:
                 "SELECT DISTINCT json_extract(data, '$.controller') FROM tasks WHERE (state IN (%s) OR updated >= ?) "
                 "AND json_extract(data, '$.controller') IS NOT NULL LIMIT 100" % marks, (*ACTIVE, since))
                 if isinstance(row[0], str))
+        active_tasks = [self.store.decode(row) for row in active]
+        finished_tasks = [self.store.decode(row) for row in finished]
+        followups = {}
+        for task in active_tasks + finished_tasks:
+            created = task['created']
+            for ref in (task.get('parent_id'), task.get('work_related_task_id')):
+                if ref:
+                    followups.setdefault(ref, []).append((created, task['id']))
         capacity = self.capacity()
         running, queued, attention, recent = [], [], [], []
-        for task in map(self.store.decode, active):
+        for task in active_tasks:
             if task['state'] in {'running', 'cancelling'}:
                 running.append(self._card(task, True, now))
             elif task['state'] == 'queued':
@@ -284,7 +309,7 @@ class LiveView:
                 card = self._card(task, True, now)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
-        for task in map(self.store.decode, finished):
+        for task in finished_tasks:
             state = task['state']
             reason = None
             if state in ATTENTION_STATES:
@@ -295,13 +320,17 @@ class LiveView:
             elif task.get('work_relation') == 'review' and \
                     self._outcome(task).get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
                 reason = '审核未通过'
-            if reason:
-                if len(attention) < ATTENTION_LIMIT:
-                    card = self._card(task, False, now)
-                    card['attention'] = reason
-                    attention.append(card)
-            elif len(recent) < RECENT_LIMIT:
-                recent.append(self._card(task, False, now))
+            need_recent = len(recent) < RECENT_LIMIT
+            need_attention = bool(reason) and len(attention) < ATTENTION_LIMIT and not self._is_handled(task, followups)
+            if not need_recent and not need_attention:
+                continue
+            card = self._card(task, False, now)
+            if need_recent:
+                recent.append(card)
+            if need_attention:
+                attention_card = dict(card) if need_recent else card
+                attention_card['attention'] = reason
+                attention.append(attention_card)
         capacity.pop('active_workspaces', None)
         return dict(generated_at=now, controller=controller, hours=hours, controllers=controllers,
                     capacity=capacity, attention=attention, running=running, queued=queued, recent=recent)
