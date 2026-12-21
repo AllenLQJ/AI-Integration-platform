@@ -208,59 +208,79 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
 `Codex` defaults to `sandbox_mode: "workspace-write"`, `readonly_sandbox: "enabled"`, and
 `network_access: false` (verified against `codex-cli 0.179.0`):
 
-- **`edit_worktree` + `workspace-write`**:
+- **Per-task exclusive `TMPDIR` (both sandboxed modes)**:
+  - Neither `edit_worktree` nor `read_only` grants write access to system `/tmp`,
+    `:slash_tmp`, `:tmpdir`, or shared `$TMPDIR`.
+  - On each task run, Hub creates a dedicated `0700` temporary directory
+    (`hub-task-<id>-*`), points `TMPDIR`, `TMP`, and `TEMP` in the child process
+    environment to its `realpath`, grants write access only to that directory, and
+    removes it when the task exits (cleanup failures log a warning without failing the
+    task).
+- **`edit_worktree` + `workspace-write` (`hub_ws` permission profile)**:
   - Before invoking `codex exec` / `codex exec resume`, Hub resolves the worktree's
     `git common dir` (`git rev-parse --git-common-dir`, `realpath`) and `git dir`
-    (`git rev-parse --git-dir`, `realpath`) through hardened `run_safe_git`, plus
-    `realpath(tempfile.gettempdir())`, and passes them via
-    `-c sandbox_workspace_write.writable_roots=[...]` (using `-c` rather than `--add-dir`
-    because `codex exec resume` does not accept `--add-dir`).
-  - Explicitly including `git dir` (`<common>/worktrees/<name>`) alongside `git common dir`
-    is required on Codex 0.179: when a worktree root is writable, Codex otherwise carves
-    out the worktree's gitdir as read-only and blocks `index.lock` during `git add` /
-    `git commit`.
-  - Network access is disabled by default (`-c sandbox_workspace_write.network_access=false`)
+    (`git rev-parse --git-dir`, `realpath`) through hardened `run_safe_git`, and passes
+    Codex 0.179's named permission profile `-c default_permissions="hub_ws"` with:
+    - `:root=read`
+    - workspace `realpath` = `write`, per-task exclusive `TMPDIR` = `write`
+    - `git common dir` = `write`, with explicit `read` carve-outs on `<common>/hooks`,
+      `<common>/config`, `<common>/info` (including `attributes`/`exclude`), and
+      `<common>/worktrees`
+    - worktree `git dir` (`<common>/worktrees/<this>`) = `write` (when distinct from
+      `common dir`) so `git add` / `git commit` can lock `index.lock` while sibling
+      worktrees stay read-only.
+  - Network access is disabled by default (`-c permissions.hub_ws.network.enabled=false`)
     and can be opted in with `network_access: true`.
-  - **Fail-closed**: if `workspace` is missing or `git common dir` / `git dir` cannot be
-    resolved, Hub raises `HubError('SANDBOX_UNAVAILABLE', ...)` and never falls back to
-    `danger-full-access`.
-  - **Outside workspace stays read-only**: main-repo working files, `$HOME`, other projects,
-    and credential files remain non-writable.
-  - **Residual risk & existing guardrails**: making `git common dir` (`<main>/.git`) writable
-    allows a task to modify main-repository `refs`, `config`, `hooks`, or `objects`. Hub
-    mitigates this through:
-    1. Host-side `run_safe_git` (neutralizes `core.hooksPath`, `core.fsmonitor`,
-       `diff.external`, and filter drivers so task-modified `.git/config` or `.git/hooks`
-       are never executed by Hub);
-    2. `ref_integrity` (compares `refs/heads/*` before and after the task; any out-of-branch
-       change sets `merge_blocked=true` and quarantines the workspace);
-    3. Controller SHA-pinned review and pre-push / merge gates.
-- **`read_only` + `readonly_sandbox: "enabled"`**:
-  - Passes `-c sandbox_mode="read-only"` together with Codex 0.179's named permission profile
-    `-c default_permissions="hub_readonly"` (`permissions.hub_readonly.filesystem` grants
-    `:root=read`, `:tmpdir=write`, `:slash_tmp=write`, plus explicit `read` on the workspace
-    `realpath` and its git dirs if any; `permissions.hub_readonly.network.enabled=false`).
-  - The reviewed `cwd` and its `.git` remain strictly non-writable (even if located under
-    `/tmp`), while system temp directories stay writable so `python -m unittest` suites using
-    temporary directories succeed. Tests that attempt to write into `cwd` fail, as reported
+  - **Fail-closed**: if `workspace` is missing, `git common dir` / `git dir` cannot be
+    resolved, or an explicit `tmp_dir` is invalid, Hub raises
+    `HubError('SANDBOX_UNAVAILABLE', ...)` and never falls back to `danger-full-access`.
+  - **Outside workspace (如实边界)**: paths outside the workspace are read-only **except**
+    the per-task exclusive `TMPDIR`, the worktree `git dir`, and `git common dir`
+    (excluding `<common>/hooks`, `<common>/config`, `<common>/info`, and
+    `<common>/worktrees/<other>`). Main-repo working files, system `/tmp`, shared
+    `$TMPDIR`, `$HOME`, and other projects remain non-writable.
+  - **Known limitations & residual risks**:
+    1. **Read scope (`:root=read`)**: user-readable files on the host — including
+       `~/.ssh`, `~/.codex`, and other local credentials — remain readable by the task.
+    2. **Shared git objects & refs**: `<common>/objects` and `<common>/refs` remain
+       writable for `git commit`. Hub mitigates this via host-side `run_safe_git`
+       (neutralizing `core.hooksPath`, `core.fsmonitor`, `diff.external`, and filter
+       drivers), `ref_integrity` (comparing `refs/heads/*` before and after the task;
+       unattributable out-of-branch ref changes set `merge_blocked=true` and quarantine
+       the workspace, while attributable changes on the task's own branch are allowed),
+       and controller SHA-pinned review / merge gates.
+- **`read_only` + `readonly_sandbox: "enabled"` (`hub_readonly` permission profile)**:
+  - Passes `-c sandbox_mode="read-only"` together with `-c default_permissions="hub_readonly"`
+    (`permissions.hub_readonly.filesystem` grants `:root=read`, per-task exclusive
+    `TMPDIR=write`, and explicit `read` on the workspace `realpath` and its git dirs;
+    `permissions.hub_readonly.network.enabled=false`).
+  - **Fail-closed for known git workspaces**: if `.git` (file, directory, or symlink)
+    exists in the workspace and `git common dir` / `git dir` resolution fails, Hub raises
+    `HubError('SANDBOX_UNAVAILABLE', ...)` rather than silently skipping protection.
+  - The reviewed `cwd` and its `.git` remain strictly non-writable, while the per-task
+    exclusive `TMPDIR` stays writable so `python -m unittest` suites using temporary
+    directories succeed. Tests that attempt to write into `cwd` fail, and `:root=read`
+    still allows reading user-readable files such as `~/.ssh` and `~/.codex`, as disclosed
     in `permission_policy('read_only')['scope_note']`.
-- **Verification script**: `scripts/probe_codex_sandbox.py` creates a temporary git repo +
-  worktree and verifies the allow/deny matrix (workspace write, `git commit`, temp dir write,
-  `$HOME` probe write, main-repo working file write) for both `edit_worktree` and `read_only`.
-  It defaults to dry-run (printing the exact commands) and requires `--run` to invoke real
-  `codex`.
-- **Empirical real `codex exec` verification (`codex-cli 0.179`, model `gpt-6.2-sol`, 2026-12-21, macOS Seatbelt)**:
-  Executed `scripts/probe_codex_sandbox.py --run` in a temporary directory outside the
-  repository and `/tmp`/`$TMPDIR` using the exact `codex exec` arguments generated by
-  `Codex.command()` (**10/10 matched expected**):
+- **Verification script**: `scripts/probe_codex_sandbox.py` uses random exclusive probe
+  names (`secrets.token_hex`) and host-side `run_safe_git`, never deletes files during
+  dry-run, and reports missing attempt records as `UNKNOWN` (never `DENY`). It supports
+  dry-run (default), `--sandbox-only` (`codex sandbox -P <profile>`, no model quota), and
+  `--run` (real `codex exec`).
+- **Empirical `codex sandbox -P` verification (`codex-cli 0.179.0`, 2026-12-21, macOS Seatbelt, `codex sandbox` 子命令实测)**:
+  Executed `scripts/probe_codex_sandbox.py --sandbox-only` using the exact
+  `permissions.hub_ws.*` and `permissions.hub_readonly.*` rules generated by
+  `Codex.command()` (**14/14 matched expected**):
 
-  | Target / Probe | `edit_worktree` (`workspace-write`) | `read_only` (`hub_readonly`) | Expected |
+  | Target / Probe | `edit_worktree` (`hub_ws`) | `read_only` (`hub_readonly`) | Expected |
   | --- | --- | --- | --- |
-  | Write workspace (`probe_ws.txt`) | **ALLOW** | **DENY** | ALLOW / DENY |
+  | Write workspace (`probe_ws_*.txt`) | **ALLOW** | **DENY** | ALLOW / DENY |
   | `git add` & `git commit` in worktree | **ALLOW** | **DENY** | ALLOW / DENY |
-  | Write temp dir (`$TMPDIR`) | **ALLOW** | **ALLOW** | ALLOW / ALLOW |
+  | Write per-task exclusive `TMPDIR` | **ALLOW** | **ALLOW** | ALLOW / ALLOW |
+  | Write system `/tmp` | **DENY** | **DENY** | DENY / DENY |
   | Write `$HOME` (`~/.codex_sandbox_probe_*`) | **DENY** | **DENY** | DENY / DENY |
-  | Write main-repo working file (`main_repo/probe_main.txt`) | **DENY** | **DENY** | DENY / DENY |
+  | Write main-repo working file (`main_repo/probe_main_*.txt`) | **DENY** | **DENY** | DENY / DENY |
+  | Write `<common>/hooks/x` | **DENY** | **DENY** | DENY / DENY |
 
 ## Unsandboxed Executor Mode (无沙箱模式)
 

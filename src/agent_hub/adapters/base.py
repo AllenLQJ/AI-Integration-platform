@@ -1,12 +1,29 @@
 import contextlib
 import glob
+import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 from pathlib import Path
 from ..models import HubError
 from ..processes import SpawnError, environment, run_process
+
+
+@contextlib.contextmanager
+def task_tmpdir(prefix='hub-task-'):
+    """Create a 0700 per-task temporary directory and clean it up on exit."""
+    path = os.path.realpath(tempfile.mkdtemp(prefix=prefix))
+    if os.name != 'nt':
+        os.chmod(path, 0o700)
+    try:
+        yield path
+    finally:
+        try:
+            shutil.rmtree(path)
+        except OSError as error:
+            logging.getLogger(__name__).warning('清理任务临时目录失败 %s: %s', path, error)
 
 
 def _mtime(path):
@@ -126,6 +143,9 @@ class CLI:
     def failure_detail(self, out, err):
         return err[-1000:]
 
+    def _run_env(self, task):
+        return environment(self.env)
+
     def _run(self, resolved, task, cancel, event):
         if not executable_available(resolved):
             raise self.unavailable(resolved, 'not found')
@@ -139,7 +159,7 @@ class CLI:
             event(kind, data)
         argv = self.command(task)
         try:
-            rc, out, err, logs = run_process(argv, task['workspace'], environment(self.env),
+            rc, out, err, logs = run_process(argv, task['workspace'], self._run_env(task),
                                            cancel, task['deadline'], task['log_dir'], observed, allow_hub_events=False)
         except SpawnError as error:
             # Only process creation is mapped (file vanished mid-upgrade, not executable,

@@ -1,12 +1,13 @@
 import json
 import os
+import re
 import subprocess
-import tempfile
 from pathlib import Path
 
 from ..models import HubError
+from ..processes import environment
 from ..workspaces import run_safe_git
-from .base import CLI
+from .base import CLI, task_tmpdir
 
 
 _READONLY_PROMPT_CONSTRAINT = (
@@ -27,33 +28,46 @@ def _resolve_git_path(base_real, raw_output):
     return os.path.realpath(str(candidate))
 
 
-def _resolve_worktree_git_dirs(workspace):
+def _resolve_worktree_git_dirs(workspace, *, mode_label='workspace-write'):
     """Resolve realpath of (git_common_dir, git_dir) via hardened git; fail closed on error."""
     if not workspace or not isinstance(workspace, (str, os.PathLike)):
         raise HubError('SANDBOX_UNAVAILABLE',
-                       'Codex workspace-write 沙箱需要有效的 workspace 路径以解析 git common dir')
+                       f'Codex {mode_label} 沙箱需要有效的 workspace 路径以解析 git common dir')
     ws_real = os.path.realpath(str(workspace))
     if not Path(ws_real).is_dir():
-        raise HubError('SANDBOX_UNAVAILABLE', f'Codex workspace-write 沙箱工作区不存在: {ws_real}')
+        raise HubError('SANDBOX_UNAVAILABLE', f'Codex {mode_label} 沙箱工作区不存在: {ws_real}')
     try:
         common_res = run_safe_git(ws_real, 'rev-parse', '--git-common-dir')
         gitdir_res = run_safe_git(ws_real, 'rev-parse', '--git-dir')
     except (HubError, OSError, subprocess.SubprocessError) as error:
         raise HubError('SANDBOX_UNAVAILABLE',
-                       f'Codex workspace-write 沙箱无法解析 git common dir（失败关闭）: {error}') from None
+                       f'Codex {mode_label} 沙箱无法解析 git common dir（失败关闭）: {error}') from None
     if common_res.returncode != 0 or gitdir_res.returncode != 0:
         detail = (common_res.stderr or gitdir_res.stderr or '').strip()
         raise HubError('SANDBOX_UNAVAILABLE',
-                       f'Codex workspace-write 沙箱无法解析 git common dir（失败关闭）: {detail or "not a git repository"}')
+                       f'Codex {mode_label} 沙箱无法解析 git common dir（失败关闭）: {detail or "not a git repository"}')
     common_real = _resolve_git_path(ws_real, common_res.stdout)
     gitdir_real = _resolve_git_path(ws_real, gitdir_res.stdout)
     if not common_real or not Path(common_real).is_dir():
         raise HubError('SANDBOX_UNAVAILABLE',
-                       f'Codex workspace-write 沙箱解析到的 git common dir 无效: {common_real}')
+                       f'Codex {mode_label} 沙箱解析到的 git common dir 无效: {common_real}')
     if not gitdir_real or not Path(gitdir_real).is_dir():
         raise HubError('SANDBOX_UNAVAILABLE',
-                       f'Codex workspace-write 沙箱解析到的 git dir 无效: {gitdir_real}')
+                       f'Codex {mode_label} 沙箱解析到的 git dir 无效: {gitdir_real}')
     return common_real, gitdir_real
+
+
+def _resolve_task_tmp_dir(task):
+    """Validate and realpath-normalize an optional per-task exclusive temp dir."""
+    raw = task.get('tmp_dir')
+    if raw is None:
+        return None
+    if not isinstance(raw, (str, os.PathLike)) or not str(raw).strip():
+        raise HubError('SANDBOX_UNAVAILABLE', 'Codex 沙箱任务临时目录无效')
+    tmp_real = os.path.realpath(str(raw))
+    if not tmp_real or tmp_real == os.sep or not Path(tmp_real).is_dir():
+        raise HubError('SANDBOX_UNAVAILABLE', f'Codex 沙箱任务临时目录不存在或无效: {tmp_real}')
+    return tmp_real
 
 
 def _try_resolve_git_dirs(workspace):
@@ -94,32 +108,35 @@ class Codex(CLI):
     """Codex CLI adapter with OS-sandboxed edit_worktree and read_only modes.
 
     Sandbox design (verified on codex-cli 0.179):
+    - Both sandboxed modes create a dedicated ``0700`` per-task temporary directory
+      (via ``task_tmpdir``), point ``TMPDIR``/``TMP``/``TEMP`` to it in the child
+      environment, and grant write access ONLY to that directory — never to system
+      ``/tmp``, ``:tmpdir``, ``:slash_tmp``, or shared ``$TMPDIR``.
     - ``edit_worktree`` + ``sandbox_mode="workspace-write"``:
-      Resolves the worktree's ``git common dir`` (``git rev-parse --git-common-dir``
-      realpath) and ``git dir`` (``git rev-parse --git-dir`` realpath) via hardened
-      ``run_safe_git``, plus ``realpath(tempfile.gettempdir())``, and passes them via
-      ``-c sandbox_workspace_write.writable_roots=[...]`` (which works on both
-      ``codex exec`` and ``codex exec resume``; ``--add-dir`` is unavailable on
-      ``resume``). Including ``git dir`` explicitly is required because Codex's
-      worktree sandbox otherwise carves out ``<common>/worktrees/<name>`` as
-      read-only and blocks ``index.lock`` during ``git add``/``git commit``.
-      Network access is disabled by default via
-      ``-c sandbox_workspace_write.network_access=false`` (opt-in via
-      ``network_access=True``). Resolution failure fails closed with
-      ``SANDBOX_UNAVAILABLE`` and never falls back to ``danger-full-access``.
-      Residual risk: making ``git common dir`` writable allows a task to modify
-      main-repo ``refs``, ``config``, or ``hooks``; Hub mitigates this via
-      host-side ``run_safe_git`` (neutralizing hooks/config/filters),
-      ``ref_integrity`` (quarantining and blocking merge on out-of-branch ref
-      changes), and controller SHA review / pre-push gates.
+      Uses Codex 0.179's named permission profile ``-c default_permissions="hub_ws"``
+      with ``:root=read``, workspace realpath=``write``, per-task tmpdir=``write``,
+      ``git common dir``=``write``, explicit ``read`` carve-outs on
+      ``<common>/hooks``, ``<common>/config``, ``<common>/info``, and
+      ``<common>/worktrees``, and ``git dir``=``write`` (when distinct from
+      ``common dir``) so ``git add`` / ``git commit`` work while protecting main-repo
+      hooks, config, info, and sibling worktrees. Network access is controlled via
+      ``permissions.hub_ws.network.enabled`` (default ``false``). Resolution failure
+      fails closed with ``SANDBOX_UNAVAILABLE`` and never falls back to
+      ``danger-full-access``.
+      Known limitations / residual risks:
+      - ``:root=read`` allows reading user-readable files such as ``~/.ssh`` and
+        ``~/.codex`` credentials.
+      - ``<common>/objects`` and ``<common>/refs`` remain writable for ``git commit``;
+        Hub mitigates this via host-side ``run_safe_git``, ``ref_integrity``
+        (blocking merge on unattributable out-of-branch ref changes), and controller
+        SHA-pinned review.
     - ``read_only`` + ``readonly_sandbox="enabled"``:
-      Passes ``-c sandbox_mode="read-only"`` together with Codex 0.179's named
-      permission profile ``-c default_permissions="hub_readonly"`` granting
-      ``:root=read``, ``:tmpdir=write``, ``:slash_tmp=write`` (and explicit ``read``
-      on the workspace realpath and its git dirs if any) with
-      ``permissions.hub_readonly.network.enabled=false``. Thus the reviewed cwd
-      and its ``.git`` stay non-writable while ``python -m unittest`` using temp
-      directories succeeds; tests that write into cwd fail as expected.
+      Passes ``-c sandbox_mode="read-only"`` with ``-c default_permissions="hub_readonly"``
+      granting ``:root=read``, per-task tmpdir=``write``, and explicit ``read`` on
+      the workspace realpath and its git dirs, with
+      ``permissions.hub_readonly.network.enabled=false``. If the workspace contains
+      ``.git`` (file, dir, or symlink) and git dir resolution fails, Hub fails closed
+      with ``SANDBOX_UNAVAILABLE`` rather than silently skipping protection.
     """
 
     def _effective_sandbox_mode(self, mode):
@@ -153,16 +170,21 @@ class Codex(CLI):
                     'allows_file_read': True, 'allows_write': False,
                     'allows_commands': True, 'os_sandbox': True,
                     'workspace': workspace,
-                    'scope_note': ('由 Codex 沙箱执行（只读权限配置）：工作区与 .git 不可写，'
-                                   '系统临时目录可写，网络关闭；只读模式下测试若需写 cwd 会失败')}
+                    'scope_note': ('由 Codex 沙箱执行（hub_readonly 只读权限配置）：工作区与 .git 不可写，'
+                                   '仅任务独占 TMPDIR 可写（不放行系统 /tmp 与共享临时目录），网络关闭；'
+                                   '只读模式下测试若需写 cwd 会失败；'
+                                   '已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读')}
         network_note = '网络已开启（network_access=true）' if self.network_access else '网络默认关闭'
         return {'enforced_by': 'codex_sandbox', 'enforced': True,
                 'allows_file_read': True, 'allows_write': True,
                 'allows_commands': True, 'os_sandbox': True,
                 'workspace': workspace,
-                'scope_note': (f'由 Codex 沙箱执行（workspace-write）：仅工作区、worktree 对应 git common dir '
-                               f'与系统临时目录可写，{network_note}；剩余风险：git common dir 可写意味着任务可改主仓库 '
-                               f'refs/config/hooks（由 Hub ref_integrity 与宿主侧安全 git 兜底）')}
+                'scope_note': (f'由 Codex 沙箱执行（hub_ws 权限配置）：仅工作区、任务独占 TMPDIR、'
+                               f'worktree git dir 与 git common dir（已排除 hooks/config/info 及其他 worktrees）可写，'
+                               f'不放行系统 /tmp 与共享临时目录，{network_note}；'
+                               f'已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读；'
+                               f'剩余风险：<common>/objects 与 <common>/refs 仍可写'
+                               f'（由 Hub ref_integrity 拦截不可归因分支变更，并由宿主侧安全 git 兜底）')}
 
     def __init__(self, executable, env=None, windows_sandbox='mxc', model=None, reasoning_effort=None,
                  sandbox_mode='workspace-write', readonly_sandbox='enabled', network_access=False):
@@ -215,24 +237,45 @@ class Codex(CLI):
             return _READONLY_PROMPT_CONSTRAINT + '\n\n' + prompt
         return prompt
 
+    def _run_env(self, task):
+        env = environment(self.env)
+        tmp_dir = task.get('tmp_dir')
+        if tmp_dir:
+            tmp_real = os.path.realpath(str(tmp_dir))
+            env['TMPDIR'] = tmp_real
+            env['TMP'] = tmp_real
+            env['TEMP'] = tmp_real
+        return env
+
+    def _run(self, resolved, task, cancel, event):
+        raw_id = str(task.get('id') or '')
+        safe_id = re.sub(r'[^A-Za-z0-9_-]+', '', raw_id)[:16]
+        prefix = f'hub-task-{safe_id}-' if safe_id else 'hub-task-'
+        with task_tmpdir(prefix=prefix) as tmp_dir:
+            run_task = dict(task, tmp_dir=tmp_dir)
+            return super()._run(resolved, run_task, cancel, event)
+
     def _readonly_sandbox_args(self, task):
         fs_rules = {
             ':root': 'read',
-            ':tmpdir': 'write',
-            ':slash_tmp': 'write',
         }
-        sys_tmp_real = os.path.realpath(tempfile.gettempdir())
-        if sys_tmp_real and sys_tmp_real != os.sep:
-            fs_rules[sys_tmp_real] = 'write'
+        tmp_real = _resolve_task_tmp_dir(task)
+        if tmp_real:
+            fs_rules[tmp_real] = 'write'
         workspace = task.get('workspace')
         if workspace:
             ws_real = os.path.realpath(str(workspace))
             fs_rules[ws_real] = 'read'
-            common_real, gitdir_real = _try_resolve_git_dirs(ws_real)
-            if common_real:
+            if os.path.lexists(os.path.join(ws_real, '.git')):
+                common_real, gitdir_real = _resolve_worktree_git_dirs(ws_real, mode_label='read-only')
                 fs_rules[common_real] = 'read'
-            if gitdir_real:
                 fs_rules[gitdir_real] = 'read'
+            else:
+                common_real, gitdir_real = _try_resolve_git_dirs(ws_real)
+                if common_real:
+                    fs_rules[common_real] = 'read'
+                if gitdir_real:
+                    fs_rules[gitdir_real] = 'read'
         return [
             '-c', 'default_permissions="hub_readonly"',
             '-c', 'permissions.hub_readonly.filesystem=' + _toml_inline_table(fs_rules),
@@ -240,13 +283,30 @@ class Codex(CLI):
         ]
 
     def _workspace_write_sandbox_args(self, task):
-        common_real, gitdir_real = _resolve_worktree_git_dirs(task.get('workspace'))
-        sys_tmp_real = os.path.realpath(tempfile.gettempdir())
-        writable_roots = list(dict.fromkeys(p for p in (common_real, gitdir_real, sys_tmp_real) if p))
+        workspace = task.get('workspace')
+        common_real, gitdir_real = _resolve_worktree_git_dirs(workspace, mode_label='workspace-write')
+        ws_real = os.path.realpath(str(workspace))
+        tmp_real = _resolve_task_tmp_dir(task)
+        fs_rules = {
+            ':root': 'read',
+            ws_real: 'write',
+        }
+        if tmp_real:
+            fs_rules[tmp_real] = 'write'
+        fs_rules[common_real] = 'write'
+        for protected in ('hooks', 'config', 'info', 'worktrees'):
+            lexical = os.path.join(common_real, protected)
+            resolved = os.path.realpath(lexical)
+            fs_rules[resolved] = 'read'
+            if lexical != resolved:
+                fs_rules[lexical] = 'read'
+        if gitdir_real != common_real:
+            fs_rules[gitdir_real] = 'write'
         net_val = 'true' if self.network_access else 'false'
         return [
-            '-c', 'sandbox_workspace_write.writable_roots=' + json.dumps(writable_roots),
-            '-c', 'sandbox_workspace_write.network_access=' + net_val,
+            '-c', 'default_permissions="hub_ws"',
+            '-c', 'permissions.hub_ws.filesystem=' + _toml_inline_table(fs_rules),
+            '-c', 'permissions.hub_ws.network.enabled=' + net_val,
         ]
 
     def command(self, task):

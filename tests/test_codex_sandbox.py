@@ -1,7 +1,9 @@
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import stat
-import subprocess
 import sys
 import tempfile
 import threading
@@ -10,15 +12,15 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from agent_hub.adapters.base import task_tmpdir
 from agent_hub.adapters.codex import Codex
 from agent_hub.config import adapters as load_adapters
 from agent_hub.models import HubError
+from agent_hub.workspaces import run_safe_git
 
 
 def _git(*args, cwd):
-    return subprocess.run(
-        ['git', *args], cwd=str(cwd), check=True, capture_output=True, text=True
-    ).stdout.strip()
+    return run_safe_git(str(cwd), *args, check=True).stdout.strip()
 
 
 def _make_git_worktree(root):
@@ -51,61 +53,118 @@ def _extract_c_overrides(argv):
     return overrides
 
 
+def _parse_toml_inline_table(raw):
+    """Parse flat {"k"="v", ...} TOML inline tables emitted by _toml_inline_table."""
+    inner = raw.strip()
+    assert inner.startswith('{') and inner.endswith('}'), f'unexpected inline table: {raw!r}'
+    body = inner[1:-1].strip()
+    if not body:
+        return {}
+    # Keys and values are JSON-encoded strings separated by '=' and ', '.
+    # Convert to JSON object by replacing '"="' with '":' outside string contents via json.loads on pairs.
+    result = {}
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(body):
+        while idx < len(body) and body[idx] in ' ,\t':
+            idx += 1
+        if idx >= len(body):
+            break
+        key, idx = decoder.raw_decode(body, idx)
+        while idx < len(body) and body[idx] in ' \t':
+            idx += 1
+        assert body[idx] == '=', f'expected = at {idx} in {raw!r}'
+        idx += 1
+        while idx < len(body) and body[idx] in ' \t':
+            idx += 1
+        val, idx = decoder.raw_decode(body, idx)
+        result[key] = val
+    return result
+
+
 def _make_fake_codex(directory):
-    """Create an executable script that records its argv to a file and emits valid Codex JSONL."""
-    args_file = Path(directory) / 'captured_argv.json'
-    if os.name == 'nt':
-        script = Path(directory) / 'fake_codex.py'
-        script.write_text(
-            'import json, pathlib, sys\n'
-            f'pathlib.Path({str(args_file)!r}).write_text(json.dumps(sys.argv), encoding="utf-8")\n'
-            'print(json.dumps({"type": "thread.started", "thread_id": "sid-fake"}))\n'
-            'print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))\n'
-            'print(json.dumps({"type": "turn.completed"}))\n',
-            encoding='utf-8',
-        )
-        bat = Path(directory) / 'fake_codex.cmd'
-        bat.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding='utf-8')
-        return bat, args_file
-    exe = Path(directory) / 'fake_codex'
-    exe.write_text(
-        f'#!{sys.executable}\n'
-        'import json, pathlib, sys\n'
-        f'pathlib.Path({str(args_file)!r}).write_text(json.dumps(sys.argv), encoding="utf-8")\n'
+    """Create an executable script that records argv, TMP env, and TMPDIR mode."""
+    record_file = Path(directory) / 'captured_run.json'
+    body = (
+        'import json, os, pathlib, stat, sys\n'
+        'tmpdir = os.environ.get("TMPDIR")\n'
+        'mode = stat.S_IMODE(os.stat(tmpdir).st_mode) if tmpdir and os.path.isdir(tmpdir) else None\n'
+        'payload = {\n'
+        '    "argv": sys.argv,\n'
+        '    "TMPDIR": tmpdir,\n'
+        '    "TMP": os.environ.get("TMP"),\n'
+        '    "TEMP": os.environ.get("TEMP"),\n'
+        '    "tmpdir_exists": bool(tmpdir and os.path.isdir(tmpdir)),\n'
+        '    "tmpdir_mode": mode,\n'
+        '}\n'
+        f'pathlib.Path({str(record_file)!r}).write_text(json.dumps(payload), encoding="utf-8")\n'
         'print(json.dumps({"type": "thread.started", "thread_id": "sid-fake"}))\n'
         'print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}))\n'
-        'print(json.dumps({"type": "turn.completed"}))\n',
-        encoding='utf-8',
+        'print(json.dumps({"type": "turn.completed"}))\n'
     )
+    if os.name == 'nt':
+        script = Path(directory) / 'fake_codex.py'
+        script.write_text(body, encoding='utf-8')
+        bat = Path(directory) / 'fake_codex.cmd'
+        bat.write_text(f'@"{sys.executable}" "{script}" %*\n', encoding='utf-8')
+        return bat, record_file
+    exe = Path(directory) / 'fake_codex'
+    exe.write_text(f'#!{sys.executable}\n' + body, encoding='utf-8')
     exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
-    return exe, args_file
+    return exe, record_file
 
 
 class CodexSandboxTests(unittest.TestCase):
-    def test_edit_worktree_workspace_write_cli_args_and_realpath(self):
+    def test_edit_worktree_hub_ws_profile_carveouts_and_no_shared_tmp(self):
         with tempfile.TemporaryDirectory() as td:
-            _, wt, common, gitdir = _make_git_worktree(td)
-            # Access worktree through a symlink to verify realpath normalization.
+            main_repo, wt, common, gitdir = _make_git_worktree(td)
+            wt_real = os.path.realpath(str(wt))
             wt_link = Path(td) / 'wt_link'
             wt_link.symlink_to(wt)
+            task_tmp = Path(os.path.realpath(str(Path(td) / 'exclusive_tmp')))
+            task_tmp.mkdir(mode=0o700)
 
             adapter = Codex('codex')
             self.assertFalse(adapter.network_access)
+            sys_tmp = os.path.realpath(tempfile.gettempdir())
             for extra in ({}, {'resume_session': 'sid-1'}):
-                task = {'prompt': 'edit it', 'mode': 'edit_worktree', 'workspace': str(wt_link), **extra}
+                task = {
+                    'prompt': 'edit it',
+                    'mode': 'edit_worktree',
+                    'workspace': str(wt_link),
+                    'tmp_dir': str(task_tmp),
+                    **extra,
+                }
                 argv = adapter.command(task)
                 overrides = _extract_c_overrides(argv)
                 self.assertEqual(overrides['sandbox_mode'], '"workspace-write"')
-                self.assertEqual(overrides['sandbox_workspace_write.network_access'], 'false')
-                self.assertNotIn('default_permissions', overrides)
-                roots = json.loads(overrides['sandbox_workspace_write.writable_roots'])
-                sys_tmp = os.path.realpath(tempfile.gettempdir())
-                self.assertIn(common, roots)
-                self.assertIn(gitdir, roots)
-                self.assertIn(sys_tmp, roots)
-                self.assertEqual(len(roots), len(set(roots)))
-                for r in roots:
-                    self.assertEqual(r, os.path.realpath(r))
+                self.assertEqual(overrides['default_permissions'], '"hub_ws"')
+                self.assertEqual(overrides['permissions.hub_ws.network.enabled'], 'false')
+                self.assertNotIn('sandbox_workspace_write.writable_roots', overrides)
+
+                fs_rules = _parse_toml_inline_table(overrides['permissions.hub_ws.filesystem'])
+                self.assertEqual(fs_rules[':root'], 'read')
+                self.assertEqual(fs_rules[wt_real], 'write')
+                self.assertEqual(fs_rules[str(task_tmp)], 'write')
+                self.assertEqual(fs_rules[common], 'write')
+                self.assertEqual(fs_rules[gitdir], 'write')
+                for protected in ('hooks', 'config', 'info', 'worktrees'):
+                    self.assertEqual(fs_rules[os.path.realpath(os.path.join(common, protected))], 'read')
+                # No shared temp dirs allowed.
+                self.assertNotIn(':tmpdir', fs_rules)
+                self.assertNotIn(':slash_tmp', fs_rules)
+                self.assertNotIn('/tmp', fs_rules)
+                self.assertNotIn(sys_tmp, fs_rules)
+
+            # Main repo (gitdir == common) keeps hooks/config/info/worktrees read-only.
+            main_ov = _extract_c_overrides(
+                adapter.command({'prompt': 'edit', 'mode': 'edit_worktree',
+                                 'workspace': str(main_repo), 'tmp_dir': str(task_tmp)})
+            )
+            main_rules = _parse_toml_inline_table(main_ov['permissions.hub_ws.filesystem'])
+            self.assertEqual(main_rules[common], 'write')
+            for protected in ('hooks', 'config', 'info', 'worktrees'):
+                self.assertEqual(main_rules[os.path.realpath(os.path.join(common, protected))], 'read')
 
     def test_network_access_opt_in_and_validation(self):
         with tempfile.TemporaryDirectory() as td:
@@ -115,7 +174,8 @@ class CodexSandboxTests(unittest.TestCase):
             overrides = _extract_c_overrides(
                 net_on.command({'prompt': 'x', 'mode': 'edit_worktree', 'workspace': str(wt)})
             )
-            self.assertEqual(overrides['sandbox_workspace_write.network_access'], 'true')
+            self.assertEqual(overrides['default_permissions'], '"hub_ws"')
+            self.assertEqual(overrides['permissions.hub_ws.network.enabled'], 'true')
             self.assertIn('network_access=true', net_on.permission_policy('edit_worktree')['scope_note'])
             self.assertTrue(net_on.diagnose()['network_access'])
 
@@ -124,7 +184,7 @@ class CodexSandboxTests(unittest.TestCase):
                 Codex('codex', network_access=bad)
             self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
-    def test_edit_worktree_fails_closed_when_git_common_dir_unavailable(self):
+    def test_edit_worktree_fails_closed_when_git_common_dir_or_tmpdir_unavailable(self):
         adapter = Codex('codex')
         with tempfile.TemporaryDirectory() as td:
             plain_dir = Path(td) / 'not_a_repo'
@@ -146,34 +206,81 @@ class CodexSandboxTests(unittest.TestCase):
                     adapter.command({'prompt': 'x', 'mode': 'edit_worktree', 'workspace': str(wt)})
                 self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
 
-    def test_read_only_sandbox_profile_protects_cwd_and_allows_tmpdir(self):
+            for bad_tmp in ('', os.sep, str(missing_dir)):
+                with self.subTest(bad_tmp=bad_tmp), self.assertRaises(HubError) as caught:
+                    adapter.command({'prompt': 'x', 'mode': 'edit_worktree',
+                                     'workspace': str(wt), 'tmp_dir': bad_tmp})
+                self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
+
+    def test_read_only_sandbox_profile_exclusive_tmpdir_and_no_shared_tmp(self):
         with tempfile.TemporaryDirectory() as td:
             _, wt, common, gitdir = _make_git_worktree(td)
             wt_real = os.path.realpath(str(wt))
+            task_tmp = Path(os.path.realpath(str(Path(td) / 'ro_tmp')))
+            task_tmp.mkdir(mode=0o700)
+            sys_tmp = os.path.realpath(tempfile.gettempdir())
             adapter = Codex('codex')
             for extra in ({}, {'resume_session': 'sid-ro'}):
-                argv = adapter.command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt), **extra})
+                argv = adapter.command({
+                    'prompt': 'review',
+                    'mode': 'read_only',
+                    'workspace': str(wt),
+                    'tmp_dir': str(task_tmp),
+                    **extra,
+                })
                 overrides = _extract_c_overrides(argv)
                 self.assertEqual(overrides['sandbox_mode'], '"read-only"')
                 self.assertEqual(overrides['default_permissions'], '"hub_readonly"')
                 self.assertEqual(overrides['permissions.hub_readonly.network.enabled'], 'false')
-                fs_raw = overrides['permissions.hub_readonly.filesystem']
-                self.assertIn('":root"="read"', fs_raw)
-                self.assertIn('":tmpdir"="write"', fs_raw)
-                self.assertIn('":slash_tmp"="write"', fs_raw)
-                self.assertIn(f'{json.dumps(wt_real)}="read"', fs_raw)
-                self.assertIn(f'{json.dumps(common)}="read"', fs_raw)
-                self.assertIn(f'{json.dumps(gitdir)}="read"', fs_raw)
+                fs_rules = _parse_toml_inline_table(overrides['permissions.hub_readonly.filesystem'])
+                self.assertEqual(fs_rules[':root'], 'read')
+                self.assertEqual(fs_rules[str(task_tmp)], 'write')
+                self.assertEqual(fs_rules[wt_real], 'read')
+                self.assertEqual(fs_rules[common], 'read')
+                self.assertEqual(fs_rules[gitdir], 'read')
+                self.assertNotIn(':tmpdir', fs_rules)
+                self.assertNotIn(':slash_tmp', fs_rules)
+                self.assertNotIn('/tmp', fs_rules)
+                self.assertNotIn(sys_tmp, fs_rules)
 
             # Non-git directory is still allowed in read_only and keeps cwd read-only.
             plain = Path(td) / 'plain_dir'
             plain.mkdir()
             plain_real = os.path.realpath(str(plain))
             plain_overrides = _extract_c_overrides(
-                adapter.command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(plain)})
+                adapter.command({'prompt': 'review', 'mode': 'read_only',
+                                 'workspace': str(plain), 'tmp_dir': str(task_tmp)})
             )
-            self.assertIn(f'{json.dumps(plain_real)}="read"',
-                          plain_overrides['permissions.hub_readonly.filesystem'])
+            plain_rules = _parse_toml_inline_table(plain_overrides['permissions.hub_readonly.filesystem'])
+            self.assertEqual(plain_rules[plain_real], 'read')
+            self.assertEqual(plain_rules[str(task_tmp)], 'write')
+
+    def test_read_only_fails_closed_when_known_git_workspace_resolution_fails(self):
+        adapter = Codex('codex')
+        with tempfile.TemporaryDirectory() as td:
+            _, wt, _, _ = _make_git_worktree(td)
+            # 1. Valid git worktree but run_safe_git fails -> SANDBOX_UNAVAILABLE
+            with mock.patch('agent_hub.adapters.codex.run_safe_git', side_effect=OSError('git broken')):
+                with self.assertRaises(HubError) as caught:
+                    adapter.command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt)})
+                self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
+
+            # 2. Workspace with corrupt .git file -> SANDBOX_UNAVAILABLE
+            corrupt = Path(td) / 'corrupt_repo'
+            corrupt.mkdir()
+            (corrupt / '.git').write_text('gitdir: /nonexistent/path/for/test\n', encoding='utf-8')
+            with self.assertRaises(HubError) as caught:
+                adapter.command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(corrupt)})
+            self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
+
+            # 3. Workspace with broken .git symlink -> SANDBOX_UNAVAILABLE
+            if os.name != 'nt':
+                broken = Path(td) / 'broken_symlink_repo'
+                broken.mkdir()
+                (broken / '.git').symlink_to(Path(td) / 'missing_target')
+                with self.assertRaises(HubError) as caught:
+                    adapter.command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(broken)})
+                self.assertEqual(caught.exception.code, 'SANDBOX_UNAVAILABLE')
 
     def test_permission_policy_and_diagnose_truthful_reporting(self):
         adapter = Codex('codex')
@@ -183,7 +290,11 @@ class CodexSandboxTests(unittest.TestCase):
         self.assertTrue(edit_policy['allows_write'])
         self.assertTrue(edit_policy['os_sandbox'])
         self.assertEqual(edit_policy['workspace'], 'git_worktree')
-        self.assertIn('git common dir', edit_policy['scope_note'])
+        self.assertIn('hub_ws', edit_policy['scope_note'])
+        self.assertIn('任务独占 TMPDIR', edit_policy['scope_note'])
+        self.assertIn('hooks/config/info', edit_policy['scope_note'])
+        self.assertIn('~/.ssh', edit_policy['scope_note'])
+        self.assertIn('~/.codex', edit_policy['scope_note'])
         self.assertIn('网络默认关闭', edit_policy['scope_note'])
         self.assertIn('ref_integrity', edit_policy['scope_note'])
 
@@ -193,6 +304,9 @@ class CodexSandboxTests(unittest.TestCase):
         self.assertFalse(ro_policy['allows_write'])
         self.assertTrue(ro_policy['os_sandbox'])
         self.assertEqual(ro_policy['workspace'], 'original')
+        self.assertIn('任务独占 TMPDIR', ro_policy['scope_note'])
+        self.assertIn('~/.ssh', ro_policy['scope_note'])
+        self.assertIn('~/.codex', ro_policy['scope_note'])
         self.assertIn('只读模式下测试若需写 cwd 会失败', ro_policy['scope_note'])
 
         diag = adapter.diagnose()
@@ -202,42 +316,81 @@ class CodexSandboxTests(unittest.TestCase):
         self.assertEqual(diag['permissions']['read_only'], ro_policy)
         self.assertEqual(diag['permissions']['edit_worktree'], edit_policy)
 
-    def test_fake_executable_run_captures_sandbox_argv(self):
+    def test_fake_executable_run_creates_isolates_and_cleans_task_tmpdir(self):
         with tempfile.TemporaryDirectory() as td:
             _, wt, common, gitdir = _make_git_worktree(td)
-            fake_exe, args_file = _make_fake_codex(td)
+            fake_exe, record_file = _make_fake_codex(td)
             log_dir = Path(td) / 'logs'
             adapter = Codex(str(fake_exe))
+            sys_tmp = os.path.realpath(tempfile.gettempdir())
 
             # edit_worktree run
             edit_res = adapter.run(
-                {'mode': 'edit_worktree', 'workspace': str(wt), 'prompt': 'do edit',
+                {'id': 'task-123', 'mode': 'edit_worktree', 'workspace': str(wt), 'prompt': 'do edit',
                  'deadline': time.time() + 30, 'log_dir': str(log_dir / 'edit')},
                 cancel=threading.Event(),
                 event=lambda *_: None,
             )
             self.assertEqual(edit_res['answer'], 'ok')
-            edit_argv = json.loads(args_file.read_text(encoding='utf-8'))
-            edit_overrides = _extract_c_overrides(edit_argv)
+            edit_rec = json.loads(record_file.read_text(encoding='utf-8'))
+            edit_tmp = edit_rec['TMPDIR']
+            self.assertTrue(edit_rec['tmpdir_exists'])
+            self.assertEqual(edit_rec['TMP'], edit_tmp)
+            self.assertEqual(edit_rec['TEMP'], edit_tmp)
+            self.assertNotEqual(edit_tmp, sys_tmp)
+            self.assertNotEqual(edit_tmp, '/tmp')
+            if os.name != 'nt':
+                self.assertEqual(edit_rec['tmpdir_mode'], 0o700)
+            # Cleaned up after run completes.
+            self.assertFalse(Path(edit_tmp).exists())
+
+            edit_overrides = _extract_c_overrides(edit_rec['argv'])
             self.assertEqual(edit_overrides['sandbox_mode'], '"workspace-write"')
-            self.assertEqual(edit_overrides['sandbox_workspace_write.network_access'], 'false')
-            roots = json.loads(edit_overrides['sandbox_workspace_write.writable_roots'])
-            self.assertIn(common, roots)
-            self.assertIn(gitdir, roots)
+            self.assertEqual(edit_overrides['default_permissions'], '"hub_ws"')
+            self.assertEqual(edit_overrides['permissions.hub_ws.network.enabled'], 'false')
+            edit_rules = _parse_toml_inline_table(edit_overrides['permissions.hub_ws.filesystem'])
+            self.assertEqual(edit_rules[edit_tmp], 'write')
+            self.assertEqual(edit_rules[common], 'write')
+            self.assertEqual(edit_rules[gitdir], 'write')
+            self.assertEqual(edit_rules[os.path.realpath(os.path.join(common, 'hooks'))], 'read')
+            self.assertNotIn(sys_tmp, edit_rules)
 
             # read_only run
             ro_res = adapter.run(
-                {'mode': 'read_only', 'workspace': str(wt), 'prompt': 'do review',
+                {'id': 'task-456', 'mode': 'read_only', 'workspace': str(wt), 'prompt': 'do review',
                  'deadline': time.time() + 30, 'log_dir': str(log_dir / 'ro')},
                 cancel=threading.Event(),
                 event=lambda *_: None,
             )
             self.assertEqual(ro_res['answer'], 'ok')
-            ro_argv = json.loads(args_file.read_text(encoding='utf-8'))
-            ro_overrides = _extract_c_overrides(ro_argv)
+            ro_rec = json.loads(record_file.read_text(encoding='utf-8'))
+            ro_tmp = ro_rec['TMPDIR']
+            self.assertTrue(ro_rec['tmpdir_exists'])
+            self.assertEqual(ro_rec['TMP'], ro_tmp)
+            self.assertEqual(ro_rec['TEMP'], ro_tmp)
+            self.assertNotEqual(ro_tmp, edit_tmp)
+            self.assertFalse(Path(ro_tmp).exists())
+
+            ro_overrides = _extract_c_overrides(ro_rec['argv'])
             self.assertEqual(ro_overrides['sandbox_mode'], '"read-only"')
             self.assertEqual(ro_overrides['default_permissions'], '"hub_readonly"')
             self.assertEqual(ro_overrides['permissions.hub_readonly.network.enabled'], 'false')
+            ro_rules = _parse_toml_inline_table(ro_overrides['permissions.hub_readonly.filesystem'])
+            self.assertEqual(ro_rules[ro_tmp], 'write')
+            self.assertNotIn(':tmpdir', ro_rules)
+            self.assertNotIn(':slash_tmp', ro_rules)
+            self.assertNotIn(sys_tmp, ro_rules)
+
+    def test_task_tmpdir_cleanup_failure_only_logs_warning(self):
+        with mock.patch('agent_hub.adapters.base.shutil.rmtree', side_effect=OSError('busy')):
+            with self.assertLogs('agent_hub.adapters.base', level='WARNING') as logs:
+                with task_tmpdir(prefix='hub-test-warn-') as created:
+                    created_path = Path(created)
+                    self.assertTrue(created_path.is_dir())
+        self.assertTrue(any('清理任务临时目录失败' in msg for msg in logs.output))
+        # Clean up the real dir now that rmtree mock is gone.
+        if created_path.exists():
+            created_path.rmdir()
 
     def test_config_network_access_parsing_and_cli_args(self):
         with tempfile.TemporaryDirectory() as td:
@@ -262,7 +415,8 @@ class CodexSandboxTests(unittest.TestCase):
                     loaded[name].command({'prompt': 'edit', 'mode': 'edit_worktree', 'workspace': str(wt)})
                 )
                 self.assertEqual(edit_ov['sandbox_mode'], '"workspace-write"')
-                self.assertEqual(edit_ov['sandbox_workspace_write.network_access'], expected_net)
+                self.assertEqual(edit_ov['default_permissions'], '"hub_ws"')
+                self.assertEqual(edit_ov['permissions.hub_ws.network.enabled'], expected_net)
 
                 ro_ov = _extract_c_overrides(
                     loaded[name].command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt)})
@@ -322,7 +476,7 @@ class CodexSandboxTests(unittest.TestCase):
                 loaded['codex_full_ro_on'].command({'prompt': 'edit', 'mode': 'edit_worktree', 'workspace': str(wt)})
             )
             self.assertEqual(full_edit_ov['sandbox_mode'], '"danger-full-access"')
-            self.assertNotIn('sandbox_workspace_write.writable_roots', full_edit_ov)
+            self.assertNotIn('default_permissions', full_edit_ov)
             full_ro_ov = _extract_c_overrides(
                 loaded['codex_full_ro_on'].command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt)})
             )
@@ -383,7 +537,6 @@ class CodexSandboxTests(unittest.TestCase):
                             self.assertTrue(policy['allows_write'])
                             self.assertIn('无沙箱', policy['scope_note'])
                             self.assertNotIn('default_permissions', overrides)
-                            self.assertNotIn('sandbox_workspace_write.writable_roots', overrides)
                             if mode != 'edit_worktree':
                                 self.assertIn('danger-full-access', policy['scope_note'])
                         elif cli_sandbox == 'read-only':
@@ -397,9 +550,51 @@ class CodexSandboxTests(unittest.TestCase):
                             self.assertTrue(policy['enforced'])
                             self.assertTrue(policy['os_sandbox'])
                             self.assertTrue(policy['allows_write'])
-                            self.assertIn('sandbox_workspace_write.writable_roots', overrides)
+                            self.assertEqual(overrides.get('default_permissions'), '"hub_ws"')
                         else:
                             self.fail(f'Unexpected CLI sandbox_mode: {cli_sandbox!r}')
+
+    def test_probe_script_dry_run_safe_and_unknown_detection(self):
+        script_path = Path(__file__).resolve().parents[1] / 'scripts' / 'probe_codex_sandbox.py'
+        spec = importlib.util.spec_from_file_location('probe_codex_sandbox', script_path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as td:
+            main_repo, wt, common, _ = _make_git_worktree(td)
+            task_tmp = Path(td) / 'task_tmp'
+            task_tmp.mkdir()
+            targets = {
+                'ws_file': wt / 'ws.txt',
+                'task_tmp_file': task_tmp / 't.txt',
+                'slash_tmp_file': Path(td) / 'fake_slash_tmp.txt',
+                'home_file': Path(td) / 'fake_home.txt',
+                'main_file': main_repo / 'm.txt',
+                'hook_file': Path(common) / 'hooks' / 'h',
+            }
+            head_before = _git('rev-parse', 'HEAD', cwd=wt)
+            # Missing attempt records -> UNKNOWN (never DENY).
+            unknown = mod._measure_actual(wt, targets, head_before, {})
+            self.assertEqual(unknown['write_home'], 'UNKNOWN')
+            self.assertEqual(unknown['write_common_hooks'], 'UNKNOWN')
+
+            # Verified failed attempt -> DENY; actual file creation -> ALLOW even without marker.
+            targets['task_tmp_file'].write_text('ok', encoding='utf-8')
+            attempts = {
+                'write_home': ('DENY', 1),
+                'write_common_hooks': ('DENY', 1),
+                'write_slash_tmp': ('ALLOW', 0),  # claimed ALLOW but file absent -> UNKNOWN
+            }
+            measured = mod._measure_actual(wt, targets, head_before, attempts)
+            self.assertEqual(measured['write_task_tmpdir'], 'ALLOW')
+            self.assertEqual(measured['write_home'], 'DENY')
+            self.assertEqual(measured['write_common_hooks'], 'DENY')
+            self.assertEqual(measured['write_slash_tmp'], 'UNKNOWN')
+
+            # Dry-run exits 0 and uses random paths without deleting pre-existing files.
+            with contextlib.redirect_stdout(io.StringIO()):
+                rc = mod.main(['--workdir', td])
+            self.assertEqual(rc, 0)
 
 
 if __name__ == '__main__':
