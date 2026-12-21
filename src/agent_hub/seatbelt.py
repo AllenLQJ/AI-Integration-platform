@@ -262,9 +262,9 @@ def validated_lexical_allow_path(path, *, root, kind):
                 raise HubError(
                     'SANDBOX_UNAVAILABLE',
                     f'Agy state path realpath escapes antigravity-cli: {text} -> {real}',
-                )
+                ) from None
             return text
-        raise HubError('SANDBOX_UNAVAILABLE', f'Agy state directory does not exist: {text}')
+        raise HubError('SANDBOX_UNAVAILABLE', f'Agy state directory does not exist: {text}') from None
     except OSError as error:
         raise HubError('SANDBOX_UNAVAILABLE', f'Failed to lstat agy state path: {text}: {error}') from None
 

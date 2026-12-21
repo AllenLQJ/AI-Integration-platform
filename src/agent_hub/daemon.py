@@ -156,7 +156,7 @@ class InstanceLock:
                 fcntl.flock(self.file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.file.close()
-            raise HubError('ALREADY_RUNNING', '同一数据目录已有后台服务')
+            raise HubError('ALREADY_RUNNING', '同一数据目录已有后台服务') from None
     def close(self):
         self.file.close()
 

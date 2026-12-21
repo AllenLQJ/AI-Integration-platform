@@ -3,10 +3,10 @@
 Plugins run as the Hub user. Validation is a compatibility boundary, not a sandbox.
 Installing a distribution alone never opts it into execution.
 """
+from collections.abc import Callable
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
-from typing import Callable
 import json
 import os
 import re

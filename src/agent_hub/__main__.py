@@ -235,7 +235,7 @@ def main():
                       client.call('get_work_item', {'task_id': args.tool}) if args.command == 'show' else status(client))
         except HubError as error:
             print(json.dumps({'error': error.payload()}, ensure_ascii=False))
-            raise SystemExit(1)
+            raise SystemExit(1) from None
         if args.command == 'show':
             from .verification import render
             print(render(result))

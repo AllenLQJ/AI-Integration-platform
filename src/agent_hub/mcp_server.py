@@ -309,7 +309,12 @@ def verify_task(request_id: str, task_id: str, controller_id: str | None = None,
     return invoke('verify_task', locals())
 
 
-from .work_item_view import DETAIL_EVENT_KINDS, WORK_ITEM_MESSAGE_CHARS, compact_work_item
+# Re-exported for backwards compatibility (e.g. tests/test_wait_mcp.py).
+from .work_item_view import (
+    DETAIL_EVENT_KINDS as DETAIL_EVENT_KINDS,
+    WORK_ITEM_MESSAGE_CHARS as WORK_ITEM_MESSAGE_CHARS,
+    compact_work_item as compact_work_item,
+)
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

@@ -5,15 +5,17 @@
 Creates a detached worktree outside the repository, verifies `git rev-parse HEAD`
 equals the requested commit, then runs the same suites as CI:
   1. scripts/sync_skills.py --check
-  2. PYTHONPATH=src <python> -m unittest discover -s tests, one process per test
+  2. <python> -m ruff check src scripts tests
+  3. PYTHONPATH=src <python> -m unittest discover -s tests, one process per test
      module across --jobs workers (default: CPU count; --jobs 1 runs one discover)
-  3. node --test tests/frontend/*.mjs   (skipped with a note if node is missing)
+  4. node --test tests/frontend/*.mjs   (skipped with a note if node is missing)
 Only the last lines of each step are printed, prefixed by the full SHA, so the
 result can be archived next to the review. The worktree is removed unless
 --keep. Exit code: 0 all passed, 1 a step failed, 2 setup error.
 Uses the interpreter running this script; run it with the project .venv.
 """
 import argparse
+import importlib.util
 import os
 import re
 import shutil
@@ -40,6 +42,15 @@ def run_step(name, argv, cwd, env_extra, tail, summary_prefixes=()):
     for line in picked or lines[-tail:]:
         print('    ' + line)
     return completed.returncode == 0
+
+
+def run_ruff_step(cwd, tail):
+    if importlib.util.find_spec('ruff') is None:
+        print('--- ruff check: FAIL (ruff not installed)')
+        print(f'    Install dev dependencies: {sys.executable} -m pip install ".[dev]"')
+        return False
+    return run_step('ruff check', [sys.executable, '-m', 'ruff', 'check', 'src', 'scripts', 'tests'],
+                    cwd, {}, tail)
 
 
 def _test_env(extra):
@@ -143,6 +154,7 @@ def main(argv=None):
         elif frontend:
             print('--- frontend node --test: SKIPPED (node not found)')
         results = [run_step(name, cmd, worktree, env, args.tail, pick) for name, cmd, env, pick in steps[:1]]
+        results.append(run_ruff_step(worktree, args.tail))
         if args.jobs > 1:
             results.append(run_unittest_parallel(worktree, args.jobs, args.tail))
         results += [run_step(name, cmd, worktree, env, args.tail, pick) for name, cmd, env, pick in steps[1:]]

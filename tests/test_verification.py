@@ -1659,7 +1659,7 @@ class VerificationBatchTests(unittest.TestCase):
                            (str(i), str(i), 'd', 'succeeded', data, i, i))
 
     def test_startup_batches_history_and_preserves_existing_verdicts(self):
-        verification = Verification(self.store, None)
+        Verification(self.store, None)
         self.seed(100)
         with self.store.connection(write=True) as db:
             db.execute('INSERT INTO verifications VALUES(?,?,?)', ('0', 'passed', '{"evidence":"kept"}'))

@@ -85,7 +85,6 @@ class TimelineProjectionTests(unittest.TestCase):
             'message': 'v2 full', 'role': 'assistant', 'provider_message_id': 'm9', 'provider_revision': 2})
         chain = self.chains.detail(b['id'])
         self.assertEqual(len([e for e in chain['timeline'] if e.get('operation_id') == 'shared']), 2)
-        msgs = [e for e in chain['timeline'] if e.get('provider_message_id') == 'm9']
         # Messages come from dashboard message projection; revision fields preserved when present.
         texts = [m['text'] for m in chain['messages'] if m.get('provider_message_id') == 'm9']
         self.assertTrue(any('v2' in t for t in texts) or any(e.get('text') == 'v2 full' for e in chain['timeline']))
