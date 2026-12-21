@@ -24,7 +24,7 @@ sequenceDiagram
 ## 关键设计选择
 
 - **工作项租约 vs 旧的按根租约**：`agent_hub.verification.Verification.claim` 通过 `_resolve_lease_target_db` 优先解析工作项：若目标属于 `work_items` 或任务链已关联 `work_item_id`，租约写入 `work_item_controllers` 表，覆盖该工作项下全部开发、审核、返工任务；仅历史无工作项任务回退到按 `root_task_id` 写入 `controllers` 表。
-- **epoch 连续性**：任务从旧按根租约迁移或关联到工作项时，`agent_hub.verification.Verification._max_member_legacy_epoch_db` 会查询所有成员根任务在 `controllers` 中的最大 `epoch`，新 epoch 取 `max(current_epoch, legacy_max) + 1`，保证即使发生工作项合并/迁移，旧 epoch 也绝不会复燃。
+- **epoch 连续性与生效时机**：`epoch` **仅在调用 `agent_hub.verification.Verification.claim` 时递增**，`link_task` 等关联操作不会递增 `epoch`。当对工作项执行 `claim` 时，`agent_hub.verification.Verification._max_member_legacy_epoch_db` 查询该工作项所有成员根任务在旧 `controllers` 表中的最大 `epoch`，新 `epoch` 取 `max(current_epoch, legacy_max) + 1`，确保从旧按根租约接管或迁入工作项后旧 `epoch` 绝不复燃。若待关联任务的祖先或后代已归属其他工作项，`agent_hub.work_items.WorkItems.link_task` 在写入时直接以 `WORK_ITEM_CONFLICT` 拒绝跨工作项关联，不支持合并不同工作项。
 - **锁集合与重解析**：`agent_hub.verification.Verification.lease_lock_keys`（内部 `agent_hub.verification.Verification._lease_lock_keys_db`）按规范排序生成 `wi:<wid>` 与 `task:<root>` 锁键；`claim` 时通过 `agent_hub.verification.Verification._work_item_member_roots_db` 收集全部成员根任务（含 `work_item_members` 与旧 `tasks.data.work_item_id`）。`agent_hub.verification.Verification.lease_locks` 加锁后立即重新解析锁键，若并发 `link_task` 导致锁集合变化则释放全部锁重试（最多 8 次，仍不稳则报 `CONTROLLER_STALE` 失败关闭）。
 - **类型强校验（MCP StrictInt）**：`src/agent_hub/mcp_server.py` 对所有受控工具的 `controller_epoch` 参数使用 `pydantic.StrictInt`，服务端 `agent_hub.verification.Verification._validate_lease` 同样用 `type(controller_epoch) is not int` 检查，拒绝布尔值 `True/False` 或字符串伪装整数。
 

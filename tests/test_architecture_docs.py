@@ -39,22 +39,70 @@ def _has_string_literal_in_method(path: Path, class_name: str, method_name: str,
     return False
 
 
-def _extract_state_diagram_states(doc_path: Path) -> set[str]:
+def _extract_state_diagram_edges(doc_path: Path) -> set[tuple[str, str]]:
     text = doc_path.read_text(encoding='utf-8')
     match = re.search(r'```mermaid\s*\n\s*stateDiagram-v2\b(.*?)```', text, re.DOTALL)
     if not match:
         raise AssertionError(f'{doc_path.relative_to(REPO_ROOT)} 缺少 stateDiagram-v2 Mermaid 代码块')
     body = match.group(1)
-    states: set[str] = set()
+    edges: set[tuple[str, str]] = set()
     transition_re = re.compile(r'^\s*([A-Za-z0-9_\[\]\*]+)\s*-->\s*([A-Za-z0-9_\[\]\*]+)(?:\s*:.*)?$')
     for line in body.splitlines():
         m = transition_re.match(line)
         if not m:
             continue
-        for endpoint in (m.group(1), m.group(2)):
-            if endpoint != '[*]':
-                states.add(endpoint)
-    return states
+        edges.add((m.group(1), m.group(2)))
+    return edges
+
+
+def _extract_result_fields_states(gateway_path: Path) -> set[str]:
+    tree = ast.parse(gateway_path.read_text(encoding='utf-8'), filename=str(gateway_path))
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == 'result_fields':
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Compare) and any(isinstance(op, ast.NotIn) for op in sub.ops):
+                    for comp in sub.comparators:
+                        if isinstance(comp, ast.Set):
+                            return {
+                                elt.value
+                                for elt in comp.elts
+                                if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            }
+    raise AssertionError(f'无法在 {gateway_path.relative_to(REPO_ROOT)} 的 result_fields 中解析状态集合')
+
+
+# 按 src/agent_hub/{scheduler,service,store}.py 核实的关键状态迁移边清单；
+# 增删核心状态流转时需同步更新此处与 docs/architecture/task-state-machine.md。
+REQUIRED_STATE_TRANSITIONS = {
+    ('[*]', 'queued'),
+    ('queued', 'running'),
+    ('running', 'queued'),
+    ('queued', 'cancelled'),
+    ('queued', 'failed'),
+    ('queued', 'interrupted'),
+    ('running', 'waiting_for_user'),
+    ('waiting_for_user', 'running'),
+    ('running', 'cancelling'),
+    ('waiting_for_user', 'cancelling'),
+    ('running', 'succeeded'),
+    ('running', 'failed'),
+    ('running', 'timed_out'),
+    ('running', 'cancelled'),
+    ('running', 'delivery_unknown'),
+    ('running', 'interrupted'),
+    ('waiting_for_user', 'timed_out'),
+    ('waiting_for_user', 'cancelled'),
+    ('waiting_for_user', 'failed'),
+    ('waiting_for_user', 'interrupted'),
+    ('waiting_for_user', 'delivery_unknown'),
+    ('cancelling', 'cancelled'),
+    ('cancelling', 'timed_out'),
+    ('cancelling', 'failed'),
+    ('cancelling', 'interrupted'),
+    ('cancelling', 'delivery_unknown'),
+    ('interrupted', 'succeeded'),
+    ('delivery_unknown', 'succeeded'),
+}
 
 
 def _defined_symbols_in_file(path: Path) -> tuple[set[str], dict[str, set[str]]]:
@@ -90,6 +138,7 @@ class ArchitectureDocsTests(unittest.TestCase):
     def test_state_machine_matches_code_states(self):
         models_path = REPO_ROOT / 'src' / 'agent_hub' / 'models.py'
         store_path = REPO_ROOT / 'src' / 'agent_hub' / 'store.py'
+        gateway_path = REPO_ROOT / 'src' / 'agent_hub' / 'gateway.py'
         doc_path = ARCH_DIR / 'task-state-machine.md'
 
         terminal = _extract_frozenset_strings(models_path, 'TERMINAL')
@@ -99,7 +148,17 @@ class ArchitectureDocsTests(unittest.TestCase):
             'src/agent_hub/store.py 的 Store.create 中未找到初始状态 queued',
         )
         code_states = terminal | worker_held | {'queued'}
-        doc_states = _extract_state_diagram_states(doc_path)
+        gateway_states = _extract_result_fields_states(gateway_path)
+        self.assertEqual(
+            code_states,
+            gateway_states,
+            f'gateway.result_fields 状态集合与 models/store 不一致：'
+            f'仅在 models/store={sorted(code_states - gateway_states)}，'
+            f'仅在 gateway={sorted(gateway_states - code_states)}',
+        )
+
+        doc_edges = _extract_state_diagram_edges(doc_path)
+        doc_states = {ep for edge in doc_edges for ep in edge if ep != '[*]'}
 
         missing = sorted(code_states - doc_states)
         extra = sorted(doc_states - code_states)
@@ -108,6 +167,29 @@ class ArchitectureDocsTests(unittest.TestCase):
             ([], []),
             f'请同步更新 docs/architecture/task-state-machine.md 的 stateDiagram-v2 状态图：'
             f'文档缺失状态={missing}，文档多出不存在的状态={extra}',
+        )
+
+        missing_edges = sorted(REQUIRED_STATE_TRANSITIONS - doc_edges)
+        self.assertEqual(
+            missing_edges,
+            [],
+            f'docs/architecture/task-state-machine.md 缺少关键状态迁移边：{missing_edges}',
+        )
+
+        reconcile_allowed = {('interrupted', 'succeeded'), ('delivery_unknown', 'succeeded')}
+        forbidden_edges = sorted(
+            (src, dst)
+            for (src, dst) in doc_edges
+            if (
+                (src in terminal and dst != '[*]' and (src, dst) not in reconcile_allowed)
+                or (src == 'queued' and dst in {'succeeded', 'waiting_for_user', 'cancelling', 'timed_out', 'delivery_unknown'})
+                or (dst == 'queued' and src not in {'[*]', 'running'})
+            )
+        )
+        self.assertEqual(
+            forbidden_edges,
+            [],
+            f'docs/architecture/task-state-machine.md 出现不可能的状态迁移边：{forbidden_edges}',
         )
 
     def test_backtick_paths_and_symbols_exist(self):
