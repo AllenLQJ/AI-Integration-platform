@@ -8,6 +8,14 @@ Standard library only; does not import agent_hub and never modifies Hub data or 
 Notes on JSON schema:
     - ``escalation_rate.cases[].tier`` is ``null`` (``None`` in Python) when the item tier
       cannot be determined, rather than the string ``"unknown"``.
+
+Known limitations (heuristic text classification):
+    - Review verdicts, P1 counts, "regression" lines, blocked-review reasons (quota/env)
+      and escalation reasons are parsed from free-form review/checkpoint text with keyword
+      rules. Wording such as "回退根租约" or "对 HTTP 429 响应未做重试" can still be
+      misclassified; treat per-item numbers as indicative, not exact.
+    - Metrics are advisory only. Routing must not be changed automatically from them,
+      and recommendations are suppressed when sample sizes are below the minimum.
 """
 
 from __future__ import annotations
