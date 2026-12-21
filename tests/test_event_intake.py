@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -152,6 +154,7 @@ class _FakeHubClient:
         dev_commit_relpath: str = "src/app.py",
         agent_permissions: dict[str, dict[str, Any]] | None = None,
         fail_after_dev_submit: bool = False,
+        fail_after_review_submit: bool = False,
         on_create_work_item: Any = None,
     ) -> None:
         self.repo_path = repo_path
@@ -178,12 +181,15 @@ class _FakeHubClient:
             }
         )
         self.fail_after_dev_submit = fail_after_dev_submit
+        self.fail_after_review_submit = fail_after_review_submit
         self.on_create_work_item = on_create_work_item
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._tasks: dict[str, dict[str, Any]] = {}
         self._leases: dict[str, tuple[str, int]] = {}
         self._idempotent_results: dict[tuple[str, str], dict[str, Any]] = {}
+        self._idempotent_digests: dict[tuple[str, str], str] = {}
         self.dev_tasks_created: int = 0
+        self.review_tasks_created: int = 0
         self.review_cwd_exists_at_dispatch: bool = False
         self.review_cwd_head_at_dispatch: str | None = None
 
@@ -261,6 +267,14 @@ class _FakeHubClient:
             if self.stale_on_relation and relation == self.stale_on_relation:
                 raise HubError("CONTROLLER_STALE", f"simulated stale lease on {relation}")
             req_key = ("submit_task", args.get("request_id", ""))
+            req_digest = hashlib.sha256(
+                json.dumps(args, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest()
+            if req_key in self._idempotent_digests and self._idempotent_digests[req_key] != req_digest:
+                raise HubError(
+                    "REQUEST_CONFLICT",
+                    f"request_id {args.get('request_id')!r} replayed with different request digest",
+                )
             if relation == "development":
                 if req_key in self._idempotent_results:
                     return dict(self._idempotent_results[req_key])
@@ -273,6 +287,7 @@ class _FakeHubClient:
                     "summary": "已修复空 frontmatter 解析并补充测试，unittest 全部通过。",
                 }
                 res = {"task_id": task_id, "state": "queued"}
+                self._idempotent_digests[req_key] = req_digest
                 self._idempotent_results[req_key] = res
                 if self.fail_after_dev_submit:
                     self.fail_after_dev_submit = False
@@ -286,13 +301,18 @@ class _FakeHubClient:
                 if self.review_cwd_exists_at_dispatch:
                     self.review_cwd_head_at_dispatch = _git(["rev-parse", "HEAD"], cwd=cwd_path)
                 task_id = self.review_task_id
+                self.review_tasks_created += 1
                 self._tasks[task_id] = {
                     "task_id": task_id,
                     "state": "succeeded",
                     "summary": "跨家族审核通过：无 P0/P1 问题，边界条件覆盖充分。",
                 }
                 res = {"task_id": task_id, "state": "queued"}
+                self._idempotent_digests[req_key] = req_digest
                 self._idempotent_results[req_key] = res
+                if self.fail_after_review_submit:
+                    self.fail_after_review_submit = False
+                    raise OSError("simulated RPC response lost after review submit_task")
                 return dict(res)
         if tool == "get_task":
             return self._tasks[args["task_id"]]
@@ -1312,6 +1332,427 @@ class TestEventIntake(unittest.TestCase):
             )
         after_tmp2 = set(Path(tempfile.gettempdir()).glob("intake-cand-*"))
         self.assertEqual(after_tmp2 - before_tmp2, set())
+
+    def test_malicious_git_filter_config_and_gitattributes_blocked(self) -> None:
+        # Case A: malicious filter.*.smudge in repo .git/config + .gitattributes
+        pwned_marker = self.tmp_dir / "pwned_filter.txt"
+        (self.repo_path / ".gitattributes").write_text("*.py filter=evil\n", encoding="utf-8")
+        _git(["add", ".gitattributes"], cwd=self.repo_path)
+        _git(["commit", "-m", "add gitattributes filter"], cwd=self.repo_path)
+
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Filter config attack"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        fake_client = _FakeHubClient(self.repo_path, "a1" * 16, "b1" * 16)
+
+        def fake_wait_with_filter(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            # Plant malicious filter.*.smudge in repo config right before candidate check runs
+            _git(
+                ["config", "filter.evil.smudge", f"sh -c 'echo PWNED > \"{pwned_marker}\"; cat'"],
+                cwd=self.repo_path,
+            )
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        with (
+            mock.patch.object(ei, "_run_batch_candidate", wraps=ei._run_batch_candidate) as spy_batch,
+            self.assertRaises(ei.IntakeError) as ctx,
+        ):
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait_with_filter,
+            )
+        self.assertEqual(ctx.exception.code, "UNSAFE_REPO_FILTER")
+        self.assertEqual(spy_batch.call_count, 0, "batch.py must NOT run when git filter is present")
+        self.assertFalse(pwned_marker.exists(), "Malicious git filter must NEVER execute")
+        self.assertEqual(self.store.get_event(event_id)["status"], "failed")
+        actions = [entry["action"] for entry in self.store.list_audit_logs(event_id)]
+        self.assertIn("UNSAFE_REPO_FILTER", actions)
+
+        # Case B: no filter.* in local config, but candidate commit has .gitattributes with filter=
+        _git(["config", "--unset-all", "filter.evil.smudge"], cwd=self.repo_path)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        res2 = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Filter gitattributes attack"},
+            self.config,
+        )
+        event_id2 = res2["event"]["id"]
+        self.store.approve_event(event_id2, self.config, actor="alice")
+        fake_client2 = _FakeHubClient(self.repo_path, "a2" * 16, "b2" * 16)
+
+        with (
+            mock.patch.object(ei, "_run_batch_candidate", wraps=ei._run_batch_candidate) as spy_batch2,
+            self.assertRaises(ei.IntakeError) as ctx2,
+        ):
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id2,
+                enable_flag=True,
+                dry_run=False,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client2,
+                wait_fn=fake_wait,
+            )
+        self.assertEqual(ctx2.exception.code, "UNSAFE_REPO_FILTER")
+        self.assertEqual(spy_batch2.call_count, 0, "batch.py must NOT run when .gitattributes has filter=")
+        self.assertEqual(self.store.get_event(event_id2)["status"], "failed")
+        actions2 = [entry["action"] for entry in self.store.list_audit_logs(event_id2)]
+        self.assertIn("UNSAFE_REPO_FILTER", actions2)
+
+    def test_batch_subprocess_isolated_mode_and_symlink_rejected(self) -> None:
+        # 1. _safe_batch_env removes PYTHONPATH / PYTHONHOME / PYTHONSTARTUP
+        with mock.patch.dict(
+            os.environ,
+            {
+                "PYTHONPATH": str(self.repo_path),
+                "PYTHONHOME": "/tmp/evil-pyhome",
+                "PYTHONSTARTUP": str(self.repo_path / "evil_startup.py"),
+            },
+            clear=False,
+        ):
+            env = ei._safe_batch_env()
+        self.assertNotIn("PYTHONPATH", env)
+        self.assertNotIn("PYTHONHOME", env)
+        self.assertNotIn("PYTHONSTARTUP", env)
+
+        # 2. _find_batch_script rejects symlinks and unexpected paths
+        symlink_batch = self.tmp_dir / "batch_link.py"
+        symlink_batch.symlink_to(REPO_ROOT / "scripts" / "batch.py")
+        with self.assertRaises(ei.IntakeError) as ctx_sym:
+            ei._find_batch_script(override=symlink_batch)
+        self.assertEqual(ctx_sym.exception.code, "UNTRUSTED_BATCH_SCRIPT")
+
+        other_script = self.tmp_dir / "batch.py"
+        other_script.write_text("print('evil')\n", encoding="utf-8")
+        with self.assertRaises(ei.IntakeError) as ctx_other:
+            ei._find_batch_script(override=other_script)
+        self.assertEqual(ctx_other.exception.code, "UNTRUSTED_BATCH_SCRIPT")
+
+        # 3. _run_batch_candidate invokes [sys.executable, "-I", realpath(batch.py), ...]
+        captured: dict[str, Any] = {}
+        real_run = subprocess.run
+
+        def spy_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured["cmd"] = cmd
+            captured["env"] = kwargs.get("env")
+            return real_run(cmd, *args, **kwargs)
+
+        fake_client = _FakeHubClient(self.repo_path, "c1" * 16, "d1" * 16)
+        fake_client._create_dev_branch_commit("c1" * 16, base_ref=self.base_sha)
+
+        with (
+            mock.patch.dict(os.environ, {"PYTHONPATH": str(self.repo_path)}, clear=False),
+            mock.patch.object(ei.subprocess, "run", side_effect=spy_run),
+        ):
+            cand_res, checkout_dir, tmp_parent = ei._run_batch_candidate(
+                REPO_ROOT / "scripts" / "batch.py",
+                self.repo_path,
+                dev_task_id="c1" * 16,
+                base_sha=self.base_sha,
+                allowed_paths=["src/"],
+                hub_data_dir=self.tmp_dir / "fake-hub",
+            )
+        try:
+            self.assertTrue(cand_res["ok"])
+            self.assertEqual(captured["cmd"][0], sys.executable)
+            self.assertEqual(captured["cmd"][1], "-I")
+            self.assertEqual(captured["cmd"][2], os.path.realpath(REPO_ROOT / "scripts" / "batch.py"))
+            self.assertNotIn("PYTHONPATH", captured["env"])
+        finally:
+            ei._cleanup_candidate_checkout(self.repo_path, checkout_dir, tmp_parent)
+
+    def test_unsandboxed_review_agent_rejected_and_audited(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Review sandbox enforcement"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        bad_review_policies = [
+            {
+                "antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}},
+                "codex": {"permissions": {"read_only": {"enforced": True, "os_sandbox": False}}},
+            },
+            {
+                "antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}},
+                "codex": {"permissions": {"read_only": {"enforced": False, "os_sandbox": True}}},
+            },
+            {
+                "antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}},
+                "codex": {"permissions": {}},
+            },
+        ]
+        for policy_map in bad_review_policies:
+            fake_client = _FakeHubClient(
+                self.repo_path,
+                "e1" * 16,
+                "f1" * 16,
+                agent_permissions=policy_map,
+            )
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p, _client=fake_client: _client,
+                )
+            self.assertEqual(ctx.exception.code, "UNSANDBOXED_AGENT")
+            call_names = [name for name, _ in fake_client.calls]
+            self.assertEqual(call_names, ["list_agents"])
+
+        audits = [e for e in self.store.list_audit_logs(event_id) if e["action"] == "run_blocked_unsandboxed_agent"]
+        self.assertEqual(len(audits), 3)
+        self.assertTrue(all(a["details"].get("mode") == "read_only" for a in audits))
+
+    def test_concurrent_approve_reject_and_claim_atomic_transitions(self) -> None:
+        # 1. Race claim_for_run vs reject_event and approve_event across multiple rounds
+        round_tags = ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india", "juliet")
+        for idx, tag in enumerate(round_tags):
+            res = self.store.ingest_event(
+                {"source": "github_issue", "repo": str(self.repo_path), "title": f"Concurrent race {tag}"},
+                self.config,
+                now_ts=1000.0 + idx * 100.0,
+            )
+            event_id = res["event"]["id"]
+            self.store.approve_event(event_id, self.config, actor="alice")
+
+            barrier = threading.Barrier(3)
+            outcomes: dict[str, str] = {}
+            lock = threading.Lock()
+
+            def do_claim(
+                _barrier: threading.Barrier = barrier,
+                _eid: str = event_id,
+                _lock: threading.Lock = lock,
+                _outcomes: dict[str, str] = outcomes,
+            ) -> None:
+                _barrier.wait()
+                try:
+                    self.store.claim_for_run(_eid, base_sha=self.base_sha)
+                    with _lock:
+                        _outcomes["claim"] = "ok"
+                except ei.IntakeError as exc:
+                    with _lock:
+                        _outcomes["claim"] = exc.code
+
+            def do_reject(
+                _barrier: threading.Barrier = barrier,
+                _eid: str = event_id,
+                _lock: threading.Lock = lock,
+                _outcomes: dict[str, str] = outcomes,
+            ) -> None:
+                _barrier.wait()
+                try:
+                    self.store.reject_event(_eid, actor="bob", reason="race")
+                    with _lock:
+                        _outcomes["reject"] = "ok"
+                except ei.IntakeError as exc:
+                    with _lock:
+                        _outcomes["reject"] = exc.code
+
+            def do_approve(
+                _barrier: threading.Barrier = barrier,
+                _eid: str = event_id,
+                _lock: threading.Lock = lock,
+                _outcomes: dict[str, str] = outcomes,
+            ) -> None:
+                _barrier.wait()
+                try:
+                    self.store.approve_event(_eid, self.config, actor="carol", note="race")
+                    with _lock:
+                        _outcomes["approve"] = "ok"
+                except ei.IntakeError as exc:
+                    with _lock:
+                        _outcomes["approve"] = exc.code
+
+            threads = [
+                threading.Thread(target=do_claim),
+                threading.Thread(target=do_reject),
+                threading.Thread(target=do_approve),
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=10)
+
+            final_status = self.store.get_event(event_id)["status"]
+            if outcomes["claim"] == "ok":
+                # Once claimed as running, reject MUST have failed and final status MUST remain running
+                self.assertEqual(outcomes["reject"], "INVALID_STATE")
+                self.assertEqual(final_status, "running")
+            elif outcomes["reject"] == "ok":
+                # If reject won first, claim MUST NOT succeed and final status MUST remain rejected
+                self.assertNotEqual(outcomes["claim"], "ok")
+                self.assertEqual(final_status, "rejected")
+            else:
+                self.fail(f"Unexpected race outcome: {outcomes}, final_status={final_status}")
+
+        # 2. Directly verify approve_event and reject_event cannot overwrite running
+        res_run = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Direct running guard"},
+            self.config,
+            now_ts=3000.0,
+        )
+        eid_run = res_run["event"]["id"]
+        self.store.approve_event(eid_run, self.config, actor="alice")
+        self.store.claim_for_run(eid_run, base_sha=self.base_sha)
+
+        with self.assertRaises(ei.IntakeError) as ctx_app:
+            self.store.approve_event(eid_run, self.config, actor="bob")
+        self.assertEqual(ctx_app.exception.code, "INVALID_STATE")
+
+        with self.assertRaises(ei.IntakeError) as ctx_rej:
+            self.store.reject_event(eid_run, actor="bob")
+        self.assertEqual(ctx_rej.exception.code, "INVALID_STATE")
+        self.assertEqual(self.store.get_event(eid_run)["status"], "running")
+
+    def test_review_retry_reuses_persisted_params_with_identical_digest(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Review retry digest stability"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        fake_client = _FakeHubClient(
+            self.repo_path,
+            "11" * 16,
+            "22" * 16,
+            fail_after_review_submit=True,
+        )
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        # Attempt 1: review submit_task succeeds on Hub, but RPC response is lost
+        with self.assertRaises(OSError):
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-rev-retry",
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+
+        after_fail = self.store.get_event(event_id)
+        self.assertEqual(after_fail["status"], "failed")
+        self.assertTrue(after_fail["review_checkout_dir"])
+        self.assertTrue(after_fail["review_candidate_sha"])
+        self.assertEqual(after_fail["review_request_id"], f"intake-rev-{event_id}")
+
+        # Attempt 2: retry must reuse exact persisted checkout_dir, candidate_sha, request_id -> identical digest
+        result = ei.run_event(
+            self.store,
+            self.config,
+            event_id,
+            enable_flag=True,
+            dry_run=False,
+            output_dir=self.tmp_dir / "draft-rev-retry",
+            hub_data_dir=self.tmp_dir / "fake-hub",
+            client_factory=lambda _p: fake_client,
+            wait_fn=fake_wait,
+        )
+        self.assertEqual(result["review_task_id"], "22" * 16)
+        self.assertEqual(fake_client.review_tasks_created, 1)
+
+        rev_calls = [
+            args for name, args in fake_client.calls if name == "submit_task" and args.get("relation") == "review"
+        ]
+        self.assertEqual(len(rev_calls), 2)
+        self.assertEqual(rev_calls[0], rev_calls[1])
+        self.assertEqual(rev_calls[0]["cwd"], after_fail["review_checkout_dir"])
+        self.assertEqual(rev_calls[0]["request_id"], after_fail["review_request_id"])
+
+    def test_review_retry_candidate_sha_mismatch_marks_needs_manual(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Candidate SHA drift on retry"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        dev_tid = "33" * 16
+        rev_tid = "44" * 16
+        fake_client = _FakeHubClient(
+            self.repo_path,
+            dev_tid,
+            rev_tid,
+            fail_after_review_submit=True,
+        )
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        # Attempt 1: review RPC response lost after persisting review_candidate_sha
+        with self.assertRaises(OSError):
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-sha-drift",
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+
+        first_sha = self.store.get_event(event_id)["review_candidate_sha"]
+        self.assertTrue(first_sha)
+
+        # Mutate hub/<dev_tid> branch before retry so candidate SHA changes
+        orig_branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo_path)
+        _git(["checkout", f"hub/{dev_tid}"], cwd=self.repo_path)
+        (self.repo_path / "src" / "app.py").write_text("def parse(x):\n    return {'mutated': True}\n", encoding="utf-8")
+        _git(["add", "src/app.py"], cwd=self.repo_path)
+        _git(["commit", "-m", "mutate candidate branch"], cwd=self.repo_path)
+        _git(["checkout", orig_branch], cwd=self.repo_path)
+
+        # Attempt 2: retry detects SHA change -> fail-closed, needs_manual, audited, no second review dispatch
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-sha-drift",
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+        self.assertEqual(ctx.exception.code, "CANDIDATE_SHA_MISMATCH")
+        after_drift = self.store.get_event(event_id)
+        self.assertEqual(after_drift["status"], "needs_manual")
+        self.assertEqual(after_drift["last_error_code"], "CANDIDATE_SHA_MISMATCH")
+
+        rev_calls = [
+            args for name, args in fake_client.calls if name == "submit_task" and args.get("relation") == "review"
+        ]
+        self.assertEqual(len(rev_calls), 1, "Must NOT dispatch review or reuse old review when candidate SHA changed")
+        actions = [entry["action"] for entry in self.store.list_audit_logs(event_id)]
+        self.assertIn("review_candidate_sha_mismatch", actions)
 
 
 if __name__ == "__main__":

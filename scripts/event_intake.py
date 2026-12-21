@@ -656,6 +656,9 @@ class IntakeStore:
                     run_base_sha TEXT,
                     dev_task_id TEXT,
                     review_task_id TEXT,
+                    review_checkout_dir TEXT,
+                    review_candidate_sha TEXT,
+                    review_request_id TEXT,
                     draft_dir TEXT,
                     last_error_code TEXT,
                     first_seen_at REAL NOT NULL,
@@ -687,6 +690,9 @@ class IntakeStore:
                 ("controller_id", "TEXT"),
                 ("controller_epoch", "INTEGER"),
                 ("run_base_sha", "TEXT"),
+                ("review_checkout_dir", "TEXT"),
+                ("review_candidate_sha", "TEXT"),
+                ("review_request_id", "TEXT"),
                 ("last_error_code", "TEXT"),
             )
             for col_name, col_type in migrations:
@@ -727,6 +733,9 @@ class IntakeStore:
             "run_base_sha": row["run_base_sha"],
             "dev_task_id": row["dev_task_id"],
             "review_task_id": row["review_task_id"],
+            "review_checkout_dir": row["review_checkout_dir"],
+            "review_candidate_sha": row["review_candidate_sha"],
+            "review_request_id": row["review_request_id"],
             "draft_dir": row["draft_dir"],
             "last_error_code": row["last_error_code"],
             "first_seen_at": row["first_seen_at"],
@@ -1058,24 +1067,26 @@ class IntakeStore:
                 now_ts=ts,
             )
             raise IntakeError("REPO_NOT_ALLOWED", f"事件 {event_id} 仓库不在白名单内，无法批准: {perm_reason}")
-        if event["status"] == "rejected":
-            raise IntakeError("INVALID_STATE", f"事件 {event_id} 已被拒绝，无法批准")
-        if event["status"] == "running":
-            raise IntakeError("INVALID_STATE", f"事件 {event_id} 正在执行中，无法重复批准")
-        if event["status"] == "completed":
-            raise IntakeError("INVALID_STATE", f"事件 {event_id} 已完成，无需重复批准")
-        if event["status"] == "rate_limited":
-            raise IntakeError("RATE_LIMITED", f"事件 {event_id} 仍在限流队列中，请先执行 drain-queue")
 
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE events
                 SET status = 'approved', approved_by = ?, approved_at = ?, approval_note = ?, updated_at = ?
                 WHERE id = ?
+                  AND status IN ('pending_approval', 'approved', 'failed')
+                  AND permission_allowed = 1
                 """,
                 (actor, ts, note, ts, event_id),
             )
+            if cur.rowcount != 1:
+                row = conn.execute("SELECT status FROM events WHERE id = ?", (event_id,)).fetchone()
+                if row is None:
+                    raise IntakeError("EVENT_NOT_FOUND", f"未找到事件: {event_id}")
+                status = row["status"]
+                if status == "rate_limited":
+                    raise IntakeError("RATE_LIMITED", f"事件 {event_id} 仍在限流队列中，请先执行 drain-queue")
+                raise IntakeError("INVALID_STATE", f"事件 {event_id} 当前状态为 {status!r}，无法批准")
         updated = self.get_event(event_id)
         self.record_audit("approve", event_id=event_id, actor=actor, details={"note": note}, now_ts=ts)
         return updated
@@ -1089,20 +1100,30 @@ class IntakeStore:
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now_ts is None else now_ts
-        event = self.get_event(event_id)
-        if event["status"] == "running":
-            raise IntakeError("INVALID_STATE", f"事件 {event_id} 正在执行中，无法拒绝")
-        if event["status"] == "completed":
-            raise IntakeError("INVALID_STATE", f"事件 {event_id} 已完成，无法拒绝")
         with self._connect() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE events
                 SET status = 'rejected', rejected_by = ?, rejected_at = ?, rejection_reason = ?, updated_at = ?
                 WHERE id = ?
+                  AND status IN (
+                      'pending_approval',
+                      'approved',
+                      'failed',
+                      'rate_limited',
+                      'blocked_unallowed_repo',
+                      'needs_manual',
+                      'rejected'
+                  )
                 """,
                 (actor, ts, reason, ts, event_id),
             )
+            if cur.rowcount != 1:
+                row = conn.execute("SELECT status FROM events WHERE id = ?", (event_id,)).fetchone()
+                if row is None:
+                    raise IntakeError("EVENT_NOT_FOUND", f"未找到事件: {event_id}")
+                status = row["status"]
+                raise IntakeError("INVALID_STATE", f"事件 {event_id} 当前状态为 {status!r}，无法拒绝")
         updated = self.get_event(event_id)
         self.record_audit("reject", event_id=event_id, actor=actor, details={"reason": reason}, now_ts=ts)
         return updated
@@ -1117,27 +1138,7 @@ class IntakeStore:
         """Atomically transition an approved (or retryable failed) event into 'running'."""
         ts = time.time() if now_ts is None else now_ts
         with self._connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
-            if row is None:
-                raise IntakeError("EVENT_NOT_FOUND", f"未找到事件: {event_id}")
-            status = row["status"]
-            if status == "running":
-                raise IntakeError("ALREADY_RUNNING", f"事件 {event_id} 已在执行中，拒绝并发派发")
-            if status == "completed":
-                raise IntakeError("ALREADY_COMPLETED", f"事件 {event_id} 已完成，无需重复派发")
-            if status == "failed" and row["last_error_code"] == "CONTROLLER_STALE":
-                raise IntakeError(
-                    "CONTROLLER_STALE",
-                    f"事件 {event_id} 上次因主控租约过期停止，禁止自动重试或抢占",
-                )
-            retryable_failed = status == "failed" and bool(row["approved_by"])
-            if status != "approved" and not retryable_failed:
-                raise IntakeError(
-                    "NOT_APPROVED",
-                    f"事件 {event_id} 当前状态为 {status!r}，必须先经人工 approve 才能派发",
-                )
-            conn.execute(
+            cur = conn.execute(
                 """
                 UPDATE events
                 SET status = 'running',
@@ -1145,9 +1146,38 @@ class IntakeStore:
                     last_error_code = NULL,
                     updated_at = ?
                 WHERE id = ?
+                  AND (
+                      status = 'approved'
+                      OR (
+                          status = 'failed'
+                          AND approved_by IS NOT NULL
+                          AND approved_by != ''
+                          AND (last_error_code IS NULL OR last_error_code != 'CONTROLLER_STALE')
+                      )
+                  )
                 """,
                 (base_sha, ts, event_id),
             )
+            if cur.rowcount != 1:
+                row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+                if row is None:
+                    raise IntakeError("EVENT_NOT_FOUND", f"未找到事件: {event_id}")
+                status = row["status"]
+                if status == "running":
+                    raise IntakeError("ALREADY_RUNNING", f"事件 {event_id} 已在执行中，拒绝并发派发")
+                if status == "completed":
+                    raise IntakeError("ALREADY_COMPLETED", f"事件 {event_id} 已完成，无需重复派发")
+                if status == "needs_manual":
+                    raise IntakeError("NEEDS_MANUAL", f"事件 {event_id} 已标记为 needs_manual，需人工介入处理")
+                if status == "failed" and row["last_error_code"] == "CONTROLLER_STALE":
+                    raise IntakeError(
+                        "CONTROLLER_STALE",
+                        f"事件 {event_id} 上次因主控租约过期停止，禁止自动重试或抢占",
+                    )
+                raise IntakeError(
+                    "NOT_APPROVED",
+                    f"事件 {event_id} 当前状态为 {status!r}，必须先经人工 approve 才能派发",
+                )
             updated = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
             return self._row_to_event(updated)
 
@@ -1162,6 +1192,9 @@ class IntakeStore:
         run_base_sha: str | None = None,
         dev_task_id: str | None = None,
         review_task_id: str | None = None,
+        review_checkout_dir: str | None = None,
+        review_candidate_sha: str | None = None,
+        review_request_id: str | None = None,
         draft_dir: str | None = None,
         last_error_code: str | None = None,
         now_ts: float | None = None,
@@ -1178,6 +1211,9 @@ class IntakeStore:
                     run_base_sha = COALESCE(?, run_base_sha),
                     dev_task_id = COALESCE(?, dev_task_id),
                     review_task_id = COALESCE(?, review_task_id),
+                    review_checkout_dir = COALESCE(?, review_checkout_dir),
+                    review_candidate_sha = COALESCE(?, review_candidate_sha),
+                    review_request_id = COALESCE(?, review_request_id),
                     draft_dir = COALESCE(?, draft_dir),
                     last_error_code = COALESCE(?, last_error_code),
                     updated_at = ?
@@ -1191,6 +1227,9 @@ class IntakeStore:
                     run_base_sha,
                     dev_task_id,
                     review_task_id,
+                    review_checkout_dir,
+                    review_candidate_sha,
+                    review_request_id,
                     draft_dir,
                     last_error_code,
                     ts,
@@ -1230,7 +1269,7 @@ def _slugify(text: str, max_len: int = 36) -> str:
 
 _UNTRUSTED_START = "<<<UNTRUSTED_EVENT_DATA>>>"
 _UNTRUSTED_END = "<<<END_UNTRUSTED_EVENT_DATA>>>"
-_TRUSTED_BATCH_SCRIPT = Path(__file__).resolve().parent / "batch.py"
+_TRUSTED_BATCH_SCRIPT = Path(os.path.realpath(Path(__file__).parent)) / "batch.py"
 
 
 def _sanitize_untrusted_text(value: str) -> str:
@@ -1314,19 +1353,32 @@ def build_review_prompt(
 
 
 def _find_batch_script(override: Path | None = None) -> Path | None:
-    """Resolve the trusted Hub scripts/batch.py; never execute scripts from target repositories."""
-    if override is not None:
-        return override if override.is_file() else None
-    if _TRUSTED_BATCH_SCRIPT.is_file():
-        return _TRUSTED_BATCH_SCRIPT
-    return None
+    """Resolve and verify the trusted Hub scripts/batch.py; reject symlinks or unexpected realpaths."""
+    expected = _TRUSTED_BATCH_SCRIPT
+    candidate = override if override is not None else expected
+    if candidate.is_symlink():
+        raise IntakeError(
+            "UNTRUSTED_BATCH_SCRIPT",
+            f"拒绝执行符号链接 batch.py 脚本: {candidate}",
+        )
+    real = Path(os.path.realpath(candidate))
+    if real != expected:
+        raise IntakeError(
+            "UNTRUSTED_BATCH_SCRIPT",
+            f"拒绝执行非可信路径 batch.py 脚本: 实际={real}, 预期={expected}",
+        )
+    if not real.is_file():
+        return None
+    return real
 
 
 def _safe_batch_env() -> dict[str, str]:
-    """Build hardened git environment for trusted batch.py indirect git calls."""
+    """Build hardened git & Python environment for trusted batch.py indirect git calls."""
     from agent_hub.workspaces import _SAFE_GIT_CONFIG, safe_git_env
 
     env = safe_git_env()
+    for py_key in ("PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP"):
+        env.pop(py_key, None)
     pairs: list[tuple[str, str]] = []
     idx = 0
     while idx < len(_SAFE_GIT_CONFIG):
@@ -1343,6 +1395,44 @@ def _safe_batch_env() -> dict[str, str]:
         env[f"GIT_CONFIG_KEY_{i}"] = key
         env[f"GIT_CONFIG_VALUE_{i}"] = val
     return env
+
+
+def _check_repo_git_filters(repo_path: Path, dev_task_id: str) -> tuple[bool, str]:
+    """Fail-closed check for git filter.* config or .gitattributes filter= entries before candidate checkout."""
+    cfg_proc = _run_git(["config", "--get-regexp", r"^filter\."], cwd=repo_path)
+    if cfg_proc.returncode == 0 or cfg_proc.stdout.strip():
+        sample = (cfg_proc.stdout.strip().splitlines() or ["filter.*"])[0]
+        return False, f"目标仓库 git config 存在 filter.* 驱动配置: {sample}"
+    if cfg_proc.returncode not in (0, 1):
+        detail = cfg_proc.stderr.strip() or f"exit {cfg_proc.returncode}"
+        return False, f"无法校验目标仓库 git filter 配置: {detail}"
+
+    task_ref = f"refs/heads/hub/{dev_task_id}"
+    ref_proc = _run_git(["rev-parse", "--verify", "--quiet", f"{task_ref}^{{commit}}"], cwd=repo_path)
+    if ref_proc.returncode != 0 or not ref_proc.stdout.strip():
+        return True, ""
+
+    ls_proc = _run_git(["ls-tree", "-r", "--name-only", task_ref], cwd=repo_path)
+    if ls_proc.returncode != 0:
+        detail = ls_proc.stderr.strip() or f"exit {ls_proc.returncode}"
+        return False, f"无法遍历候选提交文件树校验 .gitattributes: {detail}"
+
+    attr_paths = [
+        line for line in ls_proc.stdout.splitlines() if line == ".gitattributes" or line.endswith("/.gitattributes")
+    ]
+    for attr_path in attr_paths:
+        show_proc = _run_git(["show", f"{task_ref}:{attr_path}"], cwd=repo_path)
+        if show_proc.returncode != 0:
+            detail = show_proc.stderr.strip() or f"exit {show_proc.returncode}"
+            return False, f"无法读取候选提交 {attr_path}: {detail}"
+        for raw_line in show_proc.stdout.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "filter=" in stripped:
+                return False, f"候选提交 {attr_path} 包含 filter= 属性: {stripped}"
+
+    return True, ""
 
 
 def _cleanup_candidate_checkout(
@@ -1367,19 +1457,32 @@ def _run_batch_candidate(
     base_sha: str,
     allowed_paths: list[str],
     hub_data_dir: Path,
+    checkout_dir: Path | None = None,
 ) -> tuple[dict[str, Any], Path | None, Path | None]:
-    tmp_parent = Path(tempfile.mkdtemp(prefix="intake-cand-")).resolve()
-    checkout_dir = tmp_parent / "checkout"
+    trusted_script = _find_batch_script(override=batch_script)
+    if trusted_script is None:
+        raise IntakeError("UNTRUSTED_BATCH_SCRIPT", f"可信 batch.py 脚本不存在: {batch_script}")
+
+    if checkout_dir is not None:
+        target_checkout = checkout_dir.expanduser().resolve()
+        tmp_parent = target_checkout.parent
+        if target_checkout.exists():
+            _cleanup_candidate_checkout(repo_path, target_checkout, None)
+    else:
+        tmp_parent = Path(tempfile.mkdtemp(prefix="intake-cand-")).resolve()
+        target_checkout = tmp_parent / "checkout"
+
     cmd = [
         sys.executable,
-        str(batch_script),
+        "-I",
+        str(trusted_script),
         "candidate",
         "--task",
         dev_task_id,
         "--base",
         base_sha,
         "--checkout",
-        str(checkout_dir),
+        str(target_checkout),
         "--hub-data",
         str(hub_data_dir),
     ]
@@ -1400,9 +1503,9 @@ def _run_batch_candidate(
         if match:
             candidate_sha = match.group(1)
 
-        ok = proc.returncode == 0 and bool(candidate_sha) and checkout_dir.is_dir()
+        ok = proc.returncode == 0 and bool(candidate_sha) and target_checkout.is_dir()
         if not ok:
-            _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
+            _cleanup_candidate_checkout(repo_path, target_checkout, tmp_parent)
             return (
                 {
                     "ran": True,
@@ -1423,15 +1526,15 @@ def _run_batch_candidate(
                 "ok": True,
                 "returncode": proc.returncode,
                 "candidate_sha": candidate_sha,
-                "checkout_dir": str(checkout_dir),
+                "checkout_dir": str(target_checkout),
                 "stdout": proc.stdout.strip(),
                 "stderr": proc.stderr.strip(),
             },
-            checkout_dir,
+            target_checkout,
             tmp_parent,
         )
     except BaseException:
-        _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
+        _cleanup_candidate_checkout(repo_path, target_checkout, tmp_parent)
         raise
 
 
@@ -1574,37 +1677,53 @@ def _is_controller_stale(exc: BaseException) -> bool:
     return getattr(exc, "code", None) == "CONTROLLER_STALE"
 
 
-def _verify_dev_agent_sandbox(
-    client: Any,
-    dev_agent: str,
+def _verify_agent_sandbox(
+    agents_info: Any,
+    agent_name: str,
+    mode: str,
+    role_label: str,
     store: IntakeStore,
     event_id: str,
 ) -> dict[str, Any]:
-    """Ensure the edit_worktree dev agent enforces an OS sandbox (os_sandbox=True and enforced=True)."""
-    agents_info = client.call("list_agents", {})
-    agent_meta = agents_info.get(dev_agent) if isinstance(agents_info, dict) else None
+    """Ensure the agent enforces an OS sandbox (os_sandbox=True and enforced=True) for the given mode."""
+    agent_meta = agents_info.get(agent_name) if isinstance(agents_info, dict) else None
     perms = agent_meta.get("permissions") if isinstance(agent_meta, dict) else None
-    edit_policy = perms.get("edit_worktree") if isinstance(perms, dict) else None
+    mode_policy = perms.get(mode) if isinstance(perms, dict) else None
     if (
-        not isinstance(edit_policy, dict)
-        or edit_policy.get("os_sandbox") is not True
-        or edit_policy.get("enforced") is not True
+        not isinstance(mode_policy, dict)
+        or mode_policy.get("os_sandbox") is not True
+        or mode_policy.get("enforced") is not True
     ):
         store.record_audit(
             "run_blocked_unsandboxed_agent",
             event_id=event_id,
             details={
-                "agent": dev_agent,
-                "mode": "edit_worktree",
-                "policy": edit_policy,
+                "agent": agent_name,
+                "mode": mode,
+                "role": role_label,
+                "policy": mode_policy,
             },
         )
         raise IntakeError(
             "UNSANDBOXED_AGENT",
-            f"开发执行器 {dev_agent!r} 在 edit_worktree 模式下未开启强制 OS 沙箱 "
-            f"(需要 permission_policy.os_sandbox=True 且 enforced=True，实际: {edit_policy!r})，拒绝派发",
+            f"{role_label}执行器 {agent_name!r} 在 {mode} 模式下未开启强制 OS 沙箱 "
+            f"(需要 permission_policy.os_sandbox=True 且 enforced=True，实际: {mode_policy!r})，拒绝派发",
         )
-    return edit_policy
+    return mode_policy
+
+
+def _verify_agents_sandbox(
+    client: Any,
+    dev_agent: str,
+    review_agent: str,
+    store: IntakeStore,
+    event_id: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Ensure both dev (edit_worktree) and review (read_only) agents enforce an OS sandbox."""
+    agents_info = client.call("list_agents", {})
+    dev_policy = _verify_agent_sandbox(agents_info, dev_agent, "edit_worktree", "开发", store, event_id)
+    review_policy = _verify_agent_sandbox(agents_info, review_agent, "read_only", "审核", store, event_id)
+    return dev_policy, review_policy
 
 
 def run_event(
@@ -1654,6 +1773,8 @@ def run_event(
     if event["status"] == "completed":
         store.record_audit("run_blocked_completed", event_id=event_id, details={"status": event["status"]})
         raise IntakeError("ALREADY_COMPLETED", f"事件 {event_id} 已完成，无需重复派发")
+    if event["status"] == "needs_manual":
+        raise IntakeError("NEEDS_MANUAL", f"事件 {event_id} 已标记为 needs_manual，需人工介入处理")
     if event["status"] == "failed" and event.get("last_error_code") == "CONTROLLER_STALE":
         raise IntakeError("CONTROLLER_STALE", f"事件 {event_id} 上次因主控租约过期停止，禁止自动重试或抢占")
     if event["status"] != "approved" and not retryable_failed:
@@ -1809,8 +1930,8 @@ def run_event(
     waiter = wait_fn or _default_wait_fn
     client = factory(chosen_hub_data)
 
-    # Pre-flight: verify edit_worktree dev agent enforces OS sandbox before claiming/dispatching
-    _verify_dev_agent_sandbox(client, chosen_dev_agent, store, event_id)
+    # Pre-flight: verify both edit_worktree dev agent and read_only review agent enforce OS sandbox
+    _verify_agents_sandbox(client, chosen_dev_agent, chosen_review_agent, store, event_id)
 
     # Atomically claim exclusive running ownership in SQLite (blocks concurrent runs)
     try:
@@ -1826,6 +1947,9 @@ def run_event(
     work_item_id: str | None = claimed_event.get("work_item_id")
     dev_task_id: str | None = claimed_event.get("dev_task_id")
     review_task_id: str | None = claimed_event.get("review_task_id")
+    persisted_review_checkout_dir: str | None = claimed_event.get("review_checkout_dir")
+    persisted_review_candidate_sha: str | None = claimed_event.get("review_candidate_sha")
+    persisted_review_request_id: str | None = claimed_event.get("review_request_id")
     lease_controller_id: str = claimed_event.get("controller_id") or chosen_controller_id
     lease_controller_epoch: int | None = claimed_event.get("controller_epoch")
     status_finalized = False
@@ -1842,6 +1966,9 @@ def run_event(
             run_base_sha=base_sha,
             dev_task_id=dev_task_id,
             review_task_id=review_task_id,
+            review_checkout_dir=persisted_review_checkout_dir,
+            review_candidate_sha=persisted_review_candidate_sha,
+            review_request_id=persisted_review_request_id,
             last_error_code=error_code,
         )
 
@@ -2003,9 +2130,24 @@ def run_event(
                 f"开发任务 {dev_task_id} 未成功完成 (outcome={outcome}, state={dev_state})",
             )
 
-        # 5 & 6 & 7. Candidate check + read_only review (guaranteed checkout cleanup on all paths)
+        # 5 & 6 & 7. Filter check + Candidate check + read_only review (guaranteed checkout cleanup on all paths)
+        filter_ok, filter_reason = _check_repo_git_filters(repo_path, dev_task_id)
+        if not filter_ok:
+            _mark_failed("UNSAFE_REPO_FILTER")
+            store.record_audit(
+                "UNSAFE_REPO_FILTER",
+                event_id=event_id,
+                details={"repo": str(repo_path), "dev_task_id": dev_task_id, "reason": filter_reason},
+            )
+            raise IntakeError("UNSAFE_REPO_FILTER", f"检测到不安全 Git filter 驱动，拒绝运行 batch.py: {filter_reason}")
+
         checkout_dir: Path | None = None
         tmp_parent: Path | None = None
+        planned_checkout_dir = (
+            Path(persisted_review_checkout_dir)
+            if persisted_review_checkout_dir
+            else (store.state_dir / "checkouts" / event_id / "checkout").resolve()
+        )
         try:
             if resolved_batch is None:
                 candidate_result = {
@@ -2025,6 +2167,7 @@ def run_event(
                     base_sha=base_sha,
                     allowed_paths=allowed_paths,
                     hub_data_dir=chosen_hub_data,
+                    checkout_dir=planned_checkout_dir,
                 )
 
             store.record_audit(
@@ -2050,23 +2193,83 @@ def run_event(
                     f"batch.py candidate 核对失败，未派发审核 (exit={candidate_result.get('returncode')}): {detail}",
                 )
 
-            # 6. Dispatch cross-family review task (read_only on candidate checkout, stable request_id)
+            # Verify candidate SHA matches persisted review candidate SHA on retry (fail-closed)
+            if persisted_review_candidate_sha and candidate_sha != persisted_review_candidate_sha:
+                status_finalized = True
+                store.update_run_result(
+                    event_id,
+                    status="needs_manual",
+                    work_item_id=work_item_id,
+                    controller_id=lease_controller_id if lease_controller_epoch is not None else None,
+                    controller_epoch=lease_controller_epoch,
+                    run_base_sha=base_sha,
+                    dev_task_id=dev_task_id,
+                    review_task_id=review_task_id,
+                    review_checkout_dir=persisted_review_checkout_dir,
+                    review_candidate_sha=persisted_review_candidate_sha,
+                    review_request_id=persisted_review_request_id,
+                    last_error_code="CANDIDATE_SHA_MISMATCH",
+                )
+                store.record_audit(
+                    "review_candidate_sha_mismatch",
+                    event_id=event_id,
+                    details={
+                        "dev_task_id": dev_task_id,
+                        "persisted_candidate_sha": persisted_review_candidate_sha,
+                        "actual_candidate_sha": candidate_sha,
+                        "review_task_id": review_task_id,
+                        "review_request_id": persisted_review_request_id,
+                    },
+                )
+                raise IntakeError(
+                    "CANDIDATE_SHA_MISMATCH",
+                    f"重试时候选提交 SHA 发生变化（已持久化={persisted_review_candidate_sha}，当前={candidate_sha}），"
+                    f"拒绝复用旧审核参数/结论，已标记为 needs_manual",
+                )
+
+            # Persist review dispatch parameters BEFORE dispatching review so retries keep identical request digest
+            review_request_id = persisted_review_request_id or f"intake-rev-{event_id}"
+            review_checkout_str = persisted_review_checkout_dir or str(checkout_dir)
+            review_candidate_sha = persisted_review_candidate_sha or candidate_sha
+            if (
+                persisted_review_checkout_dir != review_checkout_str
+                or persisted_review_candidate_sha != review_candidate_sha
+                or persisted_review_request_id != review_request_id
+            ):
+                store.update_run_result(
+                    event_id,
+                    status="running",
+                    work_item_id=work_item_id,
+                    controller_id=lease_controller_id,
+                    controller_epoch=lease_controller_epoch,
+                    run_base_sha=base_sha,
+                    dev_task_id=dev_task_id,
+                    review_task_id=review_task_id,
+                    review_checkout_dir=review_checkout_str,
+                    review_candidate_sha=review_candidate_sha,
+                    review_request_id=review_request_id,
+                )
+                persisted_review_checkout_dir = review_checkout_str
+                persisted_review_candidate_sha = review_candidate_sha
+                persisted_review_request_id = review_request_id
+
+            # 6. Dispatch cross-family review task (read_only on persisted candidate checkout, stable request_id)
             if not review_task_id:
-                candidate_summary = f"OK (C={candidate_sha[:12]})"
+                candidate_summary = f"OK (C={review_candidate_sha[:12]})"
                 review_prompt = build_review_prompt(
                     event,
                     dev_task_id,
                     base_sha,
-                    candidate_sha,
+                    review_candidate_sha,
                     allowed_paths,
                     candidate_summary,
                 )
                 try:
                     review_resp = work_item.review(
-                        request_id=f"intake-rev-{event_id}",
+                        request_id=review_request_id,
                         agent=chosen_review_agent,
                         prompt=review_prompt,
-                        cwd=str(checkout_dir),
+                        cwd=review_checkout_str,
                         related_task_id=dev_task_id,
                         mode="read_only",
                         timeout_seconds=chosen_timeout,
@@ -2085,6 +2288,9 @@ def run_event(
                     run_base_sha=base_sha,
                     dev_task_id=dev_task_id,
                     review_task_id=review_task_id,
+                    review_checkout_dir=review_checkout_str,
+                    review_candidate_sha=review_candidate_sha,
+                    review_request_id=review_request_id,
                 )
                 store.record_audit(
                     "review_dispatched",
@@ -2094,8 +2300,9 @@ def run_event(
                         "review_task_id": review_task_id,
                         "agent": chosen_review_agent,
                         "mode": "read_only",
-                        "cwd": str(checkout_dir),
-                        "candidate_sha": candidate_sha,
+                        "cwd": review_checkout_str,
+                        "candidate_sha": review_candidate_sha,
+                        "request_id": review_request_id,
                         "controller_id": lease_controller_id,
                         "controller_epoch": lease_controller_epoch,
                     },
