@@ -596,6 +596,69 @@ class CodexSandboxTests(unittest.TestCase):
                 rc = mod.main(['--workdir', td])
             self.assertEqual(rc, 0)
 
+    def test_run_env_preserves_task_tmpdir_with_exec_guard_and_policy_reflects_both(self):
+        with tempfile.TemporaryDirectory() as td:
+            guard_dir = Path(td) / 'bin'
+            guard_dir.mkdir()
+            task_tmp = Path(td) / 'task_tmp'
+            task_tmp.mkdir()
+            adapter = Codex(
+                'codex',
+                env={'OPENAI_API_KEY': 'sk-strip-me', 'CUSTOM_SAFE': 'yes'},
+                git_guard_dir=str(guard_dir),
+            )
+            with mock.patch.dict(os.environ, {'GITHUB_TOKEN': 'ghp-strip-me'}, clear=False):
+                env = adapter._run_env({
+                    'tmp_dir': str(task_tmp),
+                    'workspace_branch': 'hub/task-42',
+                })
+            expected_tmp = os.path.realpath(str(task_tmp))
+            self.assertEqual(env['TMPDIR'], expected_tmp)
+            self.assertEqual(env['TMP'], expected_tmp)
+            self.assertEqual(env['TEMP'], expected_tmp)
+            self.assertEqual(env['CUSTOM_SAFE'], 'yes')
+            self.assertNotIn('OPENAI_API_KEY', env)
+            self.assertNotIn('GITHUB_TOKEN', env)
+            if os.name != 'nt':
+                self.assertEqual(env['PATH'].split(os.pathsep)[0], str(guard_dir))
+                self.assertEqual(env['AGENT_HUB_TASK_BRANCH'], 'hub/task-42')
+
+            edit_policy = adapter.permission_policy('edit_worktree')
+            ro_policy = adapter.permission_policy('read_only')
+            self.assertIn('hub_ws', edit_policy['scope_note'])
+            self.assertIn('hub_readonly', ro_policy['scope_note'])
+            if os.name != 'nt':
+                self.assertIn('git 越权拦截（尽力而为', edit_policy['scope_note'])
+                self.assertIn('git 越权拦截（尽力而为', ro_policy['scope_note'])
+
+    def test_container_mode_skips_host_task_tmpdir(self):
+        from agent_hub.container import ContainerConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            _, wt, _, _ = _make_git_worktree(td)
+            adapter = Codex('codex')
+            adapter.container_isolation = ContainerConfig(runtime='docker', image='example/codex:latest')
+            captured_task = {}
+
+            def fake_run_container(cfg, task, cancel, event):
+                captured_task.update(task)
+                return {'answer': 'ok', 'session_id': None}
+
+            with mock.patch('agent_hub.adapters.codex.task_tmpdir') as mocked_tmpdir, \
+                    mock.patch.object(adapter, '_run_container', side_effect=fake_run_container):
+                result = adapter._run(
+                    'codex',
+                    {'id': 'c1', 'mode': 'edit_worktree', 'workspace': str(wt), 'prompt': 'hi',
+                     'deadline': 9999999999, 'log_dir': td},
+                    threading.Event(),
+                    lambda *_: None,
+                )
+            self.assertEqual(result['answer'], 'ok')
+            mocked_tmpdir.assert_not_called()
+            self.assertNotIn('tmp_dir', captured_task)
+            self.assertIn('--tmpfs /tmp', adapter.permission_policy('edit_worktree')['scope_note'])
+            self.assertIn('不挂载宿主机任务独占 TMPDIR', adapter.permission_policy('edit_worktree')['scope_note'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -249,6 +249,9 @@ class Codex(CLI):
         return env
 
     def _run(self, resolved, task, cancel, event):
+        if getattr(self, 'container_isolation', None) is not None:
+            # Container mode uses --tmpfs /tmp (TMPDIR=/tmp) and does not mount host TMPDIR.
+            return super()._run(resolved, task, cancel, event)
         raw_id = str(task.get('id') or '')
         safe_id = re.sub(r'[^A-Za-z0-9_-]+', '', raw_id)[:16]
         prefix = f'hub-task-{safe_id}-' if safe_id else 'hub-task-'

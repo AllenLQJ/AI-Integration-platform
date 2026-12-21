@@ -49,7 +49,7 @@
 
 容器启动时固定注入以下参数（见 `src/agent_hub/container.py`）：
 
-- **根文件系统只读与临时目录**：`--read-only` + `--tmpfs /tmp:rw,nosuid,nodev`（仅 `/tmp` 为内存临时盘，退出即销毁，防止跨任务持久化）。
+- **根文件系统只读与临时目录**：`--read-only` + `--tmpfs /tmp:rw,nosuid,nodev`（容器内固定 `TMPDIR=/tmp`，仅内存临时盘可写、退出即销毁，防止跨任务持久化；**不创建也不挂载宿主机任务独占 `TMPDIR`**，与宿主机 Codex 沙箱的独占 `TMPDIR` 相互独立）。
 - **权限收敛**：`--cap-drop ALL`、`--security-opt no-new-privileges`、`--user <uid>:<gid>`、`--pids-limit`、`--memory`、`--cpus`。
 - **生命周期清理**：`--rm` 与含任务 ID 的 `--name agent-hub-<task_id>-<nonce>`；任务取消或超时时先终止本地进程树，再显式执行 `docker kill <name>` 与 `docker rm -f <name>`。
 - **工作区与 Git 挂载**：

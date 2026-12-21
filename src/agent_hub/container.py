@@ -554,7 +554,8 @@ def container_permission_policy(config, mode, *, base_policy=None):
     hardening_note = (
         f'容器隔离（runtime={config.runtime}, image={config.image}, memory={config.memory}, '
         f'cpus={config.cpus}, pids_limit={config.pids_limit}）：'
-        '--read-only 根文件系统 + --tmpfs /tmp、--cap-drop ALL、--security-opt no-new-privileges、'
+        '--read-only 根文件系统 + --tmpfs /tmp（容器内 TMPDIR=/tmp，不挂载宿主机任务独占 TMPDIR）、'
+        '--cap-drop ALL、--security-opt no-new-privileges、'
         '--user <uid>:<gid>、--rm；环境变量仅透传 processes.environment() 剔除凭据后的结果'
         '（逐个 -e，不写入 --env-file）。'
     )

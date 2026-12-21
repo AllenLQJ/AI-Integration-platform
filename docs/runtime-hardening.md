@@ -213,9 +213,12 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
     `:slash_tmp`, `:tmpdir`, or shared `$TMPDIR`.
   - On each task run, Hub creates a dedicated `0700` temporary directory
     (`hub-task-<id>-*`), points `TMPDIR`, `TMP`, and `TEMP` in the child process
-    environment to its `realpath`, grants write access only to that directory, and
+    environment to its `realpath` (applied after credential environment stripping so
+    `TMPDIR`/`TMP`/`TEMP` are preserved), grants write access only to that directory, and
     removes it when the task exits (cleanup failures log a warning without failing the
-    task).
+    task). When `isolation.kind="container"` is enabled on `Codex`, Hub skips host
+    `task_tmpdir` creation and instead uses the container's `--tmpfs /tmp` (`TMPDIR=/tmp`)
+    without mounting any host `TMPDIR`.
 - **`edit_worktree` + `workspace-write` (`hub_ws` permission profile)**:
   - Before invoking `codex exec` / `codex exec resume`, Hub resolves the worktree's
     `git common dir` (`git rev-parse --git-common-dir`, `realpath`) and `git dir`
@@ -458,9 +461,11 @@ The current task branch is passed via `AGENT_HUB_TASK_BRANCH`.
   the shim on Windows and reports this in `permission_policy().scope_note`.
 - **Truthful boundary note**: the `git` shim is **best-effort only** and **NOT a security
   boundary** — an unsandboxed executor can bypass it by invoking `/usr/bin/git` (or another
-  absolute path) directly or mutating its own `PATH`. Real enforcement boundaries are OS
-  sandboxes (Codex sandbox / Antigravity Seatbelt / future container isolation) and Hub's
-  post-execution `ref_integrity` check.
+  absolute path) directly or mutating its own `PATH`. Under Codex `hub_ws`/`hub_readonly`
+  profiles, `:root=read` already grants read access to `<data_dir>/bin/git` without adding
+  any write allowance. Real enforcement boundaries are OS sandboxes (Codex sandbox /
+  Antigravity Seatbelt / container isolation) and Hub's post-execution `ref_integrity`
+  check.
 
 ### 3. Out-of-Workspace Deletion (`rm -rf` — 无法执行前拦截)
 
