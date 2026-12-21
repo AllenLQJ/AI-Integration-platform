@@ -38,6 +38,7 @@ class Store:
                 CREATE INDEX IF NOT EXISTS events_task ON events(task_id, seq);
                 CREATE INDEX IF NOT EXISTS tasks_state ON tasks(state);
                 CREATE INDEX IF NOT EXISTS tasks_parent ON tasks(json_extract(data, '$.parent_id'));
+                CREATE INDEX IF NOT EXISTS tasks_work_item ON tasks(json_extract(data, '$.work_item_id'));
                 DROP INDEX IF EXISTS tasks_review;
                 CREATE TABLE IF NOT EXISTS activity_receipts (
                     request_id TEXT PRIMARY KEY, digest TEXT NOT NULL,

@@ -343,7 +343,9 @@ class ControllerLeaseTests(unittest.TestCase):
             Verification(store, None)
             with store.connection() as db:
                 tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 self.assertIn('work_item_controllers', tables)
+                self.assertIn('tasks_work_item', indexes)
                 row = db.execute('SELECT * FROM controllers WHERE root_task_id=?', ('old-root',)).fetchone()
                 self.assertEqual((row['controller_id'], row['epoch']), ('old-c', 4))
 
@@ -1036,6 +1038,96 @@ class ControllerLeaseTests(unittest.TestCase):
         lease = self.service.call('claim_controller', dict(
             request_id='claim-deep', task_id=wid, controller_id='new-c'))
         self.assertEqual(lease['controller_epoch'], 8)
+
+    def test_legacy_data_only_member_prevents_stale_credential_revival(self):
+        """Legacy task with only data.work_item_id (no work_item_members row) and a root lease Y/2
+        must enter the claim lock set and epoch continuity so X/1 and Y/2 cannot be revived."""
+        wid = ensure_work_item(self.service, 'wi-legacy-revival')
+        r = self.service.store.create('leg-rev-r', dict(
+            agent='fake', prompt='legacy root', cwd=str(self.root),
+            mode='read_only', timeout_seconds=60, work_item_id=wid))
+        self.assertIsNone(self.service.work_items.membership(r['id']))
+        with self.service.store.connection(write=True) as db:
+            db.execute('INSERT INTO controllers(root_task_id, controller_id, epoch) VALUES (?,?,?)',
+                       (r['id'], 'Y', 2))
+
+        keys = self.service.verification.lease_lock_keys(wid, allow_work_item=True, for_claim=True)
+        self.assertIn('task:' + r['id'], keys)
+        self.assertIn('wi:' + wid, keys)
+
+        lease = self.service.call('claim_controller', dict(
+            request_id='claim-leg-rev', task_id=wid, controller_id='X'))
+        self.assertEqual(lease['work_item_id'], wid)
+        self.assertEqual(lease['controller_id'], 'X')
+        self.assertGreater(lease['controller_epoch'], 2)
+        self.assertEqual(lease['controller_epoch'], 3)
+
+        # Both previously-expired X/1 and legacy root lease Y/2 must be rejected.
+        for cid, ep, req in (('X', 1, 'act-x1'), ('Y', 2, 'act-y2')):
+            with self.assertRaises(HubError) as err:
+                self.service.call('record_activity', dict(
+                    request_id=req, task_id=r['id'], event_id='ev-' + req,
+                    activity={'kind': 'system', 'title': 'stale', 'text': 'must fail'},
+                    controller_id=cid, controller_epoch=ep))
+            self.assertEqual(err.exception.code, 'CONTROLLER_STALE')
+            with self.assertRaises(HubError) as err2:
+                self.service.verification.check_work_item_controller(wid, cid, ep)
+            self.assertEqual(err2.exception.code, 'CONTROLLER_STALE')
+
+        # Active lease X/3 is accepted.
+        ok = self.service.call('record_activity', dict(
+            request_id='act-x3', task_id=r['id'], event_id='ev-x3',
+            activity={'kind': 'system', 'title': 'ok', 'text': 'epoch 3'},
+            controller_id='X', controller_epoch=3))
+        self.assertEqual(ok['event_id'], 'ev-x3')
+
+    def test_mixed_member_rows_and_data_only_tasks_lock_set_and_index_plan(self):
+        """Mixed work item with work_item_members rows and data.work_item_id-only tasks
+        includes roots from both sources in lock keys, and the tasks query uses tasks_work_item index."""
+        wid = ensure_work_item(self.service, 'wi-mixed-sources')
+        # Source 1: work_item_members row on child whose parent root is unattached.
+        r_row = self.service.store.create('mix-r-row', dict(
+            agent='fake', prompt='r-row', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        c_row = self.service.store.create('mix-c-row', dict(
+            agent='fake', prompt='c-row', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=r_row['id']))
+        self.service.work_items.attach(wid, c_row['id'], 'linked', request_id='mix-att-c')
+
+        # Source 2a: root task with only data.work_item_id (no work_item_members row).
+        r_data = self.service.store.create('mix-r-data', dict(
+            agent='fake', prompt='r-data', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, work_item_id=wid))
+        self.assertIsNone(self.service.work_items.membership(r_data['id']))
+
+        # Source 2b: child task with only data.work_item_id whose parent root has no work_item_id.
+        r_child_data = self.service.store.create('mix-r-cdata', dict(
+            agent='fake', prompt='r-cdata', cwd=str(self.root), mode='read_only', timeout_seconds=60))
+        c_child_data = self.service.store.create('mix-c-cdata', dict(
+            agent='fake', prompt='c-cdata', cwd=str(self.root), mode='read_only',
+            timeout_seconds=60, parent_id=r_child_data['id'], work_item_id=wid))
+        self.assertIsNone(self.service.work_items.membership(c_child_data['id']))
+
+        expected_roots = {r_row['id'], r_data['id'], r_child_data['id']}
+        with self.service.store.connection() as db:
+            self.assertEqual(
+                self.service.verification._work_item_member_roots_db(db, wid),
+                expected_roots,
+            )
+            idx_row = db.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type='index' AND name='tasks_work_item'"
+            ).fetchone()
+            self.assertIsNotNone(idx_row)
+            self.assertIn("json_extract(data, '$.work_item_id')", idx_row['sql'])
+            plan_rows = db.execute(
+                "EXPLAIN QUERY PLAN SELECT id FROM tasks WHERE json_extract(data, '$.work_item_id') = ?",
+                (wid,),
+            ).fetchall()
+            plan_text = ' | '.join(str(r['detail']) for r in plan_rows)
+            self.assertIn('tasks_work_item', plan_text)
+
+        lock_keys = self.service.verification.lease_lock_keys(wid, allow_work_item=True, for_claim=True)
+        expected_keys = tuple(sorted(['wi:' + wid] + ['task:' + root for root in expected_roots]))
+        self.assertEqual(lock_keys, expected_keys)
 
 
 if __name__ == '__main__':

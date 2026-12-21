@@ -887,14 +887,21 @@ class Verification:
         return 'root', None, root
 
     def _work_item_member_roots_db(self, db, work_item_id):
-        """Resolve deduplicated root task IDs for all members of work_item_id with memoized parent walks."""
-        rows = db.execute(
-            'SELECT task_id FROM work_item_members WHERE work_item_id=?',
-            (work_item_id,)).fetchall()
+        """Resolve deduplicated root task IDs for all members of work_item_id
+        (both work_item_members rows and legacy tasks.data.work_item_id) with memoized parent walks."""
+        member_tids = {
+            row['task_id'] for row in db.execute(
+                'SELECT task_id FROM work_item_members WHERE work_item_id=?',
+                (work_item_id,))
+        }
+        member_tids.update(
+            row['id'] for row in db.execute(
+                "SELECT id FROM tasks WHERE json_extract(data, '$.work_item_id') = ?",
+                (work_item_id,))
+        )
         root_cache = {}
         roots = set()
-        for row in rows:
-            tid = row['task_id']
+        for tid in member_tids:
             if tid in root_cache:
                 roots.add(root_cache[tid])
                 continue
