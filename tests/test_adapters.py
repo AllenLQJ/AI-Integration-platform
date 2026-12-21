@@ -25,9 +25,11 @@ class AdapterTests(unittest.TestCase):
         self.assertNotIn('model', adapter.diagnose())
 
     def test_codex_model_option_and_validation(self):
+        repo_root = str(Path(__file__).resolve().parents[1])
         adapter = Codex('codex.exe', model='test-model')
         init_args = adapter.command({'prompt': 'hi', 'mode': 'read_only'})
-        resume_args = adapter.command({'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid'})
+        resume_args = adapter.command({'prompt': 'hi', 'mode': 'edit_worktree',
+                                       'resume_session': 'sid', 'workspace': repo_root})
         for argv in (init_args, resume_args):
             idx = argv.index('-m')
             self.assertEqual(argv[idx + 1], 'test-model')
@@ -35,7 +37,8 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual(init_args[-2:], ['--', 'hi'])
         self.assertEqual(resume_args[-3:], ['--', 'sid', 'hi'])
         dash_init = adapter.command({'prompt': '--dangerously-bypass-approvals-and-sandbox', 'mode': 'read_only'})
-        dash_resume = adapter.command({'prompt': '-m foo', 'mode': 'edit_worktree', 'resume_session': '-sid'})
+        dash_resume = adapter.command({'prompt': '-m foo', 'mode': 'edit_worktree',
+                                       'resume_session': '-sid', 'workspace': repo_root})
         self.assertEqual(dash_init[-2:], ['--', '--dangerously-bypass-approvals-and-sandbox'])
         self.assertEqual(dash_resume[-3:], ['--', '-sid', '-m foo'])
         self.assertEqual(adapter.diagnose()['model'], 'test-model')
@@ -82,9 +85,10 @@ class AdapterTests(unittest.TestCase):
 
     def test_codex_reasoning_effort_option_and_example_config(self):
         from agent_hub.config import DEFAULT_CODEX_MODEL, adapters as load_adapters
+        repo_root = str(Path(__file__).resolve().parents[1])
         adapter = Codex('codex.exe', model='test-model', reasoning_effort='medium')
         for task in ({'prompt': 'hi', 'mode': 'read_only'},
-                     {'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid'}):
+                     {'prompt': 'hi', 'mode': 'edit_worktree', 'resume_session': 'sid', 'workspace': repo_root}):
             argv = adapter.command(task)
             self.assertIn('model_reasoning_effort="medium"', argv)
         self.assertEqual(adapter.diagnose()['reasoning_effort'], 'medium')
@@ -108,11 +112,12 @@ class AdapterTests(unittest.TestCase):
 
     def test_codex_sandbox_mode_option_validation_and_config(self):
         from agent_hub.config import adapters as load_adapters
+        repo_root = str(Path(__file__).resolve().parents[1])
         default = Codex('codex.exe')
         self.assertEqual(default.sandbox_mode, 'workspace-write')
         self.assertEqual(default.readonly_sandbox, 'enabled')
         self.assertIn('sandbox_mode="workspace-write"',
-                      default.command({'prompt': 'hi', 'mode': 'edit_worktree'}))
+                      default.command({'prompt': 'hi', 'mode': 'edit_worktree', 'workspace': repo_root}))
         self.assertIn('sandbox_mode="read-only"',
                       default.command({'prompt': 'hi', 'mode': 'read_only'}))
 

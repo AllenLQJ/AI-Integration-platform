@@ -42,7 +42,9 @@
     "codex": {
       "executable": "codex",
       "reasoning_effort": "medium",
-      "sandbox_mode": "workspace-write"
+      "sandbox_mode": "workspace-write",
+      "readonly_sandbox": "enabled",
+      "network_access": false
     },
     "codex_sol": {
       "enabled": true,
@@ -50,7 +52,9 @@
       "executable": "codex",
       "model": "gpt-6.2-sol",
       "reasoning_effort": "medium",
-      "sandbox_mode": "workspace-write"
+      "sandbox_mode": "workspace-write",
+      "readonly_sandbox": "enabled",
+      "network_access": false
     },
     "claude": {
       "executable": "claude"

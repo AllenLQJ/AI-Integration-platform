@@ -203,6 +203,53 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
   than the current agent configuration.
 - **Backends**: `WorktreeBackend` is the only registered backend.
 
+## Codex OS Sandbox (`codex.py`)
+
+`Codex` defaults to `sandbox_mode: "workspace-write"`, `readonly_sandbox: "enabled"`, and
+`network_access: false` (verified against `codex-cli 0.179.0`):
+
+- **`edit_worktree` + `workspace-write`**:
+  - Before invoking `codex exec` / `codex exec resume`, Hub resolves the worktree's
+    `git common dir` (`git rev-parse --git-common-dir`, `realpath`) and `git dir`
+    (`git rev-parse --git-dir`, `realpath`) through hardened `run_safe_git`, plus
+    `realpath(tempfile.gettempdir())`, and passes them via
+    `-c sandbox_workspace_write.writable_roots=[...]` (using `-c` rather than `--add-dir`
+    because `codex exec resume` does not accept `--add-dir`).
+  - Explicitly including `git dir` (`<common>/worktrees/<name>`) alongside `git common dir`
+    is required on Codex 0.179: when a worktree root is writable, Codex otherwise carves
+    out the worktree's gitdir as read-only and blocks `index.lock` during `git add` /
+    `git commit`.
+  - Network access is disabled by default (`-c sandbox_workspace_write.network_access=false`)
+    and can be opted in with `network_access: true`.
+  - **Fail-closed**: if `workspace` is missing or `git common dir` / `git dir` cannot be
+    resolved, Hub raises `HubError('SANDBOX_UNAVAILABLE', ...)` and never falls back to
+    `danger-full-access`.
+  - **Outside workspace stays read-only**: main-repo working files, `$HOME`, other projects,
+    and credential files remain non-writable.
+  - **Residual risk & existing guardrails**: making `git common dir` (`<main>/.git`) writable
+    allows a task to modify main-repository `refs`, `config`, `hooks`, or `objects`. Hub
+    mitigates this through:
+    1. Host-side `run_safe_git` (neutralizes `core.hooksPath`, `core.fsmonitor`,
+       `diff.external`, and filter drivers so task-modified `.git/config` or `.git/hooks`
+       are never executed by Hub);
+    2. `ref_integrity` (compares `refs/heads/*` before and after the task; any out-of-branch
+       change sets `merge_blocked=true` and quarantines the workspace);
+    3. Controller SHA-pinned review and pre-push / merge gates.
+- **`read_only` + `readonly_sandbox: "enabled"`**:
+  - Passes `-c sandbox_mode="read-only"` together with Codex 0.179's named permission profile
+    `-c default_permissions="hub_readonly"` (`permissions.hub_readonly.filesystem` grants
+    `:root=read`, `:tmpdir=write`, `:slash_tmp=write`, plus explicit `read` on the workspace
+    `realpath` and its git dirs if any; `permissions.hub_readonly.network.enabled=false`).
+  - The reviewed `cwd` and its `.git` remain strictly non-writable (even if located under
+    `/tmp`), while system temp directories stay writable so `python -m unittest` suites using
+    temporary directories succeed. Tests that attempt to write into `cwd` fail, as reported
+    in `permission_policy('read_only')['scope_note']`.
+- **Verification script**: `scripts/probe_codex_sandbox.py` creates a temporary git repo +
+  worktree and verifies the allow/deny matrix (workspace write, `git commit`, temp dir write,
+  `$HOME` probe write, main-repo working file write) for both `edit_worktree` and `read_only`.
+  It defaults to dry-run (printing the exact commands) and requires `--run` to invoke real
+  `codex`.
+
 ## Unsandboxed Executor Mode (无沙箱模式)
 
 For single-user local setups working exclusively on your own trusted code, each coding
@@ -215,10 +262,12 @@ One-line config per executor in `~/.agent-hub/config.json` (see `config.example.
 the full default agent blocks):
 
 - **Codex (`codex` / `kind: "codex"`)**: `"sandbox_mode": "danger-full-access"`
-  - Default: `"workspace-write"`. Allowed values: `"workspace-write"` or
+  - Default: `"workspace-write"` (with `"readonly_sandbox": "enabled"` and
+    `"network_access": false`). Allowed values for `sandbox_mode`: `"workspace-write"` or
     `"danger-full-access"` (any other value fails closed with `INVALID_CONFIG`).
-  - Takes effect in `edit_worktree` only; `read_only` tasks **always** pass
-    `sandbox_mode="read-only"` regardless of config.
+  - Takes effect in `edit_worktree` only; `read_only` tasks keep OS sandboxing unless
+    `"readonly_sandbox": "disabled"` is also explicitly set (only valid under
+    `"sandbox_mode": "danger-full-access"`).
 - **Cursor (`grok_build` / `kind: "grok_build"`)**: `"sandbox": "disabled"`
   - Default: `"enabled"`. Allowed values: `"enabled"` or `"disabled"`.
   - In `edit_worktree`, passes `--sandbox disabled --force`, grants `Shell(*)` in the
