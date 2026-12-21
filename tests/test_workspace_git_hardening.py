@@ -963,6 +963,27 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertEqual(refs.get('refs/heads/' + name), head)
         self.assertTrue(all(ref.startswith('refs/') for ref in refs), refs)
 
+    def test_filter_free_commands_skip_the_probe_and_content_commands_keep_it(self):
+        from agent_hub import workspaces
+
+        boom = HubError('INVALID_WORKSPACE', 'probe must not run')
+        with patch.object(workspaces, '_filter_disable_config', side_effect=boom):
+            for args in (('rev-parse', 'HEAD'), ('for-each-ref', 'refs/heads'),
+                         ('merge-base', '--is-ancestor', 'HEAD', 'HEAD'), ('rev-list', '--count', 'HEAD'),
+                         ('show-ref', '--heads'), ('symbolic-ref', '-q', 'HEAD'), ('update-ref', '-d', 'refs/x'),
+                         ('config', '--list')):
+                with self.subTest(args=args[0]):
+                    self.assertEqual(safe_git_command(self.repo, *args)[-len(args):], list(args))
+            self.assertEqual(run_safe_git(self.repo, 'rev-parse', 'HEAD').returncode, 0)
+            self.assertTrue(is_fast_forward(self.repo, *[git(self.repo, 'rev-parse', 'HEAD').decode().strip()] * 2))
+            # Commands that can convert file content under some flags keep the probe.
+            for args in (('status',), ('diff', 'HEAD'), ('ls-files', '-m'), ('worktree', 'list'),
+                         ('cat-file', '--filters', 'HEAD:x'), ('branch', '-d', 'x'), ('checkout', 'x'),
+                         ('-c', 'a=b', 'rev-parse', 'HEAD')):
+                with self.subTest(args=' '.join(args)):
+                    with self.assertRaises(HubError):
+                        safe_git_command(self.repo, *args)
+
     def test_filter_probe_fail_closed_on_errors_and_unexpected_exit_codes(self):
         from agent_hub import workspaces
 

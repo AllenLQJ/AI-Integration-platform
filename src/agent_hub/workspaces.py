@@ -185,6 +185,16 @@ def _filter_disable_config(cwd, extra_config=(), git_dir=None, work_tree=None, c
     return tuple(overrides)
 
 
+# Subcommands that only read or write refs and the commit graph: they never convert file
+# content, so no clean/smudge/process filter can run and the filter-config probe (a second
+# git process, about half the cost of a call) is skipped. Anything else is probed; commands
+# that can touch content under some flags (ls-files -m, cat-file --filters, worktree add,
+# status, diff, checkout…) must stay out of this set.
+_FILTER_FREE_COMMANDS = frozenset({
+    'config', 'rev-parse', 'for-each-ref', 'merge-base', 'rev-list', 'show-ref', 'symbolic-ref', 'update-ref',
+})
+
+
 def safe_git_command(cwd, *args, extra_config=(), git_dir=None, work_tree=None, ceiling=None):
     """Construct a hardened git argv with safe -c overrides, filter disables, and diff protections."""
     normalized = list(args)
@@ -196,7 +206,7 @@ def safe_git_command(cwd, *args, extra_config=(), git_dir=None, work_tree=None, 
             extra.append('--no-textconv')
         if extra:
             normalized = [normalized[0], *extra, *normalized[1:]]
-    filter_overrides = () if (normalized and normalized[0] == 'config') else _filter_disable_config(
+    filter_overrides = () if (normalized and normalized[0] in _FILTER_FREE_COMMANDS) else _filter_disable_config(
         cwd, extra_config=extra_config, git_dir=git_dir, work_tree=work_tree, ceiling=ceiling)
     return ['git', *_SAFE_GIT_CONFIG, *extra_config, *filter_overrides,
             *_git_location_args(cwd, git_dir, work_tree), *normalized]
