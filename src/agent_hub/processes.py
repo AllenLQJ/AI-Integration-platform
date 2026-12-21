@@ -17,6 +17,27 @@ ENV_KEYS = {'PATH', 'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'USERPROFILE',
             'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'PROCESSOR_ARCHITECTURE',
             'NUMBER_OF_PROCESSORS', 'SYSTEMDRIVE'}
 
+# 凭据类环境变量匹配规则（名称大写后匹配）：默认一律剔除，仅 env_passthrough 显式列出的变量放行。
+CREDENTIAL_ENV_EXACT = frozenset({
+    'TOKEN', 'SECRET', 'API_KEY', 'GITHUB_TOKEN', 'NPM_TOKEN',
+    'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE', 'SSH_AGENT_PID',
+    'GIT_ASKPASS',
+})
+CREDENTIAL_ENV_PREFIXES = ('AWS_', 'GH_', 'GITHUB_', 'SECRET_', 'GIT_CREDENTIAL_')
+CREDENTIAL_ENV_SUFFIXES = ('_TOKEN', '_API_KEY')
+CREDENTIAL_ENV_SUBSTRINGS = ('_SECRET', 'PASSWORD', '_CREDENTIAL', '_PRIVATE_KEY')
+
+
+def is_credential_env_key(name):
+    """Return True when an environment variable name matches credential patterns."""
+    if not isinstance(name, str) or not name:
+        return False
+    upper = name.upper()
+    return (upper in CREDENTIAL_ENV_EXACT
+            or upper.startswith(CREDENTIAL_ENV_PREFIXES)
+            or upper.endswith(CREDENTIAL_ENV_SUFFIXES)
+            or any(part in upper for part in CREDENTIAL_ENV_SUBSTRINGS))
+
 
 LOCAL_NO_PROXY = ('127.0.0.1', 'localhost', '::1')
 _ps_warned = False
@@ -79,8 +100,20 @@ def stop_descendants(tracked, root_group=None):
             pass
 
 
-def environment(extra=None):
-    env = {k: v for k, v in os.environ.items() if k.upper() in ENV_KEYS}
+def environment(extra=None, passthrough=None):
+    allowed = tuple(passthrough or ())
+    if os.name == 'nt':
+        allowed_set = {k.upper() for k in allowed}
+        def is_allowed(k):
+            return k.upper() in allowed_set
+    else:
+        allowed_set = set(allowed)
+        def is_allowed(k):
+            return k in allowed_set
+    env = {
+        k: v for k, v in os.environ.items()
+        if (k.upper() in ENV_KEYS and not is_credential_env_key(k)) or is_allowed(k)
+    }
     # 合并用户已有的排除项；小写 no_proxy 在 urllib/httpx 中优先，必须一并覆盖。
     bypass = []
     for key in [k for k in env if k.upper() == 'NO_PROXY']:
@@ -90,7 +123,10 @@ def environment(extra=None):
     if os.name != 'nt':
         # Windows 环境变量不区分大小写，重复键会互相覆盖。
         env['no_proxy'] = env['NO_PROXY']
-    env.update(extra or {})
+    for k, v in (extra or {}).items():
+        if is_credential_env_key(k) and not is_allowed(k):
+            continue
+        env[k] = v
     return env
 
 

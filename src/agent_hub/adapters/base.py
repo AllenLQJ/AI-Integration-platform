@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import threading
 from pathlib import Path
+from ..git_guard import TASK_BRANCH_ENV
 from ..models import HubError
 from ..processes import SpawnError, environment, run_process
 
@@ -73,10 +74,43 @@ class CLI:
     default_isolation = 'worktree'
     supported_isolation = ('worktree',)
 
-    def __init__(self, executable, env=None):
+    def __init__(self, executable, env=None, *, env_passthrough=None, git_guard_dir=None):
         self._pin = threading.local()
         self.env = env or {}
+        self.env_passthrough = tuple(env_passthrough or ())
+        self.git_guard_dir = str(git_guard_dir) if git_guard_dir else None
         self.executable = executable
+
+    def _process_env(self, task=None):
+        env = environment(self.env, passthrough=self.env_passthrough)
+        if self.git_guard_dir and os.name != 'nt':
+            current_path = env.get('PATH', '')
+            parts = [p for p in current_path.split(os.pathsep) if p]
+            guard = self.git_guard_dir
+            if not parts or parts[0] != guard:
+                env['PATH'] = os.pathsep.join([guard, *parts])
+            if task is not None:
+                env[TASK_BRANCH_ENV] = str(task.get('workspace_branch') or '')
+        return env
+
+    def _exec_guard_note(self):
+        if self.git_guard_dir and os.name != 'nt':
+            return (
+                '执行前防护：已强制剔除凭据类环境变量（可通过 env_passthrough 放行）；'
+                '已启用 PATH 前置 git 越权拦截（尽力而为，可被绝对路径调用真实 git 绕过，不是安全边界；'
+                '无沙箱时无法拦截任意 rm -rf；真正边界为 Codex 沙箱/容器隔离与事后 ref_integrity）。'
+            )
+        if os.name == 'nt':
+            return (
+                '执行前防护：已强制剔除凭据类环境变量（可通过 env_passthrough 放行）；'
+                'Windows 暂不支持 PATH 前置 git 越权拦截；'
+                '无沙箱时无法拦截任意 rm -rf；真正边界为沙箱/容器隔离与事后 ref_integrity。'
+            )
+        return (
+            '执行前防护：已强制剔除凭据类环境变量（可通过 env_passthrough 放行）；'
+            'PATH 前置 git 越权拦截未启用；'
+            '无沙箱时无法拦截任意 rm -rf；真正边界为 Codex 沙箱/容器隔离与事后 ref_integrity。'
+        )
 
     @property
     def executable(self):
@@ -126,7 +160,8 @@ class CLI:
         version = None
         if exists:
             try:
-                version = subprocess.run(self.version_command(), env=environment(self.env),
+                version = subprocess.run(self.version_command(),
+                                         env=environment(self.env, passthrough=self.env_passthrough),
                                          capture_output=True, text=True, timeout=10).stdout.strip()[:100]
             except (OSError, subprocess.TimeoutExpired):
                 pass
@@ -144,7 +179,7 @@ class CLI:
         return err[-1000:]
 
     def _run_env(self, task):
-        return environment(self.env)
+        return self._process_env(task)
 
     def _run(self, resolved, task, cancel, event):
         if not executable_available(resolved):

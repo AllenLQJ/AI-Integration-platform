@@ -7,6 +7,7 @@ from .adapters.antigravity import Antigravity
 from .adapters.claude import Claude
 from .adapters.muse import Muse
 from .adapters.remote import Remote
+from .git_guard import ensure_git_guard, git_guard_supported
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_WORKSPACE_ISOLATION,
                      WORKSPACE_ISOLATIONS, HubError)
 
@@ -141,7 +142,27 @@ def _executable(item, label):
     return executable
 
 
-def _build_codex(name, item, root):
+def _env_passthrough(name, item):
+    if 'env_passthrough' not in item:
+        return ()
+    raw = item['env_passthrough']
+    if (not isinstance(raw, list)
+            or any(not isinstance(k, str) or not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', k) for k in raw)):
+        raise HubError('INVALID_CONFIG', f'agents.{name}.env_passthrough 必须为合法环境变量名列表')
+    return tuple(dict.fromkeys(raw))
+
+
+def git_guard_options(root):
+    """git_guard.enabled: prepend Hub-managed git shim to executor PATH (default True)."""
+    path = Path(root) / 'config.json'
+    config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    values = config.get('git_guard', {})
+    if not isinstance(values, dict) or set(values) - {'enabled'} or type(values.get('enabled', True)) is not bool:
+        raise HubError('INVALID_CONFIG', 'git_guard 必须为对象，且仅含布尔值 enabled')
+    return {'enabled': values.get('enabled', True)}
+
+
+def _build_codex(name, item, root, git_guard_dir=None):
     sandbox_mode = item.get('sandbox_mode', 'workspace-write')
     readonly_sandbox = item.get('readonly_sandbox', 'enabled')
     network_access = item.get('network_access', False)
@@ -149,38 +170,41 @@ def _build_codex(name, item, root):
         raise HubError('INVALID_CONFIG', 'Codex network_access 必须为布尔值')
     return Codex(_executable(item, 'Codex'), item.get('env'), item.get('windows_sandbox', 'mxc'),
                  item.get('model'), item.get('reasoning_effort'), sandbox_mode,
-                 readonly_sandbox, network_access=network_access)
+                 readonly_sandbox, network_access=network_access,
+                 env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir)
 
 
-def _build_claude(name, item, root):
-    return Claude(_executable(item, 'Claude'), item.get('env'))
+def _build_claude(name, item, root, git_guard_dir=None):
+    return Claude(_executable(item, 'Claude'), item.get('env'),
+                  env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir)
 
 
-def _build_antigravity(name, item, root):
+def _build_antigravity(name, item, root, git_guard_dir=None):
     return Antigravity(_executable(item, 'Antigravity'), item.get('env'), item.get('args'),
-                       model=item.get('model'), os_sandbox=item.get('os_sandbox'))
+                       model=item.get('model'), os_sandbox=item.get('os_sandbox'),
+                       env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir)
 
 
-def _build_muse(name, item, root):
+def _build_muse(name, item, root, git_guard_dir=None):
     return Muse(item.get('bridge_url'), token_file=item.get('token_file'), token=item.get('token'),
                 session_id=item.get('session_id'), poll_interval=item.get('poll_interval', 1.0))
 
 
-def _build_plugin(name, item, root):
+def _build_plugin(name, item, root, git_guard_dir=None):
     from .plugins import load_plugin
     # Type, enum, and unimplemented isolation must fail before plugin create().
     _configured_isolation(name, item)
     return load_plugin(name, item, root)
 
 
-def _build_command(name, item, root):
+def _build_command(name, item, root, git_guard_dir=None):
     from .adapters.command import Command
     from .plugins import ValidatedExecutor, plugin_context
     options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation'}}
     return ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
 
 
-def _build_remote(name, item, root):
+def _build_remote(name, item, root, git_guard_dir=None):
     _, platform, _ = remote_node_declaration(name, item, item['ssh_host'])
     return Remote(item['ssh_host'], item['python'], item['data_dir'], item['agent'], item['cwd'], item['mode'],
                   platform=platform, shell=item.get('shell'))
@@ -213,6 +237,8 @@ def adapters(root):
     legacy_ide = items.get('cursor')
     if isinstance(legacy_ide, dict) and legacy_ide.get('kind') == 'ide':
         items.pop('cursor')
+    git_guard_cfg = git_guard_options(root)
+    guard_dir = ensure_git_guard(root) if (git_guard_cfg['enabled'] and git_guard_supported()) else None
     result = {}
     for name, item in items.items():
         if not isinstance(item, dict) or type(item.get('enabled', True)) is not bool:
@@ -235,7 +261,7 @@ def adapters(root):
             raise HubError('INVALID_CONFIG', 'Unknown executor; configure kind=plugin, command or remote: ' + name)
         if name == 'codex' and kind in (None, 'codex'):
             item.setdefault('model', DEFAULT_CODEX_MODEL)
-        result[name] = builder(name, item, root)
+        result[name] = builder(name, item, root, git_guard_dir=guard_dir)
     for name, adapter in result.items():
         adapter.isolation = resolve_agent_isolation(name, items[name], adapter)
     return result

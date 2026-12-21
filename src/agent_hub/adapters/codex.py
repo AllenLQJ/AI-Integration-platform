@@ -5,7 +5,6 @@ import subprocess
 from pathlib import Path
 
 from ..models import HubError
-from ..processes import environment
 from ..workspaces import run_safe_git
 from .base import CLI, task_tmpdir
 
@@ -147,6 +146,7 @@ class Codex(CLI):
     def permission_policy(self, mode):
         effective = self._effective_sandbox_mode(mode)
         workspace = 'git_worktree' if mode == 'edit_worktree' else 'original'
+        guard_note = ' ' + self._exec_guard_note()
         if effective == 'danger-full-access':
             if mode == 'read_only':
                 scope_note = (
@@ -164,7 +164,7 @@ class Codex(CLI):
                     'allows_file_read': True, 'allows_write': True,
                     'allows_commands': True, 'os_sandbox': False,
                     'workspace': workspace,
-                    'scope_note': scope_note}
+                    'scope_note': scope_note + guard_note}
         if effective == 'read-only':
             return {'enforced_by': 'codex_sandbox', 'enforced': True,
                     'allows_file_read': True, 'allows_write': False,
@@ -173,7 +173,7 @@ class Codex(CLI):
                     'scope_note': ('由 Codex 沙箱执行（hub_readonly 只读权限配置）：工作区与 .git 不可写，'
                                    '仅任务独占 TMPDIR 可写（不放行系统 /tmp 与共享临时目录），网络关闭；'
                                    '只读模式下测试若需写 cwd 会失败；'
-                                   '已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读')}
+                                   '已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读' + guard_note)}
         network_note = '网络已开启（network_access=true）' if self.network_access else '网络默认关闭'
         return {'enforced_by': 'codex_sandbox', 'enforced': True,
                 'allows_file_read': True, 'allows_write': True,
@@ -184,11 +184,12 @@ class Codex(CLI):
                                f'不放行系统 /tmp 与共享临时目录，{network_note}；'
                                f'已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读；'
                                f'剩余风险：<common>/objects 与 <common>/refs 仍可写'
-                               f'（由 Hub ref_integrity 拦截不可归因分支变更，并由宿主侧安全 git 兜底）')}
+                               f'（由 Hub ref_integrity 拦截不可归因分支变更，并由宿主侧安全 git 兜底）' + guard_note)}
 
     def __init__(self, executable, env=None, windows_sandbox='mxc', model=None, reasoning_effort=None,
-                 sandbox_mode='workspace-write', readonly_sandbox='enabled', network_access=False):
-        super().__init__(executable, env)
+                 sandbox_mode='workspace-write', readonly_sandbox='enabled', network_access=False, *,
+                 env_passthrough=None, git_guard_dir=None):
+        super().__init__(executable, env, env_passthrough=env_passthrough, git_guard_dir=git_guard_dir)
         if windows_sandbox not in {'mxc', 'elevated', 'unelevated'}:
             raise ValueError('unsupported Windows sandbox')
         if not isinstance(sandbox_mode, str) or sandbox_mode not in {'workspace-write', 'danger-full-access'}:
@@ -238,7 +239,7 @@ class Codex(CLI):
         return prompt
 
     def _run_env(self, task):
-        env = environment(self.env)
+        env = super()._run_env(task)
         tmp_dir = task.get('tmp_dir')
         if tmp_dir:
             tmp_real = os.path.realpath(str(tmp_dir))

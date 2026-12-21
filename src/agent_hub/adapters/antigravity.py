@@ -113,7 +113,8 @@ class Antigravity(CLI):
     # chat-style Hub tasks that already worked before the adapter existed.
     capabilities = ['read_only', 'edit_worktree', 'delegate']
 
-    def __init__(self, executable, env=None, args=None, *, model=None, os_sandbox='seatbelt'):
+    def __init__(self, executable, env=None, args=None, *, model=None, os_sandbox='seatbelt',
+                 env_passthrough=None, git_guard_dir=None):
         if model is not None and (not isinstance(model, str) or not model.strip()):
             raise HubError('INVALID_CONFIG', 'Antigravity model 必须为非空字符串')
         if os_sandbox is None:
@@ -145,7 +146,7 @@ class Antigravity(CLI):
                 runtime = cand
         if runtime:
             merged.setdefault('XDG_RUNTIME_DIR', runtime)
-        super().__init__(executable, merged)
+        super().__init__(executable, merged, env_passthrough=env_passthrough, git_guard_dir=git_guard_dir)
         if args is not None and (not isinstance(args, list) or any(not isinstance(a, str) for a in args)):
             raise ValueError('Antigravity args must be a string list')
         self.args = list(args or [])
@@ -204,7 +205,7 @@ class Antigravity(CLI):
                 'allows_commands': None,
                 'os_sandbox': False,
                 'workspace': 'original',
-                'scope_note': 'delegate print mode; Hub does not enforce tool permissions',
+                'scope_note': 'delegate print mode; Hub does not enforce tool permissions. ' + self._exec_guard_note(),
             }
         active = self.seatbelt_active()
         if mode == 'read_only':
@@ -225,7 +226,7 @@ class Antigravity(CLI):
                         'settings.json, bin/, and every other path under that directory stay denied; '
                         'only per-task TMPDIR and required devices are otherwise writable, and '
                         '~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) reads are denied. '
-                        + _AGY_SHARED_STATE_LIMIT
+                        + _AGY_SHARED_STATE_LIMIT + ' ' + self._exec_guard_note()
                     ),
                 }
             return {
@@ -242,7 +243,7 @@ class Antigravity(CLI):
                     'are NOT enforced and the process can still write to the original '
                     'repository or other paths via absolute paths ('
                     + self._seatbelt_disabled_reason() + '). '
-                    + _AGY_SHARED_STATE_LIMIT
+                    + _AGY_SHARED_STATE_LIMIT + ' ' + self._exec_guard_note()
                 ),
             }
         if active:
@@ -263,7 +264,7 @@ class Antigravity(CLI):
                     'under that directory stay denied; .git config/hooks/info/other branches are denied; '
                     'reads of ~/.ssh, ~/.aws, ~/.gnupg (including symlink targets) are denied; '
                     'known limitation: the shared git object store stays writable. '
-                    + _AGY_SHARED_STATE_LIMIT
+                    + _AGY_SHARED_STATE_LIMIT + ' ' + self._exec_guard_note()
                 ),
             }
         return {
@@ -279,7 +280,7 @@ class Antigravity(CLI):
                 'without OS sandbox; write scope restrictions are NOT enforced and the process '
                 'can still write to the original repository or other paths via absolute paths ('
                 + self._seatbelt_disabled_reason() + '). '
-                + _AGY_SHARED_STATE_LIMIT
+                + _AGY_SHARED_STATE_LIMIT + ' ' + self._exec_guard_note()
             ),
         }
 
@@ -404,6 +405,8 @@ class Antigravity(CLI):
                 self.args,
                 model=self.model,
                 os_sandbox=self.os_sandbox,
+                env_passthrough=self.env_passthrough,
+                git_guard_dir=self.git_guard_dir,
             )
             run_task = dict(
                 task,

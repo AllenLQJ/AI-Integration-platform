@@ -396,3 +396,76 @@ without blocking normal development:
     failure; set `AGENT_HUB_SKIP_PRECOMMIT=1` to bypass temporarily.
   - Hub's own host-side git invocations pass `-c core.hooksPath=/dev/null` and never
     trigger repository hooks.
+
+## Executor Pre-Execution Guardrails (执行前高风险检查)
+
+Hub applies two Hub-controlled layers before launching executor subprocesses (without relying
+on executor cooperation), explicitly distinguishing **programmatically enforced** controls from
+**best-effort** guardrails:
+
+### 1. Credential Environment Stripping (凭据环境剔除 — 程序强制)
+
+`processes.environment(extra=None, passthrough=None)` starts from a strict base allowlist
+(`ENV_KEYS`) and additionally enforces a credential denylist on both inherited variables and
+adapter `extra` env maps (such as `agy.env` or `agents.<name>.env`). Variables whose
+uppercased names match any of the following rules are stripped by default:
+
+- Exact: `TOKEN`, `SECRET`, `API_KEY`, `GITHUB_TOKEN`, `NPM_TOKEN`, `SSH_AUTH_SOCK`,
+  `SSH_ASKPASS`, `SSH_ASKPASS_REQUIRE`, `SSH_AGENT_PID`, `GIT_ASKPASS`
+- Prefix: `AWS_*`, `GH_*`, `GITHUB_*`, `SECRET_*`, `GIT_CREDENTIAL_*`
+- Suffix: `*_TOKEN`, `*_API_KEY`
+- Substring: `*_SECRET*`, `*PASSWORD*`, `*_CREDENTIAL*`, `*_PRIVATE_KEY*`
+
+Per-executor opt-in: set `agents.<name>.env_passthrough: ["VAR_NAME", ...]` in `config.json`
+with exact valid environment variable names (wildcards are rejected with `INVALID_CONFIG`) to
+pass through specific required variables from the Hub process environment or adapter `env`.
+
+Executor authentication dependencies:
+- **Codex (`codex`)**: default login reads `~/.codex/auth.json` under `HOME` (preserved by
+  `ENV_KEYS`); no credential env vars are needed. If using API-key auth, explicitly allow
+  `env_passthrough: ["OPENAI_API_KEY"]`.
+- **Antigravity (`agy`)**: uses `~/.gemini/antigravity-cli` and the system keyring
+  (`HOME`/`USER`/`LOGNAME`; on Linux also `DISPLAY`, `DBUS_SESSION_BUS_ADDRESS`,
+  `XDG_RUNTIME_DIR` via `agy.env`). None of these match the credential denylist.
+- **Claude (`claude`)**: default CLI/OAuth/`apiKeyHelper` auth reads `~/.claude` under `HOME`.
+  If using API-key auth, explicitly allow `env_passthrough: ["ANTHROPIC_API_KEY"]`.
+
+### 2. PATH-Prepended `git` Shim (`git_guard` — 尽力而为，非安全边界)
+
+Configured via top-level `git_guard: {"enabled": true}` in `config.json` (enabled by default).
+On POSIX hosts, `adapters(root)` generates a fixed Hub-managed shim at `<data_dir>/bin/git`
+on daemon startup (with no task-controllable content) that forwards to the real `git`
+absolute path resolved at startup and prepends `<data_dir>/bin` to executor `PATH`.
+The current task branch is passed via `AGENT_HUB_TASK_BRANCH`.
+
+- **Intercepted (non-zero exit with Chinese reason)**:
+  - `git push`
+  - `git remote add / set-url / remove / rm`
+  - `git config --global / --system`
+  - Operations on **non-current task branches**: `git branch -d/-D/-f/-m/-M`, `git update-ref`
+    (including `--stdin`), `git symbolic-ref` (write/delete; read-only queries remain allowed),
+    `git tag -d`
+  - `git reset --hard`; `git checkout` / `git switch` to `main`, `master`, or `stage/*`
+  - `git worktree remove / prune`
+  - `git filter-branch`, `git gc --prune`, `git reflog expire`
+- **Forwarded verbatim**: all other git commands (`status`, `add`, `commit`, `diff`, `log`,
+  current-branch operations) are `execv`-forwarded with exact arguments (preserving spaces,
+  quotes, and non-ASCII UTF-8 arguments).
+- **Fail-closed**: if real `git` cannot be resolved at startup, `ensure_git_guard()` raises
+  `GIT_GUARD_UNAVAILABLE`. If the baked-in real `git` disappears at runtime, the shim exits
+  non-zero without falling back to `PATH`.
+- **Platform support**: Windows (`os.name == 'nt'`) is currently **unsupported**; Hub skips
+  the shim on Windows and reports this in `permission_policy().scope_note`.
+- **Truthful boundary note**: the `git` shim is **best-effort only** and **NOT a security
+  boundary** — an unsandboxed executor can bypass it by invoking `/usr/bin/git` (or another
+  absolute path) directly or mutating its own `PATH`. Real enforcement boundaries are OS
+  sandboxes (Codex sandbox / Antigravity Seatbelt / future container isolation) and Hub's
+  post-execution `ref_integrity` check.
+
+### 3. Out-of-Workspace Deletion (`rm -rf` — 无法执行前拦截)
+
+For unsandboxed executors (such as `os_sandbox: "off"` or `sandbox_mode: "danger-full-access"`),
+Hub **cannot** reliably intercept arbitrary `rm -rf` or filesystem writes before execution;
+Hub intentionally does not install ineffective fake `rm` shims. Enforcing filesystem write
+boundaries requires OS sandboxing (Codex sandbox / Seatbelt) or container isolation
+(`isolation: "container"`, planned).
