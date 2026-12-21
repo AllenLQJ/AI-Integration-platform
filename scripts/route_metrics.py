@@ -4,6 +4,10 @@ Usage:
     python scripts/route_metrics.py [--data-dir ~/.agent-hub] [--since YYYY-MM-DD] [--work-item ID]... [--json]
 
 Standard library only; does not import agent_hub and never modifies Hub data or config.
+
+Notes on JSON schema:
+    - ``escalation_rate.cases[].tier`` is ``null`` (``None`` in Python) when the item tier
+      cannot be determined, rather than the string ``"unknown"``.
 """
 
 from __future__ import annotations
@@ -75,6 +79,7 @@ PRIOR_ISSUE_CONFIRM_RE = re.compile(
     r"(?:均|都)?"
     r"(?<![未没不])(?:已修复|已修好|已解决|已闭环|已关闭|已确认修好|已确认修复|确认已修复|确认修复|修复有效|不再复现|无回退|未回退|已修(?=$|[。，,；;\s）)])))"
 )
+PRIOR_REGRESSION_RE = re.compile(r"(?<![无未没不])回退|又出现|仍")
 CONFIRMED_FIXED_NUM_RE = re.compile(
     r"第\s*([0-9一二三四五六七八九十]+(?:\s*[、,，/]\s*[0-9一二三四五六七八九十]+)*)\s*[条项]\s*"
     r"(?:均|都)?\s*(?<![未没不])(?:已确认修好|已确认修复|确认已修复|确认修好|确认修复|已修复|已修好|已解决|已闭环|修复通过|已修(?=$|[。，,；;\s）)]))"
@@ -87,11 +92,11 @@ CONFIRMED_FIXED_GENERIC_RE = re.compile(
     r"(?<![未没不])(?:已确认修好|已确认修复|确认已修复|确认修好)"
 )
 QUOTED_SPAN_RE = re.compile(r"「[^」]*」")
-REVIEWER_WAIT_RE = re.compile(r"等待审核|审核者?额度|等审核")
 
 REVIEW_BLOCKER_QUOTA_PATTERNS = (
     "http 429",
-    "429",
+    "code 429",
+    "resource_exhausted",
     "usage limit",
     "rate limit",
     "too many requests",
@@ -99,8 +104,8 @@ REVIEW_BLOCKER_QUOTA_PATTERNS = (
     "quota exceeded",
     "额度耗尽",
     "额度不足",
+    "额度用尽",
     "无额度",
-    "额度",
 )
 REVIEW_BLOCKER_PERMISSION_PATTERNS = (
     "permission denied",
@@ -120,7 +125,9 @@ REVIEW_BLOCKER_ENV_PATTERNS = (
     "head 不匹配",
     "head不匹配",
     "head mismatch",
-    "无法读取",
+    "无法读取工作区",
+    "无法读取仓库",
+    "无法访问检出",
     "无法运行",
     "环境不可用",
     "环境异常",
@@ -195,7 +202,7 @@ CODE_PATTERNS = (
     "pytest",
     "unittest",
 )
-ESCALATION_REASON_KEYWORDS = ("改派", "升档", "换", "接手")
+ESCALATION_REASON_KEYWORDS = ("改派", "升档", "接手", "换成", "换到", "切换到")
 
 
 def _stat_db_snapshot(data_dir: Path) -> dict[str, tuple[int, int] | None]:
@@ -468,7 +475,11 @@ def _count_p0_p1(answer: str, *, filter_prior_confirm: bool = False) -> tuple[in
         m = P01_RE.match(line)
         if not m:
             continue
-        if filter_prior_confirm and PRIOR_ISSUE_CONFIRM_RE.match(line):
+        if (
+            filter_prior_confirm
+            and PRIOR_ISSUE_CONFIRM_RE.match(line)
+            and not PRIOR_REGRESSION_RE.search(line)
+        ):
             continue
         if m.group(1) == "P0":
             p0 += 1
@@ -487,6 +498,8 @@ def _count_confirmed_fixed_findings(answer: str) -> int:
         if not line:
             continue
         cleaned = QUOTED_SPAN_RE.sub("", line)
+        if PRIOR_REGRESSION_RE.search(cleaned):
+            continue
         num_matches = list(CONFIRMED_FIXED_NUM_RE.finditer(cleaned))
         if num_matches:
             for m in num_matches:
@@ -752,8 +765,7 @@ def _find_escalation_reason(
         if not (mentions_new_req or mentions_to_agent):
             continue
         has_switch_kw = any(kw in text for kw in ESCALATION_REASON_KEYWORDS)
-        has_quota_kw = ("额度" in text) and not REVIEWER_WAIT_RE.search(text)
-        if not (has_switch_kw or has_quota_kw):
+        if not has_switch_kw:
             continue
         same_item = (
             mentions_new_req
@@ -899,6 +911,11 @@ def analyze(
     work_items: list[str] | None = None,
     agent_tier_rank: dict[str, int] | None = None,
 ) -> dict[str, Any]:
+    """Compute read-only routing metrics from ``data_dir``.
+
+    Note: ``escalation_rate.cases[].tier`` is ``None`` (JSON ``null``) when an
+    item's tier cannot be determined, instead of the string ``"unknown"``.
+    """
     since_ts = _parse_since(since)
     wi_filter = set(work_items) if work_items else None
     tier_rank = AGENT_TIER_RANK if agent_tier_rank is None else agent_tier_rank
@@ -1166,7 +1183,7 @@ def analyze(
         escalation_cases.append(
             {
                 "item_key": ikey,
-                "tier": item_tier[ikey],
+                "tier": None if item_tier[ikey] == UNKNOWN else item_tier[ikey],
                 "agents": agents_seq,
                 "reason": reason,
                 "outcome": outcome,
@@ -1513,7 +1530,7 @@ def format_report(report: dict[str, Any]) -> str:
         _fmt_table(
             ["条目", "档位", "执行器路径", "原因", "结果"],
             [
-                [c["item_key"], c["tier"], " -> ".join(c["agents"]), c["reason"], c["outcome"]]
+                [c["item_key"], _fmt_opt(c["tier"]), " -> ".join(c["agents"]), c["reason"], c["outcome"]]
                 for c in esc["cases"]
             ],
         )

@@ -740,8 +740,95 @@ class TestRouteMetrics(unittest.TestCase):
             self.assertEqual(esc["rate"], 0.5)
             by_key = {c["item_key"]: c for c in esc["cases"]}
             self.assertEqual(by_key["s1:1"]["reason"], "unknown")
+            self.assertIsNone(by_key["s1:1"]["tier"])
             self.assertEqual(by_key["s1:2"]["agents"], ["codex", "antigravity_claude"])
             self.assertIn("升档", by_key["s1:2"]["reason"])
+            self.assertIsNone(by_key["s1:2"]["tier"])
+
+            # Table rendering must handle tier=None without crashing
+            proc_txt = _run_cli("--data-dir", str(root))
+            self.assertEqual(proc_txt.returncode, 0, proc_txt.stderr)
+
+    def test_escalation_reason_counterexamples_ignore_replace_and_quota_only(self) -> None:
+        for reason_text in ("s:1:rework:1 替换测试数据后重跑", "s:1:rework:1 统计额度用量"):
+            with self.subTest(reason_text=reason_text), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                store = Store(root / "tasks.db")
+                wi = "wi-esc-neg"
+                ts = _dt.datetime(2026, 12, 20, 14, 30, 0).timestamp()
+
+                _insert_task(
+                    store,
+                    task_id=_tid(451),
+                    request_id="s:1:dev:0",
+                    state="succeeded",
+                    agent="antigravity",
+                    work_relation="development",
+                    work_item_id=wi,
+                    created=ts,
+                )
+                _insert_event(
+                    store,
+                    task_id=_tid(451),
+                    kind="activity",
+                    data={
+                        "title": "batch-checkpoint:1:note",
+                        "text": json.dumps({"item": "1", "reason": reason_text}, ensure_ascii=False),
+                    },
+                    timestamp=ts + 5,
+                )
+                _insert_task(
+                    store,
+                    task_id=_tid(452),
+                    request_id="s:1:rework:1",
+                    state="succeeded",
+                    agent="codex_sol",
+                    work_relation="rework",
+                    work_item_id=wi,
+                    created=ts + 10,
+                )
+                store.close()
+
+                proc = _run_cli("--data-dir", str(root), "--json")
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                cases = json.loads(proc.stdout)["escalation_rate"]["cases"]
+                self.assertEqual(len(cases), 1)
+                self.assertEqual(cases[0]["reason"], "unknown")
+                self.assertIsNone(cases[0]["tier"])
+
+    def test_prior_confirm_does_not_filter_regression_lines(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(root / "tasks.db")
+            wi = "wi-regr"
+            ts = _dt.datetime(2026, 12, 20, 14, 45, 0).timestamp()
+
+            _insert_task(store, task_id=_tid(461), request_id="rg:1:dev:0", state="succeeded", agent="antigravity", work_relation="development", work_item_id=wi, created=ts)
+            _insert_task(store, task_id=_tid(462), request_id="rg:1:review:1", state="succeeded", agent="codex", work_relation="review", work_item_id=wi, created=ts + 10)
+            _write_json(root / "results" / f"{_tid(462)}.json", {"answer": "FAIL\n- P1 `a.py:1`：初始问题"})
+            _insert_task(store, task_id=_tid(463), request_id="rg:1:rework:1", state="succeeded", agent="antigravity", work_relation="rework", work_item_id=wi, created=ts + 20)
+            _insert_task(store, task_id=_tid(464), request_id="rg:1:review:2", state="succeeded", agent="codex", work_relation="review", work_item_id=wi, created=ts + 30)
+            _write_json(
+                root / "results" / f"{_tid(464)}.json",
+                {
+                    "answer": (
+                        "FAIL\n"
+                        "- P1-1 已修复。\n"
+                        "- P1-4 无回退。\n"
+                        "- P1 已修复的路径又回退了，需要重新处理。\n"
+                        "- P1-2 已修复后又出现超时。\n"
+                        "- P1-3 已修复但仍存在越权。\n"
+                    )
+                },
+            )
+            store.close()
+
+            proc = _run_cli("--data-dir", str(root), "--json")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rev = json.loads(proc.stdout)["review_effectiveness"]
+            by_tid = {d["task_id"]: d for d in rev["details"]}
+            self.assertEqual(by_tid[_tid(464)]["p1"], 3)
+            self.assertEqual(by_tid[_tid(462)]["confirmed_fixed_findings"], 1)
 
     def test_historical_model_unknown_vs_log_recorded(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -881,13 +968,20 @@ class TestRouteMetrics(unittest.TestCase):
                 {"answer": "FAIL\n" + "\n".join(ten_p1_lines)},
             )
 
-            # Counterexample 5: FAIL review without P0/P1 list mentioning code defect "限流" / "无法执行" -> still "code"
-            _insert_task(store, task_id=_tid(721), request_id="c5:1:dev:0", state="succeeded", agent="antigravity", work_relation="development", work_item_id="wi-c5", created=ts + 200)
-            _insert_task(store, task_id=_tid(722), request_id="c5:1:review:1", state="succeeded", agent="codex_sol", work_relation="review", work_item_id="wi-c5", created=ts + 210)
-            _write_json(
-                root / "results" / f"{_tid(722)}.json",
-                {"answer": "FAIL\n业务代码缺少限流保护，且重试分支无法执行。"},
-            )
+            # Counterexample 5: FAIL review without P0/P1 list mentioning code defect "限流" / "无法执行" / "额度" / "429" / "无法读取" -> still "code"
+            for offset, (item_tag, answer_text) in enumerate(
+                (
+                    ("c5", "FAIL\n业务代码缺少限流保护，且重试分支无法执行。"),
+                    ("c6", "FAIL\n额度计算逻辑错误"),
+                    ("c7", "FAIL\n第429行边界错误"),
+                    ("c8", "FAIL\n配置文件无法读取时未兜底"),
+                )
+            ):
+                dev_id = _tid(721 + offset * 2)
+                rev_id = _tid(722 + offset * 2)
+                _insert_task(store, task_id=dev_id, request_id=f"{item_tag}:1:dev:0", state="succeeded", agent="antigravity", work_relation="development", work_item_id=f"wi-{item_tag}", created=ts + 200 + offset * 20)
+                _insert_task(store, task_id=rev_id, request_id=f"{item_tag}:1:review:1", state="succeeded", agent="codex_sol", work_relation="review", work_item_id=f"wi-{item_tag}", created=ts + 210 + offset * 20)
+                _write_json(root / "results" / f"{rev_id}.json", {"answer": answer_text})
             store.close()
 
             proc = _run_cli("--data-dir", str(root), "--json")
@@ -905,9 +999,9 @@ class TestRouteMetrics(unittest.TestCase):
             self.assertEqual(len(r7_details), 1)
             self.assertEqual(r7_details[0]["p1"], 10)
 
-            # All 4 FAIL reviews (including those mentioning "限流" and "无法执行") must be classified as "code"
+            # All 7 FAIL reviews (including those mentioning "限流"/"无法执行"/"额度"/"429"/"无法读取") must be classified as "code"
             cats = report["failure_reasons"]["categories"]
-            self.assertEqual(cats["code"]["count"], 4)
+            self.assertEqual(cats["code"]["count"], 7)
             self.assertEqual(cats["quota"]["count"], 0)
             self.assertEqual(cats["env"]["count"], 0)
             self.assertEqual(cats["permission"]["count"], 0)
