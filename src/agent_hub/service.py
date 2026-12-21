@@ -4,7 +4,6 @@ import logging
 import math
 import os
 import re
-import subprocess
 import threading
 import time
 from pathlib import Path
@@ -1091,7 +1090,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             if task.get('mode') == 'edit_worktree' and (task.get('workspace') or task.get('ref_snapshot') is not None):
                 try:
                     ref_integrity = self._attribute_ref_changes(task, self.workspaces.check_ref_integrity(task))
-                except (HubError, OSError, subprocess.SubprocessError) as error:
+                except Exception as error:  # noqa: BLE001 - any failure (git, malformed output) fails closed
                     summary = str(error).strip()[:500] or type(error).__name__
                     ref_integrity = {
                         'status': 'error',

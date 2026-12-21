@@ -25,13 +25,18 @@ class Remote:
         self.node_id = node_id
 
     def _passthrough_ref_integrity(self, remote_result, task=None):
+        """Carry the target Hub's integrity findings (refs, merge block, read-only watch) back."""
         extra = {}
+        target_id = (task.get('node_id') if isinstance(task, dict) else None) or self.node_id or self.client.host
         ref_integrity = remote_result.get('ref_integrity')
         if isinstance(ref_integrity, dict):
-            target_id = (task.get('node_id') if isinstance(task, dict) else None) or self.node_id or self.client.host
             tagged = dict(ref_integrity)
             tagged['source'] = 'remote:' + str(target_id)
             extra['ref_integrity'] = tagged
+        workspace_modified = remote_result.get('workspace_modified')
+        if isinstance(workspace_modified, dict):
+            # The local read-only watch skips remote tasks, so the target's report is the only one.
+            extra['workspace_modified'] = dict(workspace_modified, source='remote:' + str(target_id))
         if 'merge_blocked' in remote_result and isinstance(remote_result['merge_blocked'], bool):
             extra['merge_blocked'] = remote_result['merge_blocked']
         elif isinstance(ref_integrity, dict) and ref_integrity.get('merge_blocked') is True:

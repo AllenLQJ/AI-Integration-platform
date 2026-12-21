@@ -16,6 +16,7 @@ class Writer:
     def __init__(self, policy=None):
         self.policy = policy or {'enforced_by': 'none', 'enforced': False, 'allows_write': True}
         self.write = None
+        self.action = None
 
     def diagnose(self):
         return {'available': True}
@@ -27,6 +28,8 @@ class Writer:
         if self.write:
             for name, text in self.write.items():
                 (Path(task['cwd']) / name).write_text(text)
+        if self.action:
+            self.action(Path(task['cwd']))
         return {'answer': 'read'}
 
 
@@ -133,6 +136,20 @@ class ReadonlyWatchTests(unittest.TestCase):
         self.assertEqual(modified['status'], 'unverified')
         self.assertIn('git failed after run', modified['error'])
         self.assertEqual(modified['note'], '无法核实只读任务是否改动了工作目录，请人工核对')
+        events = self.service.store.events(ident, 0, 200)['events']
+        self.assertTrue(any(
+            e['kind'] == 'system'
+            and e['data'].get('workspace_modified', {}).get('status') == 'unverified'
+            for e in events
+        ))
+
+    def test_git_dir_gone_at_end_reports_unverified(self):
+        self.writer.action = lambda cwd: (cwd / '.git').rename(cwd / '.git-moved')
+        with patch('agent_hub.workspace_integrity.readonly_changes', side_effect=AssertionError('must not diff unverified')):
+            ident, result = self.run_task('git-gone')
+        modified = result['workspace_modified']
+        self.assertEqual(modified['status'], 'unverified')
+        self.assertIn('.git', modified['error'])
         events = self.service.store.events(ident, 0, 200)['events']
         self.assertTrue(any(
             e['kind'] == 'system'

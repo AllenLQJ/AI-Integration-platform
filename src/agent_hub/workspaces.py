@@ -502,7 +502,9 @@ def snapshot_refs(cwd):
     """Snapshot refs/heads/* and refs/replace/* (including packed-refs) using a hardened git call."""
     output = git(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/replace')
     refs = {}
-    for line in output.splitlines():
+    # Split on '\n' only: ref names may legally contain U+2028/U+2029 and other characters
+    # str.splitlines() treats as line breaks, but never ASCII control characters or spaces.
+    for line in output.split('\n'):
         if not line.strip():
             continue
         ref, sha = line.rsplit(' ', 1)

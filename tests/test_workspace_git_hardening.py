@@ -926,6 +926,7 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             ('hub_error', HubError('INVALID_WORKSPACE', 'Git filter 配置探测失败：exit=128')),
             ('os_error', OSError('git binary missing')),
             ('timeout', subprocess.TimeoutExpired(['git', 'for-each-ref'], 30)),
+            ('malformed_output', ValueError('not enough values to unpack')),
         ]
         for name, exc in cases:
             with self.subTest(case=name):
@@ -949,6 +950,16 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
                     and e['data'].get('merge_blocked') is True
                     for e in events
                 ))
+
+    def test_snapshot_refs_keeps_ref_names_with_unicode_line_separators(self):
+        from agent_hub.workspaces import snapshot_refs
+
+        head = git(self.repo, 'rev-parse', 'HEAD').decode('utf-8').strip()
+        name = 'stage/odd\u2028name'
+        git(self.repo, 'branch', name)
+        refs = snapshot_refs(self.repo)
+        self.assertEqual(refs.get('refs/heads/' + name), head)
+        self.assertTrue(all(ref.startswith('refs/') for ref in refs), refs)
 
     def test_filter_probe_fail_closed_on_errors_and_unexpected_exit_codes(self):
         from agent_hub import workspaces

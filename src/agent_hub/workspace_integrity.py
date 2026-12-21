@@ -37,9 +37,13 @@ class WorkspaceIntegrityMixin:
             after = None
         else:
             after = readonly_state(task['cwd'])
-            unverified_error = after['unverified'] if isinstance(after, dict) and 'unverified' in after else None
-        if unverified_error is not None or (isinstance(before, dict) and 'unverified' in before) or (
-                isinstance(after, dict) and 'unverified' in after):
+            if after is None:
+                # The start snapshot saw a git work tree and now there is none (.git deleted
+                # or moved): nothing can be compared, so this is unverified, not "no change".
+                unverified_error = '运行结束时工作目录已不在 git 工作树内（.git 被删除或移走）'
+            else:
+                unverified_error = after.get('unverified')
+        if unverified_error is not None:
             report = {
                 'status': 'unverified',
                 'error': str(unverified_error or ''),

@@ -347,6 +347,36 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(error.exception.details['ref_integrity']['source'], 'remote:ssh-node-b')
         self.assertEqual(error.exception.details['ref_integrity']['changed'], remote_ref['changed'])
 
+    def test_passthrough_workspace_modified_from_target_hub(self):
+        unverified = {'status': 'unverified', 'error': 'git failed', 'note': '无法核实只读任务是否改动了工作目录，请人工核对'}
+        self.task['node_id'] = 'ssh-node-b'
+        with patch.object(self.adapter.client, 'call', side_effect=[
+            {'work_item_id': 'target-work-item'},
+            {'id': 'remote-ro'},
+            {'ready': True, 'state': 'succeeded', 'answer': 'done', 'workspace_modified': unverified},
+        ]):
+            result = self.adapter.run(self.task, threading.Event(), lambda *e: self.events.append(e))
+        self.assertEqual(result['workspace_modified']['status'], 'unverified')
+        self.assertEqual(result['workspace_modified']['source'], 'remote:ssh-node-b')
+        self.assertNotIn('source', unverified)  # the target's dict is copied, not mutated
+
+        with patch.object(self.adapter.client, 'call', side_effect=[
+            {'work_item_id': 'target-work-item'},
+            {'id': 'remote-ro-fail'},
+            {'ready': True, 'state': 'failed', 'error': 'boom', 'workspace_modified': unverified},
+        ]):
+            with self.assertRaises(HubError) as error:
+                self.adapter.run(self.task, threading.Event(), lambda *e: self.events.append(e))
+        self.assertEqual(error.exception.details['workspace_modified']['source'], 'remote:ssh-node-b')
+
+        with patch.object(self.adapter.client, 'call', side_effect=[
+            {'work_item_id': 'target-work-item'},
+            {'id': 'remote-ro-clean'},
+            {'ready': True, 'state': 'succeeded', 'answer': 'done', 'workspace_modified': 'not-a-dict'},
+        ]):
+            result = self.adapter.run(self.task, threading.Event(), lambda *e: self.events.append(e))
+        self.assertNotIn('workspace_modified', result)
+
     def test_remote_service_passthrough_blocks_merge_without_local_quarantine(self):
         from hub_fixtures import with_work_item
         remote_ref = {
