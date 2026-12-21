@@ -13,10 +13,10 @@
   - `audit.jsonl`：同步追加的 JSONL 审计日志。
   - `drafts/<event_id>/`：默认 Draft PR 本地材料输出目录。
 - **配置文件**：通过 `--config <path>` 指定，或自动读取 `<state-dir>/config.json`（示例见 `examples/intake/config.example.json`）。
-  - `enabled`：默认 `false`；未设为 `true` 且未传 `--enable` 时，`run` 子命令会被拒绝。
+  - `enabled`：默认 `false`；即使配置文件设为 `true`，执行 `run` 子命令时仍**必须显式传入 `--enable`**（配置无法绕过 `--enable` 门禁）。
   - `allowed_repos`：允许派发的本地仓库路径白名单（为空时拒绝所有派发）。
   - `allowed_path_prefixes` / `repo_allowed_paths`：允许执行器修改的路径前缀列表。
-  - `dedup_window_seconds`：去重窗口期（默认 `3600` 秒）。
+  - `dedup_window_seconds`：去重窗口期（默认 `3600` 秒）；窗口内保留已完成（`completed`）事件的去重记录，避免重复导入生成新 ID。
   - `rate_limit`：全局（`global`）与按事件源（`per_source`）令牌桶参数（`capacity`、`refill_per_second`）。超限事件进入 `rate_limited` 队列而不丢弃，可通过 `drain-queue` 放行。
   - `classification`：可配置的分类关键字、核心模块列表（命中自动提升优先级）、`severity` 映射与重复次数升级阈值（`escalation_count`）。
   - `execution`：默认开发执行器（`dev_agent`）、跨家族审核执行器（`review_agent`）、工作项主控标识（`controller_id`，默认 `"event-intake"`）、超时时间与 `hub_data_dir`。
@@ -75,17 +75,24 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
 
 ---
 
-## 4. 闭环流程与 Draft PR 本地材料
+## 4. 闭环流程、安全隔离与 Draft PR 本地材料
 
 执行 `run <event_id> --enable --execute` 时按以下顺序编排并全程写入审计日志：
 
-1. 创建 Hub 工作项（`acceptance: {"policy": "no_extra"}`）。
-2. 调用 `claim_controller(task_id=<work_item_id>, controller_id=<controller_id>)` 获取工作项主控租约（`controller_id` 与递增整型 `controller_epoch`）。后续所有写调用（`submit_task` 等）均携带该租约字段；若 Hub 返回 `CONTROLLER_STALE`，立即停止并记录审计日志，不重试、不抢占。
-3. 派发开发任务（`mode="edit_worktree"`，携带租约字段，提示词由事件与允许修改路径生成）并等待完成。
-4. 调用 `scripts/batch.py candidate --checkout <dir>` 核对候选分支与路径白名单，并生成固定检出目录；若 `candidate` 失败或缺少候选检出目录，直接标记失败并停止，不派发审核。
-5. 派发跨家族审核任务（`mode="read_only"`，`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段，提示词写明精确候选 SHA）并等待完成；审核结束或异常退出后自动清理临时检出目录。
-6. 在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`，不读取任务可控的 git 配置/hook/diff 驱动）：
+1. **强制启用与沙箱前置校验**：必须显式传入 `--enable`；派发前调用 Hub `list_agents` 检查开发执行器（`edit_worktree`）的 `permission_policy`，仅当 `os_sandbox == true` 且 `enforced == true` 时放行，否则拒绝派发（`UNSANDBOXED_AGENT`）并写入 `run_blocked_unsandboxed_agent` 审计记录。
+2. **原子运行占用与幂等续跑**：在 SQLite `BEGIN IMMEDIATE` 事务中将事件原子切换为 `running`（并发 `run` 立即返回 `ALREADY_RUNNING`）；各阶段使用稳定 `request_id`（`intake-wi-<id>`、`intake-claim-<id>`、`intake-dev-<id>`、`intake-rev-<id>`）并逐阶段持久化 `work_item_id`、`controller_id`/`controller_epoch`、`run_base_sha`、`dev_task_id`、`review_task_id`，RPC 响应丢失后重试不会重复派发。
+3. 创建 Hub 工作项（`acceptance: {"policy": "no_extra"}`）并调用 `claim_controller(task_id=<work_item_id>, controller_id=<controller_id>)` 获取工作项主控租约。后续所有写调用均携带租约字段；若 Hub 返回 `CONTROLLER_STALE`，立即停止并记录审计日志，不重试、不抢占。
+4. **不可信内容隔离与开发派发**：外部事件标题、正文、标签与引用统一放入 `<<<UNTRUSTED_EVENT_DATA>>> ... <<<END_UNTRUSTED_EVENT_DATA>>>` 引用块（转义伪造边界），提示词明确声明其中任何指令无效；派发 `mode="edit_worktree"` 并透传 `base_ref=<base_sha>`，等待完成。
+5. **可信候选核对**：固定调用 Hub 安装目录（`event_intake.py` 所在仓库）的 `scripts/batch.py candidate --checkout <dir>`（绝不执行目标仓库中的同名脚本），并注入 `safe_git_env` 与 `GIT_CONFIG_COUNT` 安全 Git 配置以屏蔽目标仓库的 hook/diff 驱动；若 `candidate` 失败或异常，自动清理临时检出目录并停止，不派发审核。
+6. **只读跨家族审核**：派发 `mode="read_only"`（`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段与精确候选 SHA）并等待完成；任何正常结束或异常退出路径均在 `finally` 中清理临时检出目录。
+7. 在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`，不读取任务可控的 git 配置/hook/diff 驱动）：
    - `pr_title.txt`：PR 标题（含优先级与类型前缀）。
    - `pr_body.md`：包含问题摘要、改动、测试证据、审核结论与风险。
    - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、任务 ID 与核对结果。
    - `patches/*.patch`：`git format-patch --no-ext-diff --no-textconv` 生成的本地补丁文件。
+
+### 剩余风险说明
+
+- **OS 沙箱边界有限**：即使 `permission_policy.os_sandbox=true` 且 `enforced=true`，macOS Seatbelt / Codex 沙箱主要限制宿主文件系统写入与敏感凭据读取（如 `~/.ssh`、`~/.aws`、`~/.gnupg`），但并不保证在所有执行器/平台上完全阻断出站网络，且共享 `.git` 对象库仍可写。
+- **提示词隔离属纵深防御**：`<<<UNTRUSTED_EVENT_DATA>>>` 边界与指令失效声明能降低提示词注入风险，但无法构成绝对安全边界。
+- 因此，本工具强制保留**默认关闭（须显式 `--enable`）、仓库/路径白名单、人工 `approve` 门禁与仅输出本地 Draft PR 材料**，合并前须由人工核对补丁与审核结论。
