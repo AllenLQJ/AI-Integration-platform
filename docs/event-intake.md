@@ -96,3 +96,12 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
 - **OS 沙箱边界有限**：即使 `permission_policy.os_sandbox=true` 且 `enforced=true`，macOS Seatbelt / Codex 沙箱主要限制宿主文件系统写入与敏感凭据读取（如 `~/.ssh`、`~/.aws`、`~/.gnupg`），但并不保证在所有执行器/平台上完全阻断出站网络，且共享 `.git` 对象库仍可写。
 - **提示词隔离属纵深防御**：`<<<UNTRUSTED_EVENT_DATA>>>` 边界与指令失效声明能降低提示词注入风险，但无法构成绝对安全边界。
 - 因此，本工具强制保留**默认关闭（须显式 `--enable`）、仓库/路径白名单、人工 `approve` 门禁与仅输出本地 Draft PR 材料**，合并前须由人工核对补丁与审核结论。
+
+### 已知未修复问题（第 7 轮最终审核遗留，`run` 真实执行前必须先解决）
+
+返工已满 3 轮，以下 P1 记为已知限制。在它们修复前，`run --enable` 只可用于本地模拟事件与可信测试仓库，不得用于真实外部事件：
+
+1. filter 检查只覆盖目标仓库配置；`scripts/batch.py` 在开发 worktree 内执行 git 时，条件配置（如 `includeIf.onbranch`）仍可能引入 filter 驱动。`batch.py` 本身使用裸 git 调用（既有问题）。
+2. 审核复用只绑定候选 SHA，未绑定基线；补丁生成失败后变更基线重试，可能复用范围不同的旧审核。
+3. 旧数据库中有 `review_task_id`、缺少 `review_candidate_sha` 的记录可能被复用，应迁移为 `needs_manual`。
+4. 沙箱门禁不检查网络隔离；Antigravity 的 Seatbelt 允许出站网络，外部事件中的注入内容仍可能诱导联网。
