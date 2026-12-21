@@ -73,8 +73,8 @@ class Client:
         try:
             if self.request('/health', timeout=health_timeout).get('ok'): return
         except (OSError, ValueError) as exc:
-            if ensure_deadline is not None and _is_transport_timeout(exc):
-                raise
+            if ensure_deadline is not None and (_is_transport_timeout(exc) or time.monotonic() >= ensure_deadline):
+                raise TimeoutError('health check timed out') from exc
         if ensure_deadline is not None and time.monotonic() >= ensure_deadline:
             raise TimeoutError('health check timed out')
         private_dir(self.root)
@@ -107,16 +107,15 @@ class Client:
                 # Retain the handle while this frontend lives; daemon itself outlives it.
                 self._process = process
             finally: log.close()
-        last_exc = None
         for _ in range(100):
             if ensure_deadline is not None:
                 remaining = ensure_deadline - time.monotonic()
                 if remaining <= 0:
-                    break
+                    raise TimeoutError('daemon startup timed out')
                 time.sleep(min(.1, remaining))
                 remaining = ensure_deadline - time.monotonic()
                 if remaining <= 0:
-                    break
+                    raise TimeoutError('daemon startup timed out')
                 health_timeout = min(15.0, remaining)
             else:
                 time.sleep(.1)
@@ -124,11 +123,10 @@ class Client:
             try:
                 if self.request('/health', timeout=health_timeout).get('ok'): return
             except (OSError, ValueError) as exc:
-                last_exc = exc
-                if ensure_deadline is not None and _is_transport_timeout(exc) and time.monotonic() >= ensure_deadline:
-                    raise
-        if ensure_deadline is not None and last_exc is not None and _is_transport_timeout(last_exc):
-            raise last_exc
+                if ensure_deadline is not None and (_is_transport_timeout(exc) or time.monotonic() >= ensure_deadline):
+                    raise TimeoutError('daemon startup timed out') from exc
+        if ensure_deadline is not None and time.monotonic() >= ensure_deadline:
+            raise TimeoutError('daemon startup timed out')
         message = '后台服务未启动，请检查私有目录中的 daemon.log'
         try: tail = (self.root / 'daemon.log').read_bytes()[-2000:].decode('utf-8', 'replace').strip()
         except OSError: tail = ''
@@ -151,6 +149,10 @@ class Client:
             response = self.request('/rpc', {'tool': tool, 'arguments': arguments or {}}, timeout=req_timeout)
         except urllib.error.HTTPError as exc:
             raise _http_error_to_hub_error(exc) from None
+        except OSError as exc:
+            if timeout is not None and (_is_transport_timeout(exc) or time.monotonic() >= call_deadline):
+                raise TimeoutError('RPC timed out') from exc
+            raise
         if 'error' in response:
             raise HubError(response['error']['code'], response['error']['message'], response['error'].get('details'))
         return response['result']
@@ -357,6 +359,12 @@ def _resolve_outcome(task_ids, status):
     return 'timeout', tasks
 
 
+def _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout, start_after=None):
+    _collect_non_terminal(client, task_ids, cursors, status, clock, pass_timeout,
+                          start_after=start_after)
+    return _resolve_outcome(task_ids, status)
+
+
 def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
     """Block until every task is terminal, any task needs the user, or the deadline passes.
 
@@ -382,8 +390,9 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
         while status[ident]['state'] not in TERMINAL:
             remaining = deadline - clock()
             if remaining <= 0:
-                return 'timeout', [status[ident]]
-            slice_seconds = max(0, min(10, remaining))
+                return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout)
+            response_margin = min(1.0, remaining * 0.2)
+            slice_seconds = min(10.0, max(0.0, remaining - response_margin))
             http_timeout = min(15.0, remaining)
             try:
                 snapshot = _call_rpc(
@@ -395,7 +404,7 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
                 )
             except (TimeoutError, urllib.error.URLError, HubError) as exc:
                 if _is_transport_timeout(exc):
-                    return 'timeout', [status[ident]]
+                    return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout)
                 raise
             _apply_wait_snapshot(cursors, status, ident, snapshot)
             if status[ident]['needs_user']:
@@ -419,23 +428,21 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
 
     while True:
         if any(status[i]['needs_user'] for i in task_ids):
-            _collect_non_terminal(client, task_ids, cursors, status, clock, pass_timeout)
-            return _resolve_outcome(task_ids, status)
+            return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout)
         pending = [i for i in task_ids if status[i]['state'] not in TERMINAL]
         if not pending:
             return 'done', [status[i] for i in task_ids]
         if deadline - clock() <= 0:
-            _collect_non_terminal(client, task_ids, cursors, status, clock, pass_timeout)
-            return _resolve_outcome(task_ids, status)
+            return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout)
 
         for idx, ident in enumerate(pending):
             remaining = deadline - clock()
             if remaining <= 0:
-                _collect_non_terminal(client, task_ids, cursors, status, clock, pass_timeout,
+                return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout,
                                       start_after=pending[idx - 1] if idx > 0 else None)
-                return _resolve_outcome(task_ids, status)
             left_in_round = len(pending) - idx
-            slice_seconds = max(0.0, min(2.0, remaining / left_in_round))
+            response_margin = min(1.0, remaining * 0.2)
+            slice_seconds = max(0.0, min(2.0, remaining / left_in_round, remaining - response_margin))
             http_timeout = min(15.0, remaining)
             try:
                 snapshot = _call_rpc(
@@ -447,10 +454,10 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
                 )
             except (TimeoutError, urllib.error.URLError, HubError) as exc:
                 if _is_transport_timeout(exc):
-                    return _resolve_outcome(task_ids, status)
+                    return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout,
+                                          start_after=ident)
                 raise
             _apply_wait_snapshot(cursors, status, ident, snapshot)
             if status[ident]['needs_user']:
-                _collect_non_terminal(client, task_ids, cursors, status, clock, pass_timeout,
+                return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout,
                                       start_after=ident)
-                return _resolve_outcome(task_ids, status)

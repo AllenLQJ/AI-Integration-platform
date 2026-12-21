@@ -96,6 +96,12 @@ class SshClient:
         self.host, self.python, self.root, self.executable = host, python, data_dir, executable
 
     def call(self, tool, arguments=None, timeout=15):
+        """Invoke an allowlisted RPC tool on the remote Hub over SSH.
+
+        The subprocess transport timeout is floored at 0.1s so SSH has minimal
+        startup headroom; under tight wait grace windows (<=0.5s), a slow remote
+        call may therefore slightly exceed the remaining grace budget.
+        """
         if tool not in TOOLS:
             raise HubError('UNKNOWN_TOOL', '不允许转发此工具')
         if arguments is not None and not isinstance(arguments, dict):

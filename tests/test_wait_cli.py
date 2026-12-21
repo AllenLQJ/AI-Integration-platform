@@ -303,6 +303,147 @@ class WaitForTasksTests(unittest.TestCase):
         self.assertEqual([tid for tid, _ in zero_calls], ['a', 'b'])
         self.assertTrue(all(0 < t_out <= 0.5 for _, t_out in zero_calls))
 
+    def test_deadline_transport_timeout_still_collects_prior_needs_user(self):
+        now = [0.0]
+
+        def clock():
+            return now[0]
+
+        class TimeoutOnSecondPollClient:
+            def __init__(self):
+                self.wait_calls = []
+                self.a_polls = 0
+
+            def call(self, tool, arguments, timeout=None):
+                if tool == 'get_task':
+                    return {'id': arguments['task_id'], 'state': 'running'}
+                tid = arguments['task_id']
+                slice_s = arguments['timeout_seconds']
+                self.wait_calls.append((tid, slice_s, timeout))
+                if tid == 'a':
+                    self.a_polls += 1
+                    if self.a_polls == 1:
+                        now[0] = 0.3
+                        return {'state': 'running', 'next_seq': 1}
+                    now[0] = round(now[0] + 0.05, 6)
+                    return {'state': 'waiting_for_user', 'needs_user': True, 'next_seq': 2}
+                if tid == 'b':
+                    if slice_s > 0:
+                        now[0] = 1.0
+                        raise TimeoutError('poll timed out at deadline')
+                    now[0] = round(now[0] + 0.05, 6)
+                    return {'state': 'running', 'next_seq': 1}
+                raise AssertionError(f'unexpected task: {tid}')
+
+        client = TimeoutOnSecondPollClient()
+        outcome, tasks = wait_for_tasks(client, ['a', 'b'], 1.0, clock=clock)
+        self.assertEqual(outcome, 'needs_user')
+        self.assertEqual(tasks, [
+            {'task_id': 'a', 'state': 'waiting_for_user', 'needs_user': True},
+            {'task_id': 'b', 'state': 'running', 'needs_user': False},
+        ])
+        zero_calls = [(tid, t_out) for tid, slice_s, t_out in client.wait_calls if slice_s == 0]
+        self.assertEqual([tid for tid, _ in zero_calls], ['a', 'b'])
+        self.assertTrue(all(0 < t_out <= 0.5 for _, t_out in zero_calls))
+
+    def test_daemon_connection_refused_until_budget_exhausted_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = Client(tmp)
+            now = [100.0]
+
+            def fake_monotonic():
+                return now[0]
+
+            def fake_sleep(seconds):
+                now[0] += seconds
+
+            def refused_health(path, body=None, timeout=15):
+                raise ConnectionRefusedError('connection refused')
+
+            with mock.patch.object(client, 'request', side_effect=refused_health), \
+                 mock.patch('agent_hub.client.subprocess.Popen'), \
+                 mock.patch('agent_hub.client.time.monotonic', side_effect=fake_monotonic), \
+                 mock.patch('agent_hub.client.time.sleep', side_effect=fake_sleep):
+                with self.assertRaises(TimeoutError):
+                    client.ensure(timeout=0.25)
+
+            # Within budget (100 retries = 10s < 60s), still reports DAEMON_UNAVAILABLE.
+            now[0] = 200.0
+            with mock.patch.object(client, 'request', side_effect=refused_health), \
+                 mock.patch('agent_hub.client.subprocess.Popen'), \
+                 mock.patch('agent_hub.client.time.monotonic', side_effect=fake_monotonic), \
+                 mock.patch('agent_hub.client.time.sleep', side_effect=fake_sleep):
+                with self.assertRaises(HubError) as ctx:
+                    client.ensure(timeout=60.0)
+            self.assertEqual(ctx.exception.code, 'DAEMON_UNAVAILABLE')
+
+            # CLI wait exits 2 when daemon keeps refusing connections until wait timeout.
+            now[0] = 300.0
+            buf = io.StringIO()
+            with mock.patch.object(sys, 'argv', ['agent_hub', 'wait', 't1', '--timeout', '1']), \
+                 mock.patch('agent_hub.client.Client', return_value=client), \
+                 mock.patch.object(client, 'request', side_effect=refused_health), \
+                 mock.patch('agent_hub.client.subprocess.Popen'), \
+                 mock.patch('agent_hub.client.time.monotonic', side_effect=fake_monotonic), \
+                 mock.patch('agent_hub.client.time.sleep', side_effect=fake_sleep), \
+                 redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main()
+            self.assertEqual(ctx.exception.code, 2)
+            self.assertEqual(json.loads(buf.getvalue())['outcome'], 'timeout')
+
+    def test_single_task_reserves_response_margin_and_collects_snapshot_on_timeout(self):
+        now = [0.0]
+
+        def clock():
+            return now[0]
+
+        class SingleTaskMarginClient:
+            def __init__(self, responses):
+                self.responses = list(responses)
+                self.calls = []
+
+            def call(self, tool, arguments, timeout=None):
+                self.calls.append((tool, arguments['timeout_seconds'], timeout))
+                action = self.responses.pop(0)
+                return action()
+
+        # Verify response margin: min(1.0, remaining * 0.2) is reserved from server wait.
+        c1 = SingleTaskMarginClient([
+            lambda: (now.__setitem__(0, 12.0), {'state': 'running', 'next_seq': 1})[1],
+            lambda: (now.__setitem__(0, 19.0), {'state': 'running', 'next_seq': 2})[1],
+            lambda: (now.__setitem__(0, 19.8), {'state': 'succeeded', 'next_seq': 3})[1],
+        ])
+        outcome, tasks = wait_for_tasks(c1, ['t1'], 20.0, clock=clock)
+        self.assertEqual(outcome, 'done')
+        # remaining=20.0 -> margin=1.0 -> slice=10.0, http=15.0
+        self.assertAlmostEqual(c1.calls[0][1], 10.0, places=6)
+        self.assertAlmostEqual(c1.calls[0][2], 15.0, places=6)
+        # remaining=8.0 -> margin=1.0 -> slice=7.0, http=8.0
+        self.assertAlmostEqual(c1.calls[1][1], 7.0, places=6)
+        self.assertAlmostEqual(c1.calls[1][2], 8.0, places=6)
+        # remaining=1.0 -> margin=0.2 -> slice=0.8, http=1.0
+        self.assertAlmostEqual(c1.calls[2][1], 0.8, places=6)
+        self.assertAlmostEqual(c1.calls[2][2], 1.0, places=6)
+
+        # If transport still times out at deadline, finalization collects a zero-wait snapshot (not state=None).
+        now[0] = 0.0
+
+        def raise_timeout():
+            now[0] = 1.0
+            raise TimeoutError('rpc timed out')
+
+        c2 = SingleTaskMarginClient([
+            raise_timeout,
+            lambda: (now.__setitem__(0, 1.05), {'state': 'running', 'next_seq': 1})[1],
+        ])
+        outcome2, tasks2 = wait_for_tasks(c2, ['t1'], 1.0, clock=clock)
+        self.assertEqual(outcome2, 'timeout')
+        self.assertEqual(tasks2, [{'task_id': 't1', 'state': 'running', 'needs_user': False}])
+        self.assertEqual(c2.calls[1][1], 0)
+        self.assertGreater(c2.calls[1][2], 0)
+        self.assertLessEqual(c2.calls[1][2], 0.5)
+
     def test_ensure_respects_timeout_budget_and_preserves_default_behavior(self):
         with tempfile.TemporaryDirectory() as tmp:
             client = Client(tmp)
@@ -437,8 +578,8 @@ class WaitForTasksTests(unittest.TestCase):
         payload = json.loads(proc.stdout)
         self.assertEqual(payload['outcome'], 'timeout')
         self.assertEqual([t['task_id'] for t in payload['tasks']], ['t1', 't2'])
-        self.assertLess(payload['elapsed'], 0.2 + 0.5)
-        self.assertLess(wall_elapsed, 0.2 + 0.5 + 0.3)
+        self.assertLess(payload['elapsed'], 0.2 + 0.5 + 0.2)
+        self.assertLess(wall_elapsed, 0.2 + 0.5 + 0.5)
 
 
 class WaitCliTests(unittest.TestCase):
