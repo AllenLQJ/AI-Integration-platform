@@ -83,7 +83,7 @@ description: Quota-aware Plan → Code → Review → Real-world Acceptance → 
 ## 8. 阶段 5：合并与清理（总控）
 
 每个任务合并后立即清理，不要攒到最后：
-1. 合并前检查 `merge_blocked`：不为 true 才合并。若为 true（`ref_integrity.status` 为 `changed`），由总控核对变化的分支是否为同期正常操作，确认后才合并，否则不合并并检查该任务。总控自己在任务运行期间合并 main 或删除其他任务分支会触发 `ref_integrity` 误报；此时核对变化的分支都是总控自己的操作即可放行，并在记录里注明。
+1. 合并前检查 `merge_blocked`：不为 true 才合并。若为 true（`ref_integrity.status` 为 `changed`），由总控核对变化的分支是否为同期正常操作，确认后才合并，否则不合并并检查该任务。总控自己在任务运行期间合并 main 或删除其他任务分支会触发 `ref_integrity` 误报；此时核对变化的分支都是总控自己的操作即可放行，并在记录里注明。核对后放行、或裁决接受审核意见而不再派任务时，在该任务上登记处理结论（`record_activity`，`operation_id` 为 `attention.resolved`，见 `agent-hub-orchestrator`），看板随即把它移出「需处理」。
 2. 合并到 main，确认该任务所需的代跑检查已通过。分层检查（怎么跑见 `agent-hub-orchestrator` 第 5 步；第 4 节只引用这里）：每个任务合并前，只需跑与改动文件对应的测试模块（几十秒）+ skill 同步检查；每一大步（一批相关任务）全部合并后，总控再在本机跑一次完整全量（Python 全量 + 前端 + 打包）。改动涉及核心模块（store / service / workspaces / verification / processes / 安全）时，合并前必须跑完整全量。完整全量未通过不得进入下一大步。
 3. 在 `docs/plan.md` 把任务状态改为 `[x]`，填上合并后的 SHA。
 4. 删除该任务的工作区与分支。未合并的分支不强删，先问用户。

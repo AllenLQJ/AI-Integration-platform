@@ -26,6 +26,7 @@ Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least
 - `delegate`: browser backup (`muse`) or external research on `antigravity_hydrogen`. Limits: `plan-code-review-workflow` §6.
 - Prompts reference `SPEC.md` and the single task in `docs/plan.md`, and state the allowed file scope.
 - Call `record_activity` at each stage change, escalation and review verdict (`plan-code-review-workflow` §9).
+- When a task in the dashboard's 需处理 list is settled without a follow-up task (finding accepted as a known limit, `merge_blocked` checked and merged), close it with `record_activity` on that task: `{"kind": "system", "operation_id": "attention.resolved", "status": "completed", "title": "已处理", "text": "<one-line decision>"}`. A rework, re-review or retry closes it automatically.
 
 ### 4. Wait for Completion and Read Results
 - **Long tasks**: run `agent-hub wait <task_id>[,<task_id>...] --timeout <seconds>` in a background shell (`<hub-python> -m agent_hub wait ...`). It blocks without consuming controller context and exits 0 when all are terminal, 3 when one needs the user, 2 on timeout.

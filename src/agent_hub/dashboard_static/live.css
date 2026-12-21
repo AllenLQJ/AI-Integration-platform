@@ -45,6 +45,7 @@ h2 .n { background: var(--lv-chip); border-radius: 999px; padding: 0 7px; color:
 .lv-who { font-weight: 600; }
 .lv-tag { background: var(--lv-chip); border-radius: 4px; padding: 0 6px; color: var(--lv-dim); font-size: 12px; white-space: nowrap; flex-shrink: 0; }
 .lv-tag.dev { color: #6f9fff; } .lv-tag.review { color: var(--lv-review); }
+.lv-tag.resolved { color: var(--lv-ok); }
 .lv-time { margin-left: auto; color: var(--lv-dim); }
 .lv-progress { height: 3px; background: var(--lv-line); border-radius: 2px; margin: 8px 0 6px; overflow: hidden; }
 .lv-progress i { display: block; height: 100%; background: var(--lv-run); }

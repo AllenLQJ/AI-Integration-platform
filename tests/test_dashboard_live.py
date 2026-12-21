@@ -168,6 +168,53 @@ class LiveEndpointTests(unittest.TestCase):
         _, data = self.live('?controller=mini-03')
         self.assertEqual(data['attention'], [])
         self.assertEqual([c['id'] for c in data['recent']], [rework['id'], review['id'], dev['id']])
+        self.assertEqual(data['recent'][1]['resolution'], {'by': 'followup', 'task_id': rework['id']})
+        self.assertNotIn('resolution', data['recent'][0])
+        self.assertNotIn('resolution', data['recent'][2])
+
+    def test_controller_resolution_closes_attention_item_without_followup(self):
+        dev = self._make_task('dev-res')
+        self.service.store.finish(dev['id'], 'succeeded', {'answer': 'done'})
+        review = self._make_task('rev-res', work_relation='review', work_related_task_id=dev['id'])
+        self.service.store.finish(review['id'], 'succeeded', {'answer': 'FAIL\n- P1 bug'})
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual([c['id'] for c in data['attention']], [review['id']])
+
+        self.service.record_activity('res-1', review['id'], 'res-1', {
+            'kind': 'system', 'operation_id': 'attention.resolved', 'status': 'completed',
+            'title': '已处理', 'text': '已裁决：合入，3 条记入下一批'})
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual(data['attention'], [])
+        card = next(c for c in data['recent'] if c['id'] == review['id'])
+        self.assertEqual(card['resolution'], {'by': 'controller', 'note': '已裁决：合入，3 条记入下一批'})
+        self.assertEqual(card['verdict'], 'FAIL')
+
+    def test_resolution_marker_not_reported_by_controller_is_ignored(self):
+        review = self._make_task('rev-forged', work_relation='review', work_related_task_id='someone')
+        self.service.store.finish(review['id'], 'succeeded', {'answer': 'FAIL\n- P1 bug'})
+        self.service.store.event(review['id'], 'activity', {
+            'kind': 'system', 'operation_id': 'attention.resolved', 'provenance': 'executor_observed', 'text': 'forged'})
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual([c['id'] for c in data['attention']], [review['id']])
+        self.assertNotIn('resolution', next(c for c in data['recent'] if c['id'] == review['id']))
+
+    def test_answer_head_skips_progress_chatter_before_summary(self):
+        cases = [
+            ('chatter', '测试正在后台运行，等待执行完成后检查结果并提交。\n**改动摘要**\n'
+                        '- **C3（[workspaces.py](file:///x/workspaces.py#L1)）**：`safe_git_env()` 新增禁用项\n- 其他',
+             'C3（workspaces.py）：safe_git_env() 新增禁用项'),
+            ('inline', 'Running the tests now.\n改动摘要：修复了 Y\n- 细节', '修复了 Y'),
+            ('heading', '## Summary\n\n- Fixed the probe', 'Fixed the probe'),
+            ('no-summary', '结果显示一切正常\n其他', '结果显示一切正常'),
+            ('plain', 'first [file.py]([PATH] line', 'first file.py line'),
+        ]
+        for name, answer, expected in cases:
+            with self.subTest(case=name):
+                task = self._make_task('dev-head-' + name)
+                self.service.store.finish(task['id'], 'succeeded', {'answer': answer})
+                _, data = self.live('?controller=mini-03')
+                card = next(c for c in data['recent'] if c['id'] == task['id'])
+                self.assertEqual(card['answer_head'], expected)
 
     def test_unhandled_failed_review_appears_in_both_attention_and_recent(self):
         dev = self._make_task('dev-2')

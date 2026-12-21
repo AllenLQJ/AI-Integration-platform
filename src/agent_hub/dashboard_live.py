@@ -27,6 +27,35 @@ STEP_LIMIT = 6
 DIFF_TTL = 10.0
 _VERDICT = re.compile(r'\b(PASS|REVISION_REQUIRED|REJECT(?:ED)?|FAIL(?:ED)?)\b')
 _PRIORITY = re.compile(r'\bP([01])\b')
+# A controller closes an attention item it handled without a follow-up task (accepted a
+# finding, merged after checking a block) with record_activity(kind=system, operation_id=this).
+RESOLVED_OPERATION = 'attention.resolved'
+SUMMARY_SCAN_LINES = 8
+_SUMMARY_HEADING = re.compile(r'(?:改动摘要|变更摘要|修改摘要|摘要|总结|结论|结果|summary|changes|result)\s*(?:[:：]\s*(.*)|$)',
+                              re.IGNORECASE)
+_MD_LINK = re.compile(r'\[([^\]]*)\]\((?:\[[^\]]*\]|[^)\s])*\)?')
+
+
+def _plain(text):
+    """Display text for one markdown line: links become their label, emphasis/code marks and list markers go."""
+    text = _MD_LINK.sub(r'\1', text).replace('**', '').replace('__', '').replace('`', '')
+    return ' '.join(text.split()).strip(' #*>-')
+
+
+def _summary_head(lines):
+    """First content of a summary section (改动摘要/Summary…) near the top, skipping progress chatter before it."""
+    seen = 0
+    for index, line in enumerate(lines):
+        plain = _plain(line)
+        if not plain:
+            continue
+        seen += 1
+        if seen > SUMMARY_SCAN_LINES:
+            break
+        match = _SUMMARY_HEADING.fullmatch(plain)
+        if match:
+            return match.group(1) or next((p for p in map(_plain, lines[index + 1:]) if p), '')
+    return ''
 
 
 def _clip(value, limit):
@@ -194,7 +223,8 @@ class LiveView:
             return {}
         outcome = {}
         answer = result.get('answer') if isinstance(result.get('answer'), str) else ''
-        head = next((line.strip(' #*>-') for line in answer.splitlines() if line.strip(' #*>-')), '')
+        lines = answer.splitlines()
+        head = ''
         if task.get('work_relation') == 'review' and answer:
             match = _VERDICT.search(answer[:600])
             if match:
@@ -203,9 +233,11 @@ class LiveView:
                 line_end = answer.find('\n', match.end())
                 after = answer[line_end + 1:].splitlines() if line_end != -1 else ()
                 verdict_line = answer[line_start:] if line_end == -1 else answer[line_start:line_end]
-                head = (next((line.strip(' #*>-') for line in after if line.strip(' #*>-')), '')
-                        or verdict_line.strip(' #*>-'))
+                head = next((p for p in map(_plain, after) if p), '') or _plain(verdict_line)
             outcome['blocking_findings'] = len(_PRIORITY.findall(answer))
+        if not head:
+            # Executors often open with progress chatter ("测试正在后台运行…") before the report.
+            head = _summary_head(lines) or next((p for p in map(_plain, lines) if p), '')
         if head:
             outcome['answer_head'] = _clip(head, 200)
         if isinstance(result.get('error'), str):
@@ -258,15 +290,38 @@ class LiveView:
         return '等待调度'
 
     @staticmethod
-    def _is_handled(task, followups):
-        updated = task['updated']
+    def _followup(task, followups):
+        """Earliest task created after this one ended that targets it, its target or its parent; else None."""
+        updated, best = task['updated'], None
         for ref in (task.get('id'), task.get('work_related_task_id'), task.get('parent_id')):
             if not ref:
                 continue
             for created, uid in followups.get(ref, ()):
-                if uid != task['id'] and created > updated:
-                    return True
-        return False
+                if uid != task['id'] and created > updated and (best is None or created < best[0]):
+                    best = (created, uid)
+        return best[1] if best else None
+
+    def _resolutions(self, ids):
+        """Latest controller-registered resolution note per task (activity operation_id=attention.resolved)."""
+        found = {}
+        ids = list(ids)
+        with self.store.connection() as db:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start:start + 500]
+                rows = db.execute(
+                    "SELECT task_id, data FROM events WHERE kind = 'activity' AND task_id IN (%s) "
+                    "AND json_extract(data, '$.operation_id') = ? "
+                    "AND json_extract(data, '$.provenance') = 'controller_reported' ORDER BY seq"
+                    % ','.join('?' * len(chunk)), (*chunk, RESOLVED_OPERATION)).fetchall()
+                for task_id, data in rows:
+                    try:
+                        activity = json.loads(data)
+                    except (TypeError, ValueError):
+                        continue
+                    if isinstance(activity, dict):
+                        note = _text(activity.get('text') or activity.get('title') or '').strip()
+                        found[task_id] = _clip(note, 200) or '已处理'
+        return found
 
     # ---- snapshot -----------------------------------------------------------
     def snapshot(self, controller=None, hours=2):
@@ -309,6 +364,7 @@ class LiveView:
                 card = self._card(task, True, now)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
+        classified = []
         for task in finished_tasks:
             state = task['state']
             reason = None
@@ -320,13 +376,25 @@ class LiveView:
             elif task.get('work_relation') == 'review' and \
                     self._outcome(task).get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
                 reason = '审核未通过'
+            classified.append((task, reason))
+        notes = self._resolutions(task['id'] for task, reason in classified if reason)
+        for task, reason in classified:
+            # A problem is handled when the controller registered a resolution or dispatched a
+            # follow-up (rework, re-review, retry); it then leaves 需处理 but keeps its place in 最近完成.
+            resolution = None
+            if reason and task['id'] in notes:
+                resolution = {'by': 'controller', 'note': notes[task['id']]}
+            elif reason:
+                followup = self._followup(task, followups)
+                if followup:
+                    resolution = {'by': 'followup', 'task_id': followup}
             need_recent = len(recent) < RECENT_LIMIT
-            need_attention = bool(reason) and len(attention) < ATTENTION_LIMIT and not self._is_handled(task, followups)
+            need_attention = bool(reason) and resolution is None and len(attention) < ATTENTION_LIMIT
             if not need_recent and not need_attention:
                 continue
             card = self._card(task, False, now)
             if need_recent:
-                recent.append(card)
+                recent.append(dict(card, resolution=resolution) if resolution else card)
             if need_attention:
                 attention_card = dict(card) if need_recent else card
                 attention_card['attention'] = reason

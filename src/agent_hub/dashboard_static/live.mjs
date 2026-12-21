@@ -26,6 +26,13 @@ export function isStalled(card, now) {
   const last = card.last_event_at || card.created;
   return Number.isFinite(last) && now - last > STALL_SECONDS;
 }
+// A problem that left 需处理: closed by the controller's note, or followed up by another task.
+export function resolutionLabel(resolution) {
+  if (!resolution || typeof resolution !== 'object') return null;
+  if (resolution.by === 'controller') return {text: '已处理', hint: resolution.note || '总控已登记处理结论'};
+  if (resolution.by === 'followup') return {text: '已跟进', hint: `后续任务 ${shortId(resolution.task_id)}`};
+  return null;
+}
 
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
@@ -98,11 +105,13 @@ function attentionRow(card) {
 
 function recentRow(card) {
   const failing = FAILING_VERDICTS.has(card.verdict);
-  const hint = [card.answer_head, card.error].filter(Boolean).join(' · ');
+  const resolved = resolutionLabel(card.resolution);
+  const hint = [card.answer_head, card.error, resolved?.hint].filter(Boolean).join(' · ');
   return h('div', {class: 'lv-done', title: hint || null}, h('span', {class: card.state === 'succeeded' ? 'ok' : 'warn'}, card.state === 'succeeded' ? '✓' : '•'),
     h('b', {}, card.agent), h('span', {class: 'lv-tag'}, relationLabel(card.relation) || MODES[card.mode] || card.mode),
     h('span', {class: 't'}, card.title),
     card.verdict ? h('span', {class: failing ? 'bad' : 'ok'}, card.verdict) : null,
+    resolved ? h('span', {class: 'lv-tag resolved', title: resolved.hint}, resolved.text) : null,
     h('span', {class: 'meta mono'}, `${duration(card.duration)} · ${new Date(card.updated * 1000).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})}`));
 }
 

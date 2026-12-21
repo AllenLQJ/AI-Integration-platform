@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {duration, relationLabel, shortId, stepText, counts, isStalled, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
+import {duration, relationLabel, shortId, stepText, counts, isStalled, resolutionLabel, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
 
 test('duration formats elapsed time compactly', () => {
   assert.equal(duration(0), '0:00');
@@ -33,4 +33,12 @@ test('counts and stall detection', () => {
   assert.equal(isStalled({last_event_at: now - STALL_SECONDS - 1}, now), true);
   assert.equal(isStalled({last_event_at: now - 10}, now), false);
   assert.equal(isStalled({created: now - STALL_SECONDS - 5}, now), true);
+});
+
+test('resolution labels distinguish controller notes from follow-up tasks', () => {
+  assert.deepEqual(resolutionLabel({by: 'controller', note: '已裁决：合入'}), {text: '已处理', hint: '已裁决：合入'});
+  assert.deepEqual(resolutionLabel({by: 'controller'}), {text: '已处理', hint: '总控已登记处理结论'});
+  assert.deepEqual(resolutionLabel({by: 'followup', task_id: '3ba76d718e674dae'}), {text: '已跟进', hint: '后续任务 3ba76d71'});
+  assert.equal(resolutionLabel(null), null);
+  assert.equal(resolutionLabel({by: 'other'}), null);
 });
