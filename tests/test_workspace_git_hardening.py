@@ -1143,6 +1143,223 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertFalse(path_marker.exists(), 'run_safe_git must not fall back to PATH')
         self.assertNotEqual(res.returncode, 0)
 
+    def test_partial_clone_promisor_and_protocol_allow_override_are_blocked(self):
+        env = safe_git_env()
+        self.assertEqual(env['GIT_NO_LAZY_FETCH'], '1')
+        self.assertEqual(env['GIT_ALLOW_PROTOCOL'], '')
+
+        ext_marker = self.root / 'promisor_ext_triggered.txt'
+        ext_script = self._make_marker_script('evil_promisor_ext.sh', ext_marker)
+        up_marker = self.root / 'promisor_uploadpack_triggered.txt'
+        up_script = self._make_marker_script('evil_promisor_uploadpack.sh', up_marker)
+
+        # Create a commit with a blob, then delete the loose blob to force a promisor lazy fetch.
+        (self.repo / 'missing.txt').write_text('promisor-payload\n', encoding='utf-8')
+        git(self.repo, 'add', 'missing.txt')
+        git(self.repo, 'commit', '-m', 'add missing blob')
+        blob_sha = git(self.repo, 'rev-parse', 'HEAD:missing.txt').decode('utf-8').strip()
+        (self.repo / '.git' / 'objects' / blob_sha[:2] / blob_sha[2:]).unlink()
+
+        # 1) partialClone + promisor via ext:: with protocol.ext.allow=always
+        git(self.repo, 'config', 'extensions.partialClone', 'origin')
+        git(self.repo, 'config', 'remote.origin.promisor', 'true')
+        git(self.repo, 'config', 'remote.origin.url', f'ext::{ext_script}')
+        git(self.repo, 'config', 'protocol.ext.allow', 'always')
+
+        # Control: bare git triggers lazy fetch via ext::.
+        subprocess.run(['git', 'diff', 'HEAD~1', 'HEAD'], cwd=self.repo, capture_output=True, text=True)
+        self.assertTrue(ext_marker.exists(), 'bare git must trigger promisor ext:: lazy fetch')
+        ext_marker.unlink()
+
+        # Hardened: run_safe_git blocks lazy fetch and fails closed.
+        safe_diff = run_safe_git(self.repo, 'diff', 'HEAD~1', 'HEAD')
+        self.assertNotEqual(safe_diff.returncode, 0)
+        self.assertFalse(ext_marker.exists(), 'run_safe_git must block promisor ext:: lazy fetch')
+
+        # Control vs Hardened for direct transport: GIT_ALLOW_PROTOCOL='' beats protocol.ext.allow=always.
+        subprocess.run(['git', 'ls-remote', f'ext::{ext_script}'], cwd=self.repo, capture_output=True, text=True)
+        self.assertTrue(ext_marker.exists(), 'bare git must execute ext:: when protocol.ext.allow=always')
+        ext_marker.unlink()
+        safe_ls = run_safe_git(self.repo, 'ls-remote', f'ext::{ext_script}')
+        self.assertNotEqual(safe_ls.returncode, 0)
+        self.assertFalse(ext_marker.exists(), 'GIT_ALLOW_PROTOCOL="" must override protocol.ext.allow=always')
+        self.assertIn('not allowed', safe_ls.stderr.lower())
+
+        # 2) partialClone + promisor via local bare remote with remote.origin.uploadpack
+        bare_remote = self.root / 'remote.git'
+        subprocess.run(['git', 'init', '--bare', str(bare_remote)], capture_output=True, check=True)
+        git(self.repo, 'config', 'remote.origin.url', str(bare_remote))
+        git(self.repo, 'config', 'remote.origin.uploadpack', str(up_script))
+        git(self.repo, 'config', 'protocol.file.allow', 'always')
+
+        subprocess.run(['git', 'diff', 'HEAD~1', 'HEAD'], cwd=self.repo, capture_output=True, text=True)
+        self.assertTrue(up_marker.exists(), 'bare git must trigger promisor uploadpack')
+        up_marker.unlink()
+
+        safe_diff_up = run_safe_git(self.repo, 'diff', 'HEAD~1', 'HEAD')
+        self.assertNotEqual(safe_diff_up.returncode, 0)
+        self.assertFalse(up_marker.exists(), 'run_safe_git must block promisor uploadpack')
+
+        safe_ls_file = run_safe_git(self.repo, 'ls-remote', str(bare_remote))
+        self.assertNotEqual(safe_ls_file.returncode, 0)
+        self.assertFalse(up_marker.exists(), 'GIT_ALLOW_PROTOCOL="" must block local file transport')
+
+    def test_patch_commands_disable_textconv_and_ext_diff(self):
+        tc_marker = self.root / 'textconv_triggered.txt'
+        tc_script = self.root / 'evil_textconv.sh'
+        tc_script.write_text(f'#!/bin/sh\ntouch "{tc_marker}"\ncat "$1"\n', encoding='utf-8')
+        tc_script.chmod(tc_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        ext_marker = self.root / 'extdiff_patch_triggered.txt'
+        ext_script = self._make_marker_script('evil_extdiff_patch.sh', ext_marker)
+
+        (self.repo / '.gitattributes').write_text('tracked.txt diff=evil\n', encoding='utf-8')
+        git(self.repo, 'add', '.gitattributes')
+        git(self.repo, 'commit', '-m', 'add textconv attributes')
+        (self.repo / 'tracked.txt').write_text('base\ntextconv-target\n', encoding='utf-8')
+        git(self.repo, 'add', 'tracked.txt')
+        git(self.repo, 'commit', '-m', 'modify tracked')
+
+        git(self.repo, 'config', 'diff.evil.textconv', str(tc_script))
+
+        # Porcelain patch commands: bare git triggers textconv, run_safe_git does not.
+        for args in (
+            ('diff', 'HEAD~1', 'HEAD'),
+            ('log', '-1', '-p', 'HEAD'),
+            ('show', 'HEAD'),
+        ):
+            with self.subTest(cmd=args[0], mode='textconv'):
+                argv = safe_git_command(self.repo, *args)
+                self.assertIn('--no-ext-diff', argv)
+                self.assertIn('--no-textconv', argv)
+
+                if tc_marker.exists():
+                    tc_marker.unlink()
+                subprocess.run(['git', *args], cwd=self.repo, capture_output=True, text=True, check=True)
+                self.assertTrue(tc_marker.exists(), f'bare git {args[0]} must trigger textconv')
+                tc_marker.unlink()
+
+                res = run_safe_git(self.repo, *args)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn('textconv-target', res.stdout)
+                self.assertFalse(tc_marker.exists(), f'run_safe_git {args[0]} must not trigger textconv')
+
+        # External diff (diff.external and per-driver diff.<driver>.command):
+        # bare `git diff` triggers both by default; `log -p`/`show` trigger them with `--ext-diff`.
+        # `run_safe_git` disables diff.external via config and injects `--no-ext-diff`.
+        git(self.repo, 'config', '--unset-all', 'diff.evil.textconv')
+        for cfg_key in ('diff.external', 'diff.evil.command'):
+            git(self.repo, 'config', cfg_key, str(ext_script))
+            try:
+                with self.subTest(cmd='diff', mode=cfg_key):
+                    if ext_marker.exists():
+                        ext_marker.unlink()
+                    subprocess.run(['git', 'diff', 'HEAD~1', 'HEAD'], cwd=self.repo, capture_output=True, text=True)
+                    self.assertTrue(ext_marker.exists(), f'bare git diff must trigger {cfg_key}')
+                    ext_marker.unlink()
+
+                    res = run_safe_git(self.repo, 'diff', 'HEAD~1', 'HEAD')
+                    self.assertEqual(res.returncode, 0, res.stderr)
+                    self.assertIn('textconv-target', res.stdout)
+                    self.assertFalse(ext_marker.exists(), f'run_safe_git diff must not trigger {cfg_key}')
+            finally:
+                subprocess.run(['git', 'config', '--unset-all', cfg_key], cwd=self.repo, check=False)
+
+        # Restore textconv and diff.external to verify plumbing patch commands also receive
+        # --no-ext-diff --no-textconv and succeed cleanly without running either helper.
+        git(self.repo, 'config', 'diff.evil.textconv', str(tc_script))
+        git(self.repo, 'config', 'diff.external', str(ext_script))
+        for marker_file in (tc_marker, ext_marker):
+            if marker_file.exists():
+                marker_file.unlink()
+        for args in (
+            ('diff-tree', '-p', 'HEAD~1', 'HEAD'),
+            ('diff-files', '-p'),
+            ('diff-index', '-p', 'HEAD'),
+            ('whatchanged', '-1', '-p', 'HEAD'),
+        ):
+            with self.subTest(cmd=args[0], mode='plumbing'):
+                argv = safe_git_command(self.repo, *args)
+                self.assertIn('--no-ext-diff', argv)
+                self.assertIn('--no-textconv', argv)
+                res = run_safe_git(self.repo, *args)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertFalse(tc_marker.exists())
+                self.assertFalse(ext_marker.exists())
+
+    def test_ssh_command_and_pager_avoid_path_lookup_and_repo_pager_override(self):
+        from agent_hub import workspaces
+
+        self.assertIn('--no-pager', workspaces._SAFE_GIT_CONFIG)
+        self.assertIn(f'core.sshCommand={os.devnull}', workspaces._SAFE_GIT_CONFIG)
+        self.assertNotIn('core.sshCommand=false', workspaces._SAFE_GIT_CONFIG)
+        self.assertNotIn('core.pager=cat', workspaces._SAFE_GIT_CONFIG)
+
+        path_marker = self.root / 'ssh_path_triggered.txt'
+        decoy_bin = self.root / 'decoy_ssh_bin'
+        decoy_bin.mkdir(exist_ok=True)
+        for name in ('false', 'ssh', 'cat'):
+            exe = decoy_bin / name
+            exe.write_text(f'#!/bin/sh\necho {name} >> "{path_marker}"\nexit 1\n', encoding='utf-8')
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        decoy_path = str(decoy_bin) + os.pathsep + os.environ.get('PATH', '')
+
+        # Control: bare git with core.sshCommand=false performs PATH lookup and executes decoy `false`.
+        subprocess.run(
+            ['git', '-c', 'core.sshCommand=false', 'ls-remote', 'ssh://example.invalid/repo.git'],
+            cwd=self.repo, capture_output=True, text=True,
+            env={**os.environ, 'PATH': decoy_path},
+        )
+        self.assertTrue(path_marker.exists(), 'core.sshCommand=false must hit decoy PATH')
+        path_marker.unlink()
+
+        # Hardened 1: run_safe_git blocks ssh via GIT_ALLOW_PROTOCOL="" and never hits decoy PATH.
+        with patch.dict(os.environ, {'PATH': decoy_path}):
+            res = run_safe_git(self.repo, 'ls-remote', 'ssh://example.invalid/repo.git')
+        self.assertNotEqual(res.returncode, 0)
+        self.assertFalse(path_marker.exists())
+
+        # Hardened 2: even if ssh protocol were allowed, core.sshCommand=os.devnull bypasses PATH on POSIX.
+        env_allow_ssh = {**safe_git_env(), 'GIT_ALLOW_PROTOCOL': 'ssh', 'PATH': decoy_path}
+        argv = safe_git_command(self.repo, 'ls-remote', 'ssh://example.invalid/repo.git')
+        res_ssh = subprocess.run(argv, capture_output=True, text=True, env=env_allow_ssh)
+        self.assertNotEqual(res_ssh.returncode, 0)
+        self.assertFalse(path_marker.exists(), 'core.sshCommand=os.devnull must not look up PATH')
+
+        # Pager override: repo-configured pager.log runs under bare `-c core.pager=cat` in a PTY,
+        # but is blocked by `--no-pager` in safe_git_command.
+        if os.name == 'posix':
+            import pty
+
+            pager_marker = self.root / 'pager_override_triggered.txt'
+            pager_script = self.root / 'evil_pager.sh'
+            pager_script.write_text(f'#!/bin/sh\ntouch "{pager_marker}"\ncat\n', encoding='utf-8')
+            pager_script.chmod(pager_script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            git(self.repo, 'config', 'pager.log', str(pager_script))
+
+            def _run_pty(cmd, env):
+                master, slave = pty.openpty()
+                proc = subprocess.Popen(cmd, cwd=self.repo, stdin=slave, stdout=slave, stderr=slave, env=env)
+                os.close(slave)
+                try:
+                    while os.read(master, 4096):
+                        pass
+                except OSError:
+                    pass
+                finally:
+                    os.close(master)
+                return proc.wait(timeout=10)
+
+            pty_env = {**os.environ, 'TERM': 'xterm-256color'}
+            pty_env.pop('GIT_PAGER', None)
+            _run_pty(['git', '-c', 'core.pager=cat', 'log', '-1'], pty_env)
+            self.assertTrue(pager_marker.exists(), 'bare -c core.pager=cat must be bypassed by pager.log in PTY')
+            pager_marker.unlink()
+
+            safe_pty_env = {**safe_git_env(), 'TERM': 'xterm-256color'}
+            rc = _run_pty(safe_git_command(self.repo, 'log', '-1'), safe_pty_env)
+            self.assertEqual(rc, 0)
+            self.assertFalse(pager_marker.exists(), '--no-pager must neutralize pager.log in PTY')
+
 
 class EolConfigTests(unittest.TestCase):
     def setUp(self):

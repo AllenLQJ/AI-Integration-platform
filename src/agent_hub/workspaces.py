@@ -14,21 +14,31 @@ _log = logging.getLogger(__name__)
 
 _POINTER_MAX_BYTES = 4096
 _SAFE_GIT_CONFIG = (
+    # `--no-pager` disables both `core.pager` and per-command `pager.<cmd>` overrides from
+    # repo config; `core.pager=` avoids bare command names like `cat`.
+    '--no-pager',
     '-c', 'core.fsmonitor=false',
     '-c', f'core.hooksPath={os.devnull}',
     '-c', f'core.attributesFile={os.devnull}',
-    '-c', 'core.pager=cat',
+    '-c', 'core.pager=',
+    # Empty strings are git's documented disable/reset values for these three keys
+    # (`credential.helper=` clears earlier helpers; setting a path would add one instead).
     '-c', 'diff.external=',
-    '-c', 'core.sshCommand=false',
     '-c', 'core.askPass=',
     '-c', 'credential.helper=',
-    # Neutralize signature verification/signing helpers without trusting PATH or relying on
-    # empty-string semantics: bare names like `false` perform a PATH lookup (and are not
-    # portable to Windows), while empty strings are ambiguous across git keys/versions and
-    # may be treated as "reset to default" (falling back to gpg/gpgsm/ssh-keygen on PATH).
-    # os.devnull (/dev/null on POSIX, nul on Windows) is an unexecutable device path that
-    # bypasses PATH and fails exec immediately; log.showSignature=false additionally avoids
-    # spawning any verifier during normal log/show invocations.
+    # Neutralize external command hooks (SSH transport and signature verification/signing
+    # helpers) without trusting PATH or relying on ambiguous empty-string semantics: bare
+    # names like `false` perform a PATH lookup, while empty strings on some keys/versions
+    # reset to defaults (falling back to ssh/gpg/gpgsm/ssh-keygen on PATH).
+    # - POSIX: os.devnull is `/dev/null`, an absolute unexecutable device path that bypasses
+    #   PATH and fails exec immediately.
+    # - Git for Windows: os.devnull is the bare device name `nul` (no path separator). For
+    #   command-valued keys (`core.sshCommand`, `gpg.*program`, `gpg.ssh.defaultKeyCommand`),
+    #   Git for Windows may still perform PATH lookup or shell resolution on `nul`; exact
+    #   Git for Windows behavior for `nul` on both command keys and file-path keys
+    #   (`core.hooksPath`, `core.attributesFile`, `GIT_GRAFT_FILE`) is unverified here.
+    # `log.showSignature=false` additionally avoids spawning any verifier during log/show.
+    '-c', f'core.sshCommand={os.devnull}',
     '-c', f'gpg.program={os.devnull}',
     '-c', f'gpg.openpgp.program={os.devnull}',
     '-c', f'gpg.x509.program={os.devnull}',
@@ -129,11 +139,17 @@ def safe_git_env(base_env=None, ceiling=None):
     env['GIT_TERMINAL_PROMPT'] = '0'
     # Disable replace refs and grafts so an executor with write access to the shared
     # .git directory cannot forge commit ancestry (e.g. tricking is_fast_forward or
-    # commit_reachable_from_branches). The graft file is the null device itself: it
-    # opens on every platform (/dev/null, Windows nul) and holds no grafts, so nothing
-    # depends on how a missing path fails; _SAFE_GIT_CONFIG silences the deprecation hint.
+    # commit_reachable_from_branches). GIT_GRAFT_FILE points at os.devnull (/dev/null on
+    # POSIX; `nul` on Windows, unverified on Git for Windows) so git reads an empty graft
+    # list; _SAFE_GIT_CONFIG silences the deprecation hint.
     env['GIT_NO_REPLACE_OBJECTS'] = '1'
     env['GIT_GRAFT_FILE'] = os.devnull
+    # Block partialClone/promisor lazy fetches (which can invoke `ext::` or
+    # `remote.<name>.uploadpack` on missing objects) and forbid all transport protocols.
+    # Hub performs no clone/fetch/push on the host; as an env var, GIT_ALLOW_PROTOCOL
+    # takes precedence over repo-level `protocol.<name>.allow=always`.
+    env['GIT_NO_LAZY_FETCH'] = '1'
+    env['GIT_ALLOW_PROTOCOL'] = ''
     if ceiling is not None:
         env['GIT_CEILING_DIRECTORIES'] = str(ceiling)
     return env
@@ -208,10 +224,19 @@ _FILTER_FREE_COMMANDS = frozenset({
 })
 
 
+# Patch-capable subcommands that can invoke `diff.external` or `diff.<driver>.textconv`.
+# Hub production paths currently only invoke `diff`, but any patch-capable subcommand routed
+# through `safe_git_command` receives `--no-ext-diff --no-textconv` so `log -p`, `show`,
+# `diff-tree`, etc. cannot execute repo-configured textconv/external diff helpers.
+_PATCH_DIFF_COMMANDS = frozenset({
+    'diff', 'diff-files', 'diff-index', 'diff-tree', 'log', 'show', 'whatchanged',
+})
+
+
 def safe_git_command(cwd, *args, extra_config=(), git_dir=None, work_tree=None, ceiling=None):
     """Construct a hardened git argv with safe -c overrides, filter disables, and diff protections."""
     normalized = list(args)
-    if normalized and normalized[0] == 'diff':
+    if normalized and normalized[0] in _PATCH_DIFF_COMMANDS:
         extra = []
         if '--no-ext-diff' not in normalized:
             extra.append('--no-ext-diff')
