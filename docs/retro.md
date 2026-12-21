@@ -11,30 +11,30 @@ python scripts/retro.py --request-prefix r7:
 # 按一个或多个 work_item_id 复盘
 python scripts/retro.py --work-item <id1> --work-item <id2>
 
-# 输出完整 JSON 到仓库外文件
-python scripts/retro.py --request-prefix r7: --json --out /tmp/r7-retro.json
+# 输出完整 JSON 到 stdout（如需保存请由调用方自行重定向到仓库外路径）
+python scripts/retro.py --request-prefix r7: --json
 
 # 指定自定义 Hub 数据目录
 python scripts/retro.py --data-dir /path/to/hub --request-prefix r7:
 ```
 
-**只读机制**：运行前先把 `tasks.db` 及同目录的 `-wal` / `-shm`（如存在）按字节复制到临时目录，再以 SQLite `?mode=ro` + `PRAGMA query_only = ON` 打开，绝不触碰源目录。
+**只读机制**：工具仅输出到 `stdout`（不提供写文件参数）；运行前先把 `tasks.db` 及同目录的 `-wal` / `-shm`（如存在）按字节复制到临时目录，并在复制前后比对三者的 `(size, mtime_ns, inode)`，若发现并发变更最多重试 3 次，仍不一致则明确报错退出（绝不静默输出残缺结果）；一致后以 SQLite `?mode=ro` + `PRAGMA query_only = ON` 打开，绝不触碰源目录。
 
 ## 输出字段
 
-- **默认 Markdown（≤80 行）**：批次总览（规模、首审通过率、P0/P1 与失败分布）、条目概览表、去重问题归类（出现 ≥2 次标 `[recurring]`）、改进建议列表。
+- **默认 Markdown（≤80 行）**：批次总览（规模、首审通过率、P0/P1、跨条目复发/同条目未修复与失败分布）、条目概览表、去重问题归类（跨条目复发标 `[recurring]`，同条目连续轮次未修标 `[unfixed]`）、改进建议列表。
 - **`--json` 顶层字段**：
   - `filter`：`data_dir`、`work_items`、`request_prefix`。
-  - `summary`：`total_tasks`、`total_items`、`total_reviews`、`total_reworks`、`total_p0`、`total_p1`、`first_review_passed/failed/unknown`、`first_pass_rate`、`failure_counts`、`cluster_count`、`recurring_cluster_count`。
-  - `items[]`：逐条目统计，含 `reviews[]`（每轮 `verdict`、`p0_count`、`p1_count`、`files`、`findings[]`）、`rework_count`、`rework_reasons`、`first_review_passed`、`failures[]`。
-  - `clusters[]`：去重归类结果，含 `id`、`severity`、`representative`、`count`、`recurring`、`items`、`files`、`recommendation`、`occurrences[]`。
-  - `failures[]`：失败任务明细及 `category`（`quota` / `permission` / `env` / `code` / `other`）。
-  - `recommendations[]`：汇总建议，含 `source`、`type`（`new_test` / `lint_or_arch_rule` / `guide_update` / `executor_limit` / `prompt_template`）、`count`、`recurring`、`items`、`reason`。
+  - `summary`：`total_tasks`、`total_items`、`total_reviews`、`total_review_attempts`、`total_reworks`、`total_rework_attempts`、`total_p0`、`total_p1`、`first_review_passed/failed/unknown`、`first_pass_rate`、`failure_counts`、`cluster_count`、`recurring_cluster_count`、`unfixed_repeat_cluster_count`、`total_unfixed_repeats`、`total_cross_item_recurrences`。
+  - `items[]`：逐条目统计，含 `reviews[]`（每轮 `round`、`attempts`、`attempt_task_ids`、`verdict`、`p0_count`、`p1_count`、`files`、`findings[]`）、`review_rounds`、`review_attempts`、`rework_count`、`rework_attempts`、`rework_reasons`（不截断）、`first_review_passed`、`failures[]`。
+  - `clusters[]`：去重归类结果，含 `id`、`severity`、`representative`、`count`、`recurring`（跨条目复发）、`unfixed_repeats`（同条目连续轮次未修次数）、`cross_item_recurrences`（跨条目复发次数）、`items`、`files`、`recommendation`、`occurrences[]`。
+  - `failures[]`：失败任务明细（覆盖 `failed` / `timed_out` / `interrupted` / `delivery_unknown` / `cancelled`，错误详情不截断）及 `category`（`quota` / `permission` / `env` / `code` / `other`）。
+  - `recommendations[]`：汇总建议，含 `source`、`type`（`new_test` / `lint_or_arch_rule` / `guide_update` / `executor_limit` / `prompt_template`；仅同条目连续未修且无跨条目复发时统一给 `prompt_template`）、`count`、`recurring`、`unfixed_repeats`、`cross_item_recurrences`、`items`、`reason`。
 
 ## 局限
 
-1. **文本启发式解析**：审核结论（`PASS`/`FAIL`）与 `P0`/`P1`/`P2` 条目基于行首及常见 Markdown 列表格式匹配；非标准措辞或自由散文可能漏提或判为 `UNKNOWN`。
-2. **失败分类规则**：按关键字优先级（`quota` → `permission` → `env` → `code` → `other`）匹配，复合报错只归入最高优先级类别。
+1. **文本启发式解析**：审核结论（`PASS`/`FAIL`）与 `P0`/`P1`/`P2` 条目会跳过围栏代码块与引用块，支持列表项与行首直接严重级别；若正文同时出现 `PASS` 与 `FAIL` 歧义结论则判为 `UNKNOWN`。
+2. **失败分类规则**：按关键字优先级（`quota` → `permission` → `env` → `code` → `other`）匹配，复合报错只归入最高优先级类别；无报错文本的 `timed_out` / `interrupted` / `delivery_unknown` 归入 `env`。
 3. **相似度去重**：使用标准库 `difflib` 结合文件路径重叠度合并，存在少量误并或漏并，建议结合 `--json` 中的 `occurrences` 人工复核。
-4. **快照一致性**：若复盘时 Hub 守护进程正在并发写入，按字节复制的 WAL 快照可能包含短暂不一致；如遇读取错误，稍后重试即可。
-5. **只读建议**：工具仅输出建议，不自动修改代码、测试、文档或 `AGENTS.md`。
+4. **快照一致性**：若复盘时 Hub 守护进程持续高频写入导致 3 次重试后快照仍不一致，工具会直接报错退出（返回码 2），稍后重试即可。
+5. **只读建议**：工具仅输出到 `stdout`，不提供任何写文件入口，不自动修改代码、测试、文档或 `AGENTS.md`。

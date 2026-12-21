@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import itertools
 import json
 import re
 import shutil
@@ -27,8 +28,10 @@ ACTION_TYPES = (
     'prompt_template',
 )
 FAILURE_CATEGORIES = ('quota', 'permission', 'env', 'code', 'other')
-FAILURE_STATES = frozenset({'failed', 'interrupted', 'delivery_unknown', 'cancelled'})
+FAILURE_STATES = frozenset({'failed', 'timed_out', 'interrupted', 'delivery_unknown', 'cancelled'})
 MARKDOWN_MAX_LINES = 80
+_DB_SNAPSHOT_FILES = ('tasks.db', 'tasks.db-wal', 'tasks.db-shm')
+_FENCE_RE = re.compile(r'^(`{3,}|~{3,})')
 
 _STANDALONE_VERDICT_RE = re.compile(
     r'^\s*(?:#+\s*)?(?:\*{1,2}|`)?(PASS|FAIL)(?:\*{1,2}|`)?'
@@ -39,7 +42,7 @@ _FIRST_LINE_VERDICT_RE = re.compile(
     r'(?:\s*(?:$|[:：—\-（(]))'
 )
 _INLINE_SEVERITY_RE = re.compile(
-    r'^\s*(?:[-*+]|\d+[.)])\s*(?:\*{1,2})?(P[012])(?:\s*[（(][^）)]*[）)])?(?:\*{1,2})?'
+    r'^\s*(?:(?:[-*+]|\d+[.)])\s*)?(?:\*{1,2}|`)?(P[012])(?:\s*[（(][^）)]*[）)])?(?:\*{1,2}|`)?'
     r'(?:\s*[:：—\-]\s*|\s+)(.+)$'
 )
 _SECTION_HEADER_RE = re.compile(
@@ -114,19 +117,55 @@ _FAILURE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+class SnapshotInconsistentError(OSError):
+    """Raised when source SQLite files change during snapshot copy retries."""
+
+
+def _stat_db_files(src_dir: Path) -> dict[str, tuple[int, int, int] | None]:
+    stats: dict[str, tuple[int, int, int] | None] = {}
+    for name in _DB_SNAPSHOT_FILES:
+        try:
+            st = (src_dir / name).stat()
+            stats[name] = (st.st_size, st.st_mtime_ns, st.st_ino)
+        except FileNotFoundError:
+            stats[name] = None
+    return stats
+
+
 @contextmanager
-def open_readonly_snapshot(data_dir: Path):
-    """Copy tasks.db (and -wal/-shm if present) to a temp dir and open read-only."""
+def open_readonly_snapshot(data_dir: Path, max_retries: int = 3):
+    """Copy tasks.db (and -wal/-shm if present) consistently and open read-only."""
     src_dir = Path(data_dir).expanduser()
     src_db = src_dir / 'tasks.db'
     if not src_db.is_file():
         raise FileNotFoundError(f'Hub database not found: {src_db}')
     with tempfile.TemporaryDirectory(prefix='agent_hub_retro_') as tmp:
         tmp_dir = Path(tmp)
-        for name in ('tasks.db', 'tasks.db-wal', 'tasks.db-shm'):
-            src_file = src_dir / name
-            if src_file.is_file():
-                shutil.copyfile(src_file, tmp_dir / name)
+        consistent = False
+        for _attempt in range(max_retries + 1):
+            for name in _DB_SNAPSHOT_FILES:
+                (tmp_dir / name).unlink(missing_ok=True)
+            before = _stat_db_files(src_dir)
+            if before['tasks.db'] is None:
+                raise FileNotFoundError(f'Hub database not found: {src_db}')
+            vanished = False
+            for name in _DB_SNAPSHOT_FILES:
+                if before[name] is not None:
+                    try:
+                        shutil.copyfile(src_dir / name, tmp_dir / name)
+                    except FileNotFoundError:
+                        vanished = True
+                        break
+            if vanished:
+                continue
+            after = _stat_db_files(src_dir)
+            if after == before:
+                consistent = True
+                break
+        if not consistent:
+            raise SnapshotInconsistentError(
+                f'Hub database changed during snapshot copy after {max_retries} retries: {src_db}'
+            )
         copied_db = tmp_dir / 'tasks.db'
         uri = copied_db.resolve().as_uri() + '?mode=ro'
         with closing(sqlite3.connect(uri, uri=True)) as db:
@@ -256,7 +295,7 @@ def _task_error_text(task: dict) -> str:
             if msg:
                 parts.append(str(msg))
     for ev in reversed(task.get('events') or []):
-        if ev.get('kind') in ('failed', 'error', 'cancelled', 'interrupted'):
+        if ev.get('kind') in ('failed', 'timed_out', 'error', 'cancelled', 'interrupted'):
             ev_data = ev.get('data') or {}
             for key in ('error', 'message', 'reason', 'code'):
                 v = ev_data.get(key)
@@ -268,32 +307,58 @@ def _task_error_text(task: dict) -> str:
     if not parts:
         reply = _task_reply_text(task)
         if reply:
-            parts.append(reply.splitlines()[0][:200])
+            parts.append(reply.splitlines()[0])
     return ' | '.join(dict.fromkeys(parts))
+
+
+def _iter_non_code_lines(text: str, *, skip_quotes: bool = False) -> list[str]:
+    """Return stripped non-empty lines outside fenced code blocks (and optionally blockquotes)."""
+    lines: list[str] = []
+    fence: tuple[str, int] | None = None
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        m = _FENCE_RE.match(stripped)
+        if fence is None:
+            if m:
+                fence = (m.group(1)[0], len(m.group(1)))
+                continue
+        else:
+            if (
+                m
+                and m.group(1)[0] == fence[0]
+                and len(m.group(1)) >= fence[1]
+                and stripped[len(m.group(1)) :].strip() == ''
+            ):
+                fence = None
+            continue
+        if not stripped:
+            continue
+        if skip_quotes and stripped.startswith('>'):
+            continue
+        lines.append(stripped)
+    return lines
 
 
 def parse_review_verdict(text: str, state: str = 'succeeded') -> str:
     """Parse PASS / FAIL / UNKNOWN from a review reply.
 
-    Checks the first non-empty line first, then standalone verdict lines
-    (avoiding inline prose mentions like 'PASS 是通过时的预期输出').
+    Excludes fenced code blocks and blockquotes; returns UNKNOWN on ambiguity.
     """
     if state != 'succeeded' or not text or not text.strip():
         return 'UNKNOWN'
-    non_empty = [line.strip() for line in text.splitlines() if line.strip()]
+    non_empty = _iter_non_code_lines(text, skip_quotes=True)
     if not non_empty:
         return 'UNKNOWN'
+    verdicts: set[str] = set()
     first_match = _FIRST_LINE_VERDICT_RE.match(non_empty[0])
     if first_match:
-        return first_match.group(1)
-    for line in non_empty[:12]:
+        verdicts.add(first_match.group(1))
+    for line in non_empty:
         m = _STANDALONE_VERDICT_RE.match(line)
         if m:
-            return m.group(1)
-    for line in non_empty[12:]:
-        m = _STANDALONE_VERDICT_RE.match(line)
-        if m:
-            return m.group(1)
+            verdicts.add(m.group(1))
+    if len(verdicts) == 1:
+        return next(iter(verdicts))
     return 'UNKNOWN'
 
 
@@ -326,11 +391,7 @@ def parse_review_findings(text: str) -> tuple[list[dict], int]:
     p2_count = 0
     current_section: str | None = None
 
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-
+    for line in _iter_non_code_lines(text, skip_quotes=True):
         sec = _SECTION_HEADER_RE.match(line)
         if sec:
             current_section = sec.group(1).upper()
@@ -389,21 +450,55 @@ def classify_failure(text: str, state: str = '') -> str:
         for category, pattern in _FAILURE_PATTERNS:
             if pattern.search(combined):
                 return category
-    if state in ('interrupted', 'delivery_unknown'):
+    if state in ('timed_out', 'interrupted', 'delivery_unknown'):
         return 'env'
     return 'other'
 
 
-def _is_review_task(task: dict) -> bool:
-    if task.get('relation') == 'review':
-        return True
-    return ':review:' in (task.get('request_id') or '').lower()
+def _direct_task_role(task: dict) -> str | None:
+    rel = (task.get('relation') or '').lower()
+    req = (task.get('request_id') or '').lower()
+    if rel == 'review' or ':review:' in req:
+        return 'review'
+    if rel == 'rework' or ':rework:' in req:
+        return 'rework'
+    if rel in ('development', 'root'):
+        return 'development'
+    return None
 
 
-def _is_rework_task(task: dict) -> bool:
-    if task.get('relation') == 'rework':
-        return True
-    return ':rework:' in (task.get('request_id') or '').lower()
+def _resolve_task_role(task: dict, task_by_id: dict[str, dict]) -> str:
+    """Resolve logical role, inheriting along parent_id for continuation/switch."""
+    direct = _direct_task_role(task)
+    if direct is not None:
+        return direct
+    cur = task
+    visited = {task['id']}
+    while True:
+        rel = (cur.get('relation') or '').lower()
+        parent_ref = cur.get('parent_id')
+        if not parent_ref and rel in ('continuation', 'switch'):
+            parent_ref = cur.get('related_task_id')
+        if not parent_ref or parent_ref in visited or parent_ref not in task_by_id:
+            return 'other'
+        visited.add(parent_ref)
+        cur = task_by_id[parent_ref]
+        direct = _direct_task_role(cur)
+        if direct is not None:
+            return direct
+
+
+def _attempt_root_id(task: dict, task_by_id: dict[str, dict]) -> str:
+    """Return the root task_id of a continuation/switch attempt chain."""
+    cur = task
+    visited = {task['id']}
+    while (cur.get('relation') or '').lower() in ('continuation', 'switch'):
+        parent_ref = cur.get('parent_id') or cur.get('related_task_id')
+        if not parent_ref or parent_ref in visited or parent_ref not in task_by_id:
+            break
+        visited.add(parent_ref)
+        cur = task_by_id[parent_ref]
+    return cur['id']
 
 
 def _derive_item_key(task: dict) -> str | None:
@@ -541,7 +636,28 @@ def cluster_findings(occurrences: list[dict]) -> list[dict]:
                 }
             )
 
-    clusters.sort(key=lambda c: (-c['count'], 0 if c['severity'] == 'P0' else 1, c['representative']))
+    for cl in clusters:
+        by_item_rounds: dict[str, set[int]] = defaultdict(set)
+        for occ in cl['occurrences']:
+            by_item_rounds[occ['item']].add(occ['round'])
+        unfixed_repeats = 0
+        for rounds in by_item_rounds.values():
+            ordered = sorted(rounds)
+            unfixed_repeats += sum(1 for a, b in itertools.pairwise(ordered) if b == a + 1)
+        cross_item_recurrences = max(0, len(cl['items']) - 1)
+        cl['unfixed_repeats'] = unfixed_repeats
+        cl['cross_item_recurrences'] = cross_item_recurrences
+        cl['recurring'] = cross_item_recurrences > 0
+
+    clusters.sort(
+        key=lambda c: (
+            -c['cross_item_recurrences'],
+            -c['unfixed_repeats'],
+            -c['count'],
+            0 if c['severity'] == 'P0' else 1,
+            c['representative'],
+        )
+    )
     result: list[dict] = []
     for idx, cl in enumerate(clusters, start=1):
         rec = recommend_for_cluster(cl)
@@ -551,7 +667,9 @@ def cluster_findings(occurrences: list[dict]) -> list[dict]:
                 'severity': cl['severity'],
                 'representative': cl['representative'],
                 'count': cl['count'],
-                'recurring': cl['count'] >= 2,
+                'recurring': cl['recurring'],
+                'unfixed_repeats': cl['unfixed_repeats'],
+                'cross_item_recurrences': cl['cross_item_recurrences'],
                 'items': sorted(cl['items']),
                 'files': sorted(cl['files']),
                 'recommendation': rec,
@@ -563,6 +681,14 @@ def cluster_findings(occurrences: list[dict]) -> list[dict]:
 
 def recommend_for_cluster(cluster: dict) -> dict:
     """Map a finding cluster to an action type and a concise rationale."""
+    unfixed_repeats = cluster.get('unfixed_repeats', 0)
+    cross_item_recurrences = cluster.get('cross_item_recurrences', 0)
+    if unfixed_repeats > 0 and cross_item_recurrences == 0:
+        return {
+            'type': 'prompt_template',
+            'reason': '同一条目连续轮次未修掉该问题，建议在返工提示词中明确复现条件、根因与验收标准。',
+        }
+
     text = (cluster.get('representative') or '').lower()
     files = [f.lower() for f in (cluster.get('files') or [])]
     joined_files = ' '.join(files)
@@ -641,6 +767,7 @@ def analyze(
             db, work_items=work_items, request_prefix=request_prefix
         )
 
+    task_by_id = {t['id']: t for t in tasks}
     grouped = group_tasks_into_items(tasks, work_item_titles)
     items_report: list[dict] = []
     all_occurrences: list[dict] = []
@@ -652,13 +779,16 @@ def analyze(
     first_pass_no = 0
     first_pass_unknown = 0
     total_reviews = 0
+    total_review_attempts = 0
     total_reworks = 0
+    total_rework_attempts = 0
     total_p0 = 0
     total_p1 = 0
 
     for item_key, item_tasks in grouped.items():
         reviews: list[dict] = []
-        rework_tasks: list[dict] = []
+        review_by_root: dict[str, dict] = {}
+        rework_by_root: dict[str, list[dict]] = {}
         item_failures: list[dict] = []
         rework_reasons: list[str] = []
         last_fail_findings: list[str] = []
@@ -677,12 +807,15 @@ def analyze(
                     'agent': task['agent'],
                     'state': state,
                     'category': cat,
-                    'error': err_text[:240],
+                    'error': err_text,
                 }
                 item_failures.append(fail_entry)
                 all_failures.append(fail_entry)
 
-            if _is_review_task(task):
+            role = _resolve_task_role(task, task_by_id)
+            root_id = _attempt_root_id(task, task_by_id)
+
+            if role == 'review':
                 reply = _task_reply_text(task)
                 verdict = parse_review_verdict(reply, state=state)
                 findings, p2_count = (
@@ -690,13 +823,15 @@ def analyze(
                 )
                 p0_cnt = sum(1 for f in findings if f['severity'] == 'P0')
                 p1_cnt = sum(1 for f in findings if f['severity'] == 'P1')
-                total_p0 += p0_cnt
-                total_p1 += p1_cnt
-                round_num = len(reviews) + 1
                 rev_files = sorted({f for fn in findings for f in fn['files']})
-                reviews.append(
-                    {
+
+                existing = review_by_root.get(root_id)
+                if existing is None:
+                    round_num = len(reviews) + 1
+                    entry = {
                         'round': round_num,
+                        'attempts': 1,
+                        'attempt_task_ids': [task['id']],
                         'task_id': task['id'],
                         'request_id': task['request_id'],
                         'agent': task['agent'],
@@ -708,35 +843,61 @@ def analyze(
                         'files': rev_files,
                         'findings': findings,
                     }
-                )
-                for fn in findings:
-                    all_occurrences.append(
-                        {
-                            'item': item_key,
-                            'round': round_num,
-                            'task_id': task['id'],
-                            'severity': fn['severity'],
-                            'text': fn['text'],
-                            'files': fn['files'],
-                            'locations': fn['locations'],
-                        }
-                    )
+                    reviews.append(entry)
+                    review_by_root[root_id] = entry
+                else:
+                    existing['attempts'] += 1
+                    existing['attempt_task_ids'].append(task['id'])
+                    if state == 'succeeded' or existing['state'] != 'succeeded':
+                        existing['task_id'] = task['id']
+                        existing['request_id'] = task['request_id']
+                        existing['agent'] = task['agent']
+                        existing['state'] = state
+                        existing['verdict'] = verdict
+                        existing['p0_count'] = p0_cnt
+                        existing['p1_count'] = p1_cnt
+                        existing['p2_count'] = p2_count
+                        existing['files'] = rev_files
+                        existing['findings'] = findings
+
                 if verdict == 'FAIL':
-                    last_fail_findings = [fn['text'][:120] for fn in findings[:3]]
+                    last_fail_findings = [fn['text'] for fn in findings[:3]]
                 elif verdict == 'PASS':
                     last_fail_findings = []
 
-            elif _is_rework_task(task):
-                rework_tasks.append(task)
-                if last_fail_findings:
-                    rework_reasons.extend(last_fail_findings)
-                else:
-                    prompt_first = (task.get('prompt') or '').strip().splitlines()
-                    if prompt_first:
-                        rework_reasons.append(prompt_first[0][:120])
+            elif role == 'rework':
+                is_new_rework = root_id not in rework_by_root
+                rework_by_root.setdefault(root_id, []).append(task)
+                if is_new_rework:
+                    if last_fail_findings:
+                        rework_reasons.extend(last_fail_findings)
+                    else:
+                        prompt_first = (task.get('prompt') or '').strip().splitlines()
+                        if prompt_first:
+                            rework_reasons.append(prompt_first[0])
 
+        for rev in reviews:
+            total_p0 += rev['p0_count']
+            total_p1 += rev['p1_count']
+            for fn in rev['findings']:
+                all_occurrences.append(
+                    {
+                        'item': item_key,
+                        'round': rev['round'],
+                        'task_id': rev['task_id'],
+                        'severity': fn['severity'],
+                        'text': fn['text'],
+                        'files': fn['files'],
+                        'locations': fn['locations'],
+                    }
+                )
+
+        item_review_attempts = sum(r['attempts'] for r in reviews)
+        item_rework_attempts = sum(len(attempts) for attempts in rework_by_root.values())
         total_reviews += len(reviews)
-        total_reworks += len(rework_tasks)
+        total_review_attempts += item_review_attempts
+        total_reworks += len(rework_by_root)
+        total_rework_attempts += item_rework_attempts
 
         if not reviews:
             first_review_passed = None
@@ -757,9 +918,11 @@ def analyze(
                 'work_item_id': item_tasks[0].get('work_item_id'),
                 'task_count': len(item_tasks),
                 'review_rounds': len(reviews),
+                'review_attempts': item_review_attempts,
                 'first_review_passed': first_review_passed,
                 'final_verdict': reviews[-1]['verdict'] if reviews else 'NONE',
-                'rework_count': len(rework_tasks),
+                'rework_count': len(rework_by_root),
+                'rework_attempts': item_rework_attempts,
                 'rework_reasons': list(dict.fromkeys(rework_reasons))[:5],
                 'p0_total': sum(r['p0_count'] for r in reviews),
                 'p1_total': sum(r['p1_count'] for r in reviews),
@@ -778,9 +941,11 @@ def analyze(
                 'type': cl['recommendation']['type'],
                 'count': cl['count'],
                 'recurring': cl['recurring'],
+                'unfixed_repeats': cl['unfixed_repeats'],
+                'cross_item_recurrences': cl['cross_item_recurrences'],
                 'items': cl['items'],
                 'reason': cl['recommendation']['reason'],
-                'summary': cl['representative'][:120],
+                'summary': cl['representative'],
             }
         )
     recommendations.extend(
@@ -803,7 +968,9 @@ def analyze(
             'total_tasks': len(tasks),
             'total_items': len(items_report),
             'total_reviews': total_reviews,
+            'total_review_attempts': total_review_attempts,
             'total_reworks': total_reworks,
+            'total_rework_attempts': total_rework_attempts,
             'total_p0': total_p0,
             'total_p1': total_p1,
             'first_review_passed': first_pass_yes,
@@ -813,6 +980,9 @@ def analyze(
             'failure_counts': {cat: failure_counts.get(cat, 0) for cat in FAILURE_CATEGORIES},
             'cluster_count': len(clusters),
             'recurring_cluster_count': sum(1 for c in clusters if c['recurring']),
+            'unfixed_repeat_cluster_count': sum(1 for c in clusters if c['unfixed_repeats'] > 0),
+            'total_unfixed_repeats': sum(c['unfixed_repeats'] for c in clusters),
+            'total_cross_item_recurrences': sum(c['cross_item_recurrences'] for c in clusters),
         },
         'items': items_report,
         'clusters': clusters,
@@ -846,7 +1016,7 @@ def render_markdown(report: dict, max_lines: int = MARKDOWN_MAX_LINES) -> str:
         '',
         f"- 规模：条目 {s['total_items']} / 任务 {s['total_tasks']} / 审核 {s['total_reviews']} 轮 / 返工 {s['total_reworks']} 次",
         f"- 首审通过：{s['first_review_passed']} 通过 / {s['first_review_failed']} 未通过 / {s['first_review_unknown']} 无结论（首审通过率 {rate_str}）",
-        f"- 缺陷与失败：P0={s['total_p0']}，P1={s['total_p1']}，去重归类 {s['cluster_count']} 类（recurring {s['recurring_cluster_count']}）；失败：{fail_str}",
+        f"- 缺陷与失败：P0={s['total_p0']}，P1={s['total_p1']}，去重归类 {s['cluster_count']} 类（跨条目复发 {s['recurring_cluster_count']} / 同条目未修复 {s['unfixed_repeat_cluster_count']}）；失败：{fail_str}",
     ]
 
     if report['items']:
@@ -865,7 +1035,12 @@ def render_markdown(report: dict, max_lines: int = MARKDOWN_MAX_LINES) -> str:
     if report['clusters']:
         lines.extend(['', '## 问题归类（去重）'])
         for cl in report['clusters'][:12]:
-            tag = ' [recurring]' if cl['recurring'] else ''
+            tags: list[str] = []
+            if cl['recurring']:
+                tags.append('[recurring]')
+            if cl.get('unfixed_repeats', 0) > 0:
+                tags.append('[unfixed]')
+            tag = (' ' + ' '.join(tags)) if tags else ''
             items_str = ', '.join(cl['items'][:3])
             if len(cl['items']) > 3:
                 items_str += f' +{len(cl["items"]) - 3}'
@@ -878,7 +1053,12 @@ def render_markdown(report: dict, max_lines: int = MARKDOWN_MAX_LINES) -> str:
     if report['recommendations']:
         lines.extend(['', '## 改进建议（只读建议，未改文件）'])
         for rec in report['recommendations'][:10]:
-            tag = ' [recurring]' if rec['recurring'] else ''
+            tags = []
+            if rec['recurring']:
+                tags.append('[recurring]')
+            if rec.get('unfixed_repeats', 0) > 0:
+                tags.append('[unfixed]')
+            tag = (' ' + ' '.join(tags)) if tags else ''
             lines.append(
                 f"- `{rec['type']}` ({rec['source']} ×{rec['count']}{tag})：{rec['reason']}"
             )
@@ -913,7 +1093,6 @@ def main(argv: list[str] | None = None) -> int:
         help='Hub 数据目录（默认 ~/.agent-hub，只读复制后打开）',
     )
     parser.add_argument('--json', action='store_true', dest='as_json', help='输出完整 JSON')
-    parser.add_argument('--out', type=Path, help='输出写入到指定文件（建议仓库外）')
     args = parser.parse_args(argv)
 
     if not args.work_items and not args.request_prefix:
@@ -934,11 +1113,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.as_json
         else render_markdown(report)
     )
-    if args.out is not None:
-        args.out.parent.mkdir(parents=True, exist_ok=True)
-        args.out.write_text(output, encoding='utf-8')
-    else:
-        sys.stdout.write(output)
+    sys.stdout.write(output)
     return 0
 
 
