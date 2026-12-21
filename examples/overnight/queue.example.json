@@ -30,7 +30,6 @@
       "agent": "codex_sol",
       "prompt": "Read scripts/batch.py and summarize potential edge cases without modifying files.",
       "mode": "read_only",
-      "base_ref": "stage/r7",
       "allowed_paths": [
         "scripts/batch.py"
       ],
@@ -42,7 +41,6 @@
       "agent": "antigravity_claude",
       "prompt": "Inspect examples/echo-plugin/ and list any missing README details.",
       "mode": "read_only",
-      "base_ref": "stage/r7",
       "allowed_paths": [
         "examples/echo-plugin/"
       ],

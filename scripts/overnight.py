@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -29,6 +31,13 @@ from agent_hub.models import TERMINAL, HubError
 
 CONTROLLER_ID = "overnight"
 ALLOWED_KINDS = frozenset({"docs", "tests", "lint_fix", "review_readonly", "inspect"})
+ALLOWED_MODE_BY_KIND: dict[str, str] = {
+    "docs": "edit_worktree",
+    "tests": "edit_worktree",
+    "lint_fix": "edit_worktree",
+    "review_readonly": "read_only",
+    "inspect": "read_only",
+}
 FORBIDDEN_AGENTS = frozenset({"claude"})
 CODING_ALLOWED_AGENTS = frozenset({"antigravity_hydrogen", "antigravity"})
 READONLY_ALLOWED_AGENTS = frozenset(
@@ -45,12 +54,21 @@ CORE_MODULES = (
     "src/agent_hub/service.py",
     "src/agent_hub/store.py",
     "src/agent_hub/workspaces.py",
+    "src/agent_hub/workspace_integrity.py",
     "src/agent_hub/verification.py",
     "src/agent_hub/processes.py",
+    "src/agent_hub/windows_process.py",
+    "src/agent_hub/seatbelt.py",
+    "src/agent_hub/quarantine.py",
+    "src/agent_hub/plugins.py",
+    "src/agent_hub/scheduler.py",
+    "src/agent_hub/daemon.py",
+    "src/agent_hub/gateway.py",
+    "src/agent_hub/mcp_server.py",
+    "src/agent_hub/config.py",
+    "src/agent_hub/adapters/",
     "src/agent_hub/git_guard.py",
     "src/agent_hub/container.py",
-    "src/agent_hub/adapters/",
-    "src/agent_hub/config.py",
     "scripts/check.py",
 )
 
@@ -66,6 +84,8 @@ _DANGEROUS_PROMPT_RE = re.compile(
 )
 
 _QUOTA_MARKERS = ("usage limit", "429", "quota", "rate limit", "rate_limit")
+_DEFAULT_CANDIDATE_TIMEOUT = 300.0
+_DEFAULT_CANCEL_GRACE = 30.0
 
 
 def _validate_stage_ref(ref: str) -> bool:
@@ -97,35 +117,39 @@ def _normalize_rel_path(raw: str) -> str | None:
     if not isinstance(raw, str):
         return None
     cleaned = raw.strip().replace("\\", "/")
-    while cleaned.startswith("./"):
-        cleaned = cleaned[2:]
-    while "//" in cleaned:
-        cleaned = cleaned.replace("//", "/")
     if not cleaned or cleaned.startswith("/"):
         return None
-    parts = [p for p in cleaned.split("/") if p]
-    if ".." in parts:
+    raw_parts = [p for p in cleaned.split("/") if p]
+    if not raw_parts or ".." in raw_parts or ":" in raw_parts[0]:
         return None
-    return cleaned
+    is_dir = cleaned.endswith("/")
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", "..") or norm.startswith(("/", "../")):
+        return None
+    if norm == ".":
+        return "."
+    return f"{norm}/" if is_dir else norm
 
 
 def _touches_core_module(norm_path: str) -> str | None:
-    if norm_path in (".", "./"):
+    lower = norm_path.lower()
+    if lower in (".", "./"):
         return "repo root"
-    stripped = norm_path.rstrip("/")
+    stripped = lower.rstrip("/")
     for core in CORE_MODULES:
-        core_stripped = core.rstrip("/")
-        if core.endswith("/"):
-            if stripped == core_stripped or norm_path.startswith(core):
+        core_lower = core.lower()
+        core_stripped = core_lower.rstrip("/")
+        if core_lower.endswith("/"):
+            if stripped == core_stripped or lower.startswith(core_lower):
                 return core
             if core_stripped.startswith(stripped + "/"):
                 return core
         else:
             if stripped == core_stripped:
                 return core
-            if norm_path.endswith("/") and core.startswith(norm_path):
+            if lower.endswith("/") and core_lower.startswith(lower):
                 return core
-            if core.startswith(stripped + "/"):
+            if core_lower.startswith(stripped + "/"):
                 return core
     return None
 
@@ -167,6 +191,9 @@ def validate_item(item: object) -> tuple[bool, str]:
     mode = item.get("mode")
     if not isinstance(mode, str) or not mode.strip():
         return False, "mode must be a non-empty string"
+    expected_mode = ALLOWED_MODE_BY_KIND[kind]
+    if mode != expected_mode:
+        return False, f"mode {mode!r} is not allowed for kind {kind!r}; expected {expected_mode!r}"
     prompt = item.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         return False, "prompt must be a non-empty string"
@@ -176,9 +203,11 @@ def validate_item(item: object) -> tuple[bool, str]:
     timeout = item.get("timeout_seconds")
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout <= 0:
         return False, f"timeout_seconds must be a positive integer, got {timeout!r}"
-    ok_ref, ref_err = validate_base_ref(item.get("base_ref"))
-    if not ok_ref:
-        return False, ref_err
+    base_ref = item.get("base_ref")
+    if mode == "edit_worktree" or base_ref is not None:
+        ok_ref, ref_err = validate_base_ref(base_ref)
+        if not ok_ref:
+            return False, ref_err
     ok_paths, paths_err = validate_allowed_paths(item.get("allowed_paths"), mode)
     if not ok_paths:
         return False, paths_err
@@ -194,24 +223,44 @@ def load_queue(path: Path) -> list[dict]:
     raise ValueError(f"Queue file {path} must be a JSON array or an object with 'items'")
 
 
-def is_quota_failure(task: dict | None) -> bool:
-    if not isinstance(task, dict):
+def _collect_text_blobs(obj: object) -> list[str]:
+    if not isinstance(obj, dict):
+        return []
+    blobs: list[str] = []
+    for key in ("error", "message", "answer", "summary", "errors"):
+        val = obj.get(key)
+        if val:
+            blobs.append(json.dumps(val, ensure_ascii=False) if isinstance(val, (dict, list)) else str(val))
+    nested = obj.get("result")
+    if isinstance(nested, dict):
+        blobs.extend(_collect_text_blobs(nested))
+    return blobs
+
+
+def is_quota_failure(task: dict | None, result: dict | None = None) -> bool:
+    blobs = _collect_text_blobs(task) + _collect_text_blobs(result)
+    if not blobs:
         return False
-    fields = [task.get("error"), task.get("message"), task.get("answer"), task.get("summary")]
-    blob = " ".join(json.dumps(f, ensure_ascii=False) if isinstance(f, dict) else str(f) for f in fields if f)
-    lower = blob.lower()
+    lower = " ".join(blobs).lower()
     return any(marker in lower for marker in _QUOTA_MARKERS)
 
 
-def classify_failure(status: str, task: dict | None, candidate_ok: bool | None) -> str:
+def classify_failure(
+    status: str,
+    task: dict | None,
+    candidate_ok: bool | None,
+    result: dict | None = None,
+) -> str:
     if status == "skipped":
         return ""
-    if is_quota_failure(task):
+    if is_quota_failure(task, result):
         return "quota_exhausted"
     if status == "timed_out":
         return "timeout"
     if status == "cancelled":
         return "cancelled"
+    if status == "cancelling":
+        return "cancel_pending"
     if status in ("interrupted", "delivery_unknown"):
         return "interrupted"
     if status == "failed":
@@ -239,13 +288,17 @@ def parse_until_deadline(until_str: str | None, now_dt: datetime) -> datetime | 
 def _resolve_sha_in_repo(ref: str, repo_root: Path) -> str | None:
     if _FULL_SHA_RE.fullmatch(ref):
         return ref
-    proc = subprocess.run(
-        ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
-        check=False,
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--verify", "--quiet", "--end-of-options", f"{ref}^{{commit}}"],
+            check=False,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if proc.returncode != 0:
         return None
     return proc.stdout.strip() or None
@@ -258,6 +311,8 @@ def run_batch_candidate(
     allowed_paths: list[str],
     checkout_dir: Path,
     hub_data: Path | None = None,
+    *,
+    timeout_seconds: float = _DEFAULT_CANDIDATE_TIMEOUT,
 ) -> tuple[bool, str | None, str]:
     base_sha = _resolve_sha_in_repo(base_ref, repo_root)
     if not base_sha:
@@ -277,11 +332,45 @@ def run_batch_candidate(
         cmd.extend(["--allow", path])
     if hub_data is not None:
         cmd.extend(["--hub-data", str(hub_data)])
-    proc = subprocess.run(cmd, check=False, cwd=repo_root, capture_output=True, text=True)
+    try:
+        proc = subprocess.run(
+            cmd,
+            check=False,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired:
+        return False, None, f"candidate timed out after {timeout_seconds}s"
     match = _CANDIDATE_RESULT_RE.search(proc.stdout)
     cand_sha = match.group(1) if match and match.group(1) != "none" else None
     detail = proc.stdout.strip().splitlines()[-1] if proc.stdout.strip() else proc.stderr.strip()
     return proc.returncode == 0, cand_sha, detail or f"exit {proc.returncode}"
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        with contextlib_suppress_oserror():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class contextlib_suppress_oserror:
+    def __enter__(self) -> None:
+        return None
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        return exc_type is not None and issubclass(exc_type, OSError)
 
 
 class _ControllerStaleStop(Exception):
@@ -302,6 +391,8 @@ class OvernightRunner:
         max_tasks: int | None = None,
         max_hours: float | None = None,
         poll_interval: float = 5.0,
+        cancel_grace_seconds: float = _DEFAULT_CANCEL_GRACE,
+        candidate_timeout_seconds: float = _DEFAULT_CANDIDATE_TIMEOUT,
         client: object | None = None,
         hub_data: Path | None = None,
         now_fn=datetime.now,
@@ -321,6 +412,8 @@ class OvernightRunner:
         self.max_tasks = max_tasks
         self.max_hours = max_hours
         self.poll_interval = poll_interval
+        self.cancel_grace_seconds = cancel_grace_seconds
+        self.candidate_timeout_seconds = candidate_timeout_seconds
         self.client = client
         self.hub_data = hub_data
         self.now_fn = now_fn
@@ -336,6 +429,7 @@ class OvernightRunner:
         self.work_item_id: str | None = None
         self.controller_epoch: int | None = None
         self.stopped_reason = "dry_run" if dry_run else "completed"
+        self.stopped_note = ""
         self.exhausted_agents: set[str] = set()
         self.dispatched_count = 0
         self._event_seq = 0
@@ -347,18 +441,20 @@ class OvernightRunner:
         if self._state_path.exists():
             try:
                 data = json.loads(self._state_path.read_text(encoding="utf-8"))
-                if isinstance(data, dict):
+                if isinstance(data, dict) and data.get("date") == self.date_str:
+                    data.setdefault("tasks", {})
                     return data
             except (OSError, ValueError):
                 pass
-        return {"tasks": {}}
+        return {"date": self.date_str, "tasks": {}}
 
     def _save_state(self) -> None:
         if self.dry_run:
             return
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self._state_path.write_text(
-            json.dumps(self._state, ensure_ascii=False, indent=2), encoding="utf-8"
+        self._state["date"] = self.date_str
+        _atomic_write_text(
+            self._state_path,
+            json.dumps(self._state, ensure_ascii=False, indent=2),
         )
 
     def _deadline_reached(self) -> str | None:
@@ -369,6 +465,21 @@ class OvernightRunner:
             return "budget_max_hours"
         return None
 
+    def _candidate_timeout(self) -> float:
+        timeout = float(self.candidate_timeout_seconds)
+        now = self.now_fn()
+        for dt in (self.until_dt, self.max_hours_dt):
+            if dt is not None:
+                rem = (dt - now).total_seconds()
+                if rem > 0:
+                    timeout = min(timeout, max(10.0, rem))
+        return timeout
+
+    def _mark_controller_stale(self, message: str = "lease taken over") -> None:
+        self.stopped_reason = "controller_stale"
+        self.stopped_note = "已被在线主控接管"
+        raise _ControllerStaleStop(message)
+
     def _call_write(self, tool: str, arguments: dict) -> dict:
         args = dict(arguments)
         args["controller_id"] = CONTROLLER_ID
@@ -377,8 +488,7 @@ class OvernightRunner:
             return self.client.call(tool, args)
         except HubError as exc:
             if exc.code == "CONTROLLER_STALE":
-                self.stopped_reason = "controller_stale"
-                raise _ControllerStaleStop(str(exc)) from exc
+                self._mark_controller_stale(str(exc))
             raise
 
     def _record_activity(self, task_id: str, kind: str, summary: str) -> None:
@@ -399,14 +509,51 @@ class OvernightRunner:
     def _setup_lease(self) -> None:
         if self.client is None:
             self.client = Client(self.hub_data)
+
+        saved_wid = self._state.get("work_item_id")
+        if isinstance(saved_wid, str) and saved_wid:
+            saved_epoch = self._state.get("controller_epoch")
+            self.work_item_id = saved_wid
+            if type(saved_epoch) is not int:
+                self._mark_controller_stale("missing saved controller_epoch on restart")
+            self.controller_epoch = saved_epoch
+            # Verify existing lease without re-claiming
+            known_tid = next(
+                (
+                    rec.get("task_id")
+                    for rec in self._state.get("tasks", {}).values()
+                    if isinstance(rec, dict) and isinstance(rec.get("task_id"), str) and rec.get("task_id")
+                ),
+                None,
+            )
+            if known_tid:
+                try:
+                    wi_view = self.client.call(
+                        "get_work_item", {"task_id": known_tid, "include_events": False}
+                    )
+                except HubError as exc:
+                    if exc.code == "CONTROLLER_STALE":
+                        self._mark_controller_stale(str(exc))
+                    wi_view = None
+                if isinstance(wi_view, dict):
+                    controller = wi_view.get("controller")
+                    if isinstance(controller, dict) and (
+                        controller.get("controller_id") != CONTROLLER_ID
+                        or controller.get("epoch") != self.controller_epoch
+                    ):
+                        self._mark_controller_stale("lease taken over by another controller")
+                # Harmless controlled write with saved epoch to verify active lease
+                self._record_activity(known_tid, "system", "overnight restart lease check")
+            return
+
         wi_req = f"overnight-wi:{self.date_str}"
         wi = self.client.call(
             "create_work_item",
             {"request_id": wi_req, "title": f"Overnight {self.date_str}"},
         )
-        self.work_item_id = wi["id"]
+        self.work_item_id = wi["work_item_id"]
         self._state["work_item_id"] = self.work_item_id
-        claim_req = f"overnight-claim:{self.date_str}:{uuid.uuid4().hex[:8]}"
+        claim_req = f"overnight-claim:{self.date_str}"
         try:
             lease = self.client.call(
                 "claim_controller",
@@ -418,10 +565,10 @@ class OvernightRunner:
             )
         except HubError as exc:
             if exc.code == "CONTROLLER_STALE":
-                self.stopped_reason = "controller_stale"
-                raise _ControllerStaleStop(str(exc)) from exc
+                self._mark_controller_stale(str(exc))
             raise
         self.controller_epoch = lease["controller_epoch"]
+        self._state["controller_epoch"] = self.controller_epoch
         self._save_state()
 
     def _make_entry(self, item: dict, **overrides) -> dict:
@@ -431,7 +578,7 @@ class OvernightRunner:
             "kind": item.get("kind", ""),
             "agent": item.get("agent", ""),
             "mode": item.get("mode", ""),
-            "base_ref": item.get("base_ref", ""),
+            "base_ref": item.get("base_ref") or "",
             "request_id": f"overnight:{self.date_str}:{item_id}",
             "task_id": None,
             "status": "pending",
@@ -439,23 +586,62 @@ class OvernightRunner:
             "candidate_result": "not_applicable",
             "failure_category": "",
             "skip_reason": "",
+            "still_running": False,
         }
         entry.update(overrides)
         return entry
 
+    def _fetch_result_safe(self, task_id: str | None) -> dict | None:
+        if not task_id:
+            return None
+        try:
+            res = self.client.call("get_result", {"task_id": task_id})
+            return res if isinstance(res, dict) else None
+        except HubError:
+            return None
+
+    def _verify_existing_checkout(self, item: dict, entry: dict, checkout_dir: Path) -> tuple[bool, str | None, str]:
+        task_rec = self._state.get("tasks", {}).get(item["id"], {})
+        saved_cand = task_rec.get("candidate") if isinstance(task_rec, dict) else None
+        if not isinstance(saved_cand, dict):
+            return False, None, "failed: existing checkout unverified (no candidate record)"
+        cand_sha = saved_cand.get("sha")
+        if (
+            saved_cand.get("status") != "passed"
+            or saved_cand.get("task_id") != entry["task_id"]
+            or saved_cand.get("base_ref") != item.get("base_ref")
+            or not isinstance(cand_sha, str)
+            or not _FULL_SHA_RE.fullmatch(cand_sha)
+        ):
+            return False, None, "failed: existing checkout record mismatch"
+        head_sha = _resolve_sha_in_repo("HEAD", checkout_dir)
+        if head_sha != cand_sha:
+            return False, None, f"failed: existing checkout HEAD {head_sha!r} != recorded {cand_sha[:12]}"
+        return True, cand_sha, "passed (verified_existing)"
+
     def _finalize_task(self, item: dict, entry: dict, task: dict) -> None:
         state = task.get("state", "failed")
-        entry["task_id"] = task.get("id", entry.get("task_id"))
+        entry["task_id"] = task.get("id") or task.get("task_id") or entry.get("task_id")
         entry["status"] = state
-        if is_quota_failure(task):
+        entry["still_running"] = state not in TERMINAL
+
+        result_payload = self._fetch_result_safe(entry["task_id"]) if state in TERMINAL else None
+        if is_quota_failure(task, result_payload):
             self.exhausted_agents.add(item["agent"])
 
         cand_ok: bool | None = None
         if item["mode"] == "edit_worktree" and state == "succeeded":
             checkout_dir = self.output_dir / "checkouts" / item["id"]
             if checkout_dir.exists():
-                entry["candidate_result"] = "skipped_existing_checkout"
-                cand_ok = True
+                cand_ok, cand_sha, cand_detail = self._verify_existing_checkout(item, entry, checkout_dir)
+                entry["candidate_sha"] = cand_sha
+                entry["candidate_result"] = cand_detail
+                if not cand_ok:
+                    self._record_activity(
+                        entry["task_id"],
+                        "system",
+                        f"overnight candidate check: {entry['candidate_result']}",
+                    )
             else:
                 cand_ok, cand_sha, cand_detail = self.candidate_fn(
                     self.repo_root,
@@ -464,15 +650,29 @@ class OvernightRunner:
                     item["allowed_paths"],
                     checkout_dir,
                     self.hub_data,
+                    timeout_seconds=self._candidate_timeout(),
                 )
                 entry["candidate_sha"] = cand_sha
                 entry["candidate_result"] = "passed" if cand_ok else f"failed: {cand_detail}"
+                if cand_ok and cand_sha:
+                    task_state = self._state.setdefault("tasks", {}).setdefault(
+                        item["id"],
+                        {"request_id": entry["request_id"], "task_id": entry["task_id"]},
+                    )
+                    task_state["candidate"] = {
+                        "task_id": entry["task_id"],
+                        "base_ref": item["base_ref"],
+                        "sha": cand_sha,
+                        "status": "passed",
+                        "checkout_dir": str(checkout_dir),
+                    }
+                    self._save_state()
                 self._record_activity(
                     entry["task_id"],
                     "system",
                     f"overnight candidate check: {entry['candidate_result']}",
                 )
-        entry["failure_category"] = classify_failure(state, task, cand_ok)
+        entry["failure_category"] = classify_failure(state, task, cand_ok, result_payload)
 
     def run(self) -> dict:
         valid_items: list[dict] = []
@@ -506,19 +706,58 @@ class OvernightRunner:
         return self.write_reports()
 
     def _run_loop(self, valid_items: list[dict]) -> None:
-        in_flight: list[tuple[dict, dict, float]] = []
+        in_flight: list[dict] = []
+        reconciled_ids: set[str] = set()
+
+        # 0. Reconcile all previously recorded tasks BEFORE budget/quota checks
+        for item in valid_items:
+            known_task_id = self._state.get("tasks", {}).get(item["id"], {}).get("task_id")
+            if not known_task_id:
+                continue
+            reconciled_ids.add(item["id"])
+            entry = self.results[item["id"]]
+            entry["task_id"] = known_task_id
+            existing = self.client.call("get_task", {"task_id": known_task_id})
+            if existing.get("state") in TERMINAL:
+                self._finalize_task(item, entry, existing)
+            else:
+                in_flight.append(
+                    {
+                        "item": item,
+                        "entry": entry,
+                        "started_mono": time.monotonic(),
+                        "cancel_requested_mono": (
+                            time.monotonic() if existing.get("state") == "cancelling" else None
+                        ),
+                    }
+                )
+
+        pending_items = [item for item in valid_items if item["id"] not in reconciled_ids]
         idx = 0
 
-        while idx < len(valid_items) or in_flight:
+        while idx < len(pending_items) or in_flight:
             # 1. Poll in-flight tasks
-            still_running: list[tuple[dict, dict, float]] = []
-            for item, entry, started_mono in in_flight:
+            still_running: list[dict] = []
+            for rec in in_flight:
+                item = rec["item"]
+                entry = rec["entry"]
                 task = self.client.call("get_task", {"task_id": entry["task_id"]})
-                if task.get("state") in TERMINAL:
+                state = task.get("state")
+                if state in TERMINAL:
                     self._finalize_task(item, entry, task)
                     continue
+
+                if rec["cancel_requested_mono"] is not None:
+                    if time.monotonic() - rec["cancel_requested_mono"] >= self.cancel_grace_seconds:
+                        entry["status"] = state or "cancelling"
+                        entry["still_running"] = True
+                        entry["failure_category"] = "cancel_pending"
+                    else:
+                        still_running.append(rec)
+                    continue
+
                 deadline_reason = self._deadline_reached()
-                elapsed = time.monotonic() - started_mono
+                elapsed = time.monotonic() - rec["started_mono"]
                 if deadline_reason or elapsed >= item["timeout_seconds"]:
                     cancel_reason = (
                         f"overnight {deadline_reason}" if deadline_reason else "overnight timeout"
@@ -527,44 +766,37 @@ class OvernightRunner:
                         "cancel_task",
                         {"task_id": entry["task_id"], "reason": cancel_reason},
                     )
-                    self._finalize_task(item, entry, cancelled)
                     if deadline_reason:
                         self.stopped_reason = deadline_reason
+                        idx = self._skip_remaining(pending_items, idx, f"budget reached ({deadline_reason})")
+                    if cancelled.get("state") in TERMINAL:
+                        self._finalize_task(item, entry, cancelled)
+                    else:
+                        rec["cancel_requested_mono"] = time.monotonic()
+                        still_running.append(rec)
                 else:
-                    still_running.append((item, entry, started_mono))
+                    still_running.append(rec)
             in_flight = still_running
 
             # 2. Dispatch more if capacity & budget allow
-            while idx < len(valid_items) and len(in_flight) < self.max_parallel:
+            while idx < len(pending_items) and len(in_flight) < self.max_parallel:
                 deadline_reason = self._deadline_reached()
                 if deadline_reason:
                     self.stopped_reason = deadline_reason
-                    idx = self._skip_remaining(valid_items, idx, f"budget reached ({deadline_reason})")
+                    idx = self._skip_remaining(pending_items, idx, f"budget reached ({deadline_reason})")
                     break
-                item = valid_items[idx]
+                if self.max_tasks is not None and self.dispatched_count >= self.max_tasks:
+                    self.stopped_reason = "budget_max_tasks"
+                    idx = self._skip_remaining(pending_items, idx, "budget reached (budget_max_tasks)")
+                    break
+
+                item = pending_items[idx]
                 idx += 1
                 entry = self.results[item["id"]]
                 if item["agent"] in self.exhausted_agents:
                     entry["status"] = "skipped"
                     entry["skip_reason"] = f"agent quota exhausted: {item['agent']}"
                     continue
-
-                known_task_id = self._state.get("tasks", {}).get(item["id"], {}).get("task_id")
-                if known_task_id:
-                    existing = self.client.call("get_task", {"task_id": known_task_id})
-                    entry["task_id"] = known_task_id
-                    if existing.get("state") in TERMINAL:
-                        self._finalize_task(item, entry, existing)
-                        continue
-                    in_flight.append((item, entry, time.monotonic()))
-                    continue
-
-                if self.max_tasks is not None and self.dispatched_count >= self.max_tasks:
-                    self.stopped_reason = "budget_max_tasks"
-                    entry["status"] = "skipped"
-                    entry["skip_reason"] = "budget reached (budget_max_tasks)"
-                    idx = self._skip_remaining(valid_items, idx, "budget reached (budget_max_tasks)")
-                    break
 
                 submit_args = {
                     "request_id": entry["request_id"],
@@ -574,10 +806,13 @@ class OvernightRunner:
                     "cwd": str(self.repo_root),
                     "mode": item["mode"],
                     "timeout_seconds": item["timeout_seconds"],
-                    "base_ref": item["base_ref"],
                     "controller": CONTROLLER_ID,
                 }
+                if item["mode"] == "edit_worktree":
+                    submit_args["base_ref"] = item["base_ref"]
+
                 task = self._call_write("submit_task", submit_args)
+                self.dispatched_count += 1
                 task_id = task["id"]
                 entry["task_id"] = task_id
                 self._state.setdefault("tasks", {})[item["id"]] = {
@@ -590,9 +825,15 @@ class OvernightRunner:
                 if current.get("state") in TERMINAL:
                     self._finalize_task(item, entry, current)
                 else:
-                    self.dispatched_count += 1
                     self._record_activity(task_id, "system", f"overnight dispatched {item['id']}")
-                    in_flight.append((item, entry, time.monotonic()))
+                    in_flight.append(
+                        {
+                            "item": item,
+                            "entry": entry,
+                            "started_mono": time.monotonic(),
+                            "cancel_requested_mono": None,
+                        }
+                    )
 
             if in_flight:
                 self.sleep_fn(self.poll_interval)
@@ -606,7 +847,11 @@ class OvernightRunner:
         return len(valid_items)
 
     def build_report(self) -> dict:
-        ordered = [self.results[item["id"]] for item in self.queue_items if isinstance(item, dict) and item.get("id") in self.results]
+        ordered = [
+            self.results[item["id"]]
+            for item in self.queue_items
+            if isinstance(item, dict) and item.get("id") in self.results
+        ]
         # Include any malformed entries that lacked a valid id
         for val in self.results.values():
             if val not in ordered:
@@ -615,6 +860,7 @@ class OvernightRunner:
             "date": self.date_str,
             "dry_run": self.dry_run,
             "stopped_reason": self.stopped_reason,
+            "stopped_note": self.stopped_note,
             "work_item_id": self.work_item_id,
             "controller_id": CONTROLLER_ID,
             "controller_epoch": self.controller_epoch,
@@ -625,26 +871,40 @@ class OvernightRunner:
     def write_reports(self) -> dict:
         report = self.build_report()
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        (self.output_dir / "report.json").write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+        _atomic_write_text(
+            self.output_dir / "report.json",
+            json.dumps(report, ensure_ascii=False, indent=2),
         )
-        (self.output_dir / "report.md").write_text(
-            format_report_md(report), encoding="utf-8"
+        _atomic_write_text(
+            self.output_dir / "report.md",
+            format_report_md(report),
         )
         return report
 
 
 def format_report_md(report: dict) -> str:
+    stopped_suffix = f"（{report['stopped_note']}）" if report.get("stopped_note") else ""
+    unfinished = [
+        item.get("id")
+        for item in report.get("items", [])
+        if item.get("still_running") or item.get("failure_category") == "cancel_pending"
+    ]
     lines = [
         f"# Overnight Report ({report['date']})",
         "",
-        f"- Mode: `{'dry-run' if report['dry_run'] else 'run'}` | Stopped: `{report['stopped_reason']}`",
+        f"- Mode: `{'dry-run' if report['dry_run'] else 'run'}` | Stopped: `{report['stopped_reason']}`{stopped_suffix}",
         f"- WorkItem: `{report['work_item_id'] or 'none'}` | Epoch: `{report['controller_epoch']}`",
         f"- Exhausted agents: `{', '.join(report['exhausted_agents']) or 'none'}`",
-        "",
-        "| ID | Kind | Agent | Status | Candidate SHA | Candidate Check | Failure | Skip Reason |",
-        "|---|---|---|---|---|---|---|---|",
     ]
+    if unfinished:
+        lines.append(f"- Unfinished/cancelling tasks: `{', '.join(str(x) for x in unfinished)}`")
+    lines.extend(
+        [
+            "",
+            "| ID | Kind | Agent | Status | Candidate SHA | Candidate Check | Failure | Skip Reason |",
+            "|---|---|---|---|---|---|---|---|",
+        ]
+    )
     max_rows = 60
     items = report.get("items", [])
     for item in items[:max_rows]:
@@ -682,7 +942,7 @@ def format_dry_run_plan(report: dict) -> list[str]:
         lines.append(
             f"[dry-run] id={item.get('id')} kind={item.get('kind')} "
             f"agent={item.get('agent')} mode={item.get('mode')} "
-            f"base_ref={item.get('base_ref')} -> {verdict}"
+            f"base_ref={item.get('base_ref') or '-'} -> {verdict}"
         )
     return lines
 
