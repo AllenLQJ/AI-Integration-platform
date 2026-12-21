@@ -107,6 +107,17 @@ class Verification:
         with store.connection(write=True) as db:
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS controllers (root_task_id TEXT PRIMARY KEY, controller_id TEXT NOT NULL, epoch INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS work_item_controllers (
+                    work_item_id TEXT PRIMARY KEY, controller_id TEXT NOT NULL, epoch INTEGER NOT NULL);
+                CREATE TABLE IF NOT EXISTS work_items (
+                    id TEXT PRIMARY KEY, title TEXT NOT NULL,
+                    created REAL NOT NULL, updated REAL NOT NULL, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS work_item_members (
+                    work_item_id TEXT NOT NULL, task_id TEXT NOT NULL UNIQUE,
+                    relation TEXT NOT NULL, related_task_id TEXT,
+                    linked_at REAL NOT NULL, link_request_id TEXT,
+                    PRIMARY KEY (work_item_id, task_id));
+                CREATE INDEX IF NOT EXISTS work_item_members_item ON work_item_members(work_item_id);
                 CREATE TABLE IF NOT EXISTS verifications (
                     task_id TEXT PRIMARY KEY, state TEXT NOT NULL, data TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS verification_inputs (
@@ -765,7 +776,11 @@ class Verification:
                 session_id=t.get('session_id'), workspace=t.get('workspace'), criteria=(t.get('acceptance') or {}).get('criteria', []),
                 **self.fields(t, self.summary_from_row(t, summaries.get(t['id']))),
                 checks=checks[t['id']], artifacts=artifacts[t['id']], events=list(reversed(events[t['id']]))) for t in tasks]
-            controller_row = db.execute('SELECT controller_id,epoch FROM controllers WHERE root_task_id=?', (root,)).fetchone()
+            wid = self._work_item_id_db(db, task_id, root)
+            controller_row = (db.execute('SELECT controller_id,epoch FROM work_item_controllers WHERE work_item_id=?', (wid,)).fetchone()
+                              if wid else None)
+            if not controller_row:
+                controller_row = db.execute('SELECT controller_id,epoch FROM controllers WHERE root_task_id=?', (root,)).fetchone()
             controller = dict(controller_row) if controller_row else None
         parents = {a['parent_id'] for a in attempts}
         leaves = [a for a in attempts if a['task_id'] not in parents]
@@ -780,40 +795,164 @@ class Verification:
         return any(c['kind'] == 'sha256' and c.get('expected', '').lower() == digest
                    and c['path'] == path for c in task['acceptance']['criteria'])
 
-    def root_id(self, task_id):
-        task = self.store.get(task_id)
-        seen = {task['id']}
-        while task.get('parent_id'):
-            task = self.store.get(task['parent_id'])
-            if task['id'] in seen:
+    def _root_id_db(self, db, task_id):
+        row = db.execute('SELECT id, data FROM tasks WHERE id=?', (task_id,)).fetchone()
+        if not row:
+            raise HubError('TASK_NOT_FOUND', '任务不存在')
+        current_id = row['id']
+        parent_id = json.loads(row['data']).get('parent_id')
+        seen = {current_id}
+        while parent_id:
+            row = db.execute('SELECT id, data FROM tasks WHERE id=?', (parent_id,)).fetchone()
+            if not row:
+                raise HubError('TASK_NOT_FOUND', '任务不存在')
+            current_id = row['id']
+            if current_id in seen:
                 raise HubError('INVALID_TASK_GRAPH', '任务祖先缺失或存在循环，请核对历史数据')
-            seen.add(task['id'])
-        return task['id']
+            seen.add(current_id)
+            parent_id = json.loads(row['data']).get('parent_id')
+        return current_id
+
+    def root_id(self, task_id):
+        with self.store.connection() as db:
+            return self._root_id_db(db, task_id)
+
+    @staticmethod
+    def _work_item_id_db(db, task_id, root=None):
+        row = db.execute('SELECT work_item_id FROM work_item_members WHERE task_id=?', (task_id,)).fetchone()
+        if row:
+            return row['work_item_id']
+        if root and root != task_id:
+            row = db.execute('SELECT work_item_id FROM work_item_members WHERE task_id=?', (root,)).fetchone()
+            if row:
+                return row['work_item_id']
+        return None
+
+    def _resolve_lease_target_db(self, db, target_id, *, allow_work_item=True):
+        if allow_work_item:
+            wi = db.execute('SELECT id FROM work_items WHERE id=?', (target_id,)).fetchone()
+            if wi:
+                return 'work_item', wi['id'], wi['id']
+        root = self._root_id_db(db, target_id)
+        wid = self._work_item_id_db(db, target_id, root)
+        if wid:
+            return 'work_item', wid, root
+        return 'root', None, root
+
+    def lease_lock_key(self, target_id, *, allow_work_item=False):
+        with self.store.connection() as db:
+            kind, wid, root = self._resolve_lease_target_db(db, target_id, allow_work_item=allow_work_item)
+        return ('wi:' + wid) if kind == 'work_item' else ('task:' + root)
+
+    def _max_member_legacy_epoch_db(self, db, work_item_id):
+        rows = db.execute('SELECT task_id FROM work_item_members WHERE work_item_id=?', (work_item_id,)).fetchall()
+        if not rows:
+            return 0
+        roots = set()
+        for row in rows:
+            tid = row['task_id']
+            roots.add(tid)
+            try:
+                roots.add(self._root_id_db(db, tid))
+            except HubError as error:
+                if error.code != 'TASK_NOT_FOUND':
+                    raise
+        max_epoch = 0
+        root_list = list(roots)
+        for offset in range(0, len(root_list), 400):
+            group = root_list[offset:offset + 400]
+            marks = ','.join('?' for _ in group)
+            row = db.execute(f'SELECT MAX(epoch) AS m FROM controllers WHERE root_task_id IN ({marks})', group).fetchone()
+            if row and row['m'] is not None and row['m'] > max_epoch:
+                max_epoch = row['m']
+        return max_epoch
+
+    @staticmethod
+    def _validate_lease(lease, controller_id, controller_epoch):
+        if lease:
+            if (not isinstance(controller_id, str) or controller_id != lease['controller_id']
+                    or type(controller_epoch) is not int or controller_epoch != lease['epoch']):
+                raise HubError('CONTROLLER_STALE', '总控租约已失效，请重新接管')
+            return
+        if ((controller_id is not None and not isinstance(controller_id, str))
+                or (controller_epoch is not None and type(controller_epoch) is not int)):
+            raise HubError('INVALID_ARGUMENT', 'controller_id 须为字符串，controller_epoch 须为整数')
 
     def controller(self, root):
         with self.store.connection() as db:
             row = db.execute('SELECT controller_id,epoch FROM controllers WHERE root_task_id=?', (root,)).fetchone()
         return dict(row) if row else None
 
+    @staticmethod
+    def _work_item_controller_db(db, work_item_id):
+        row = db.execute('SELECT controller_id,epoch FROM work_item_controllers WHERE work_item_id=?', (work_item_id,)).fetchone()
+        return dict(row) if row else None
+
+    def work_item_controller(self, work_item_id):
+        with self.store.connection() as db:
+            return self._work_item_controller_db(db, work_item_id)
+
+    def check_work_item_controller_db(self, db, work_item_id, controller_id=None, controller_epoch=None):
+        if not isinstance(work_item_id, str) or not work_item_id:
+            raise HubError('INVALID_ARGUMENT', 'work_item_id 需要非空字符串')
+        lease = self._work_item_controller_db(db, work_item_id)
+        self._validate_lease(lease, controller_id, controller_epoch)
+
+    def check_work_item_controller(self, work_item_id, controller_id=None, controller_epoch=None):
+        with self.store.connection() as db:
+            self.check_work_item_controller_db(db, work_item_id, controller_id, controller_epoch)
+
+    def check_controller_db(self, db, task_id, controller_id=None, controller_epoch=None):
+        root = self._root_id_db(db, task_id)
+        wid = self._work_item_id_db(db, task_id, root)
+        if wid:
+            wi_lease = self._work_item_controller_db(db, wid)
+            if wi_lease:
+                self._validate_lease(wi_lease, controller_id, controller_epoch)
+                return
+        row = db.execute('SELECT controller_id,epoch FROM controllers WHERE root_task_id=?', (root,)).fetchone()
+        lease = dict(row) if row else None
+        self._validate_lease(lease, controller_id, controller_epoch)
+
     def check_controller(self, task_id, controller_id=None, controller_epoch=None):
-        lease = self.controller(self.root_id(task_id))
-        if lease and (controller_id != lease['controller_id'] or type(controller_epoch) is not int
-                      or controller_epoch != lease['epoch']):
-            raise HubError('CONTROLLER_STALE', '总控租约已失效，请重新接管')
+        with self.store.connection() as db:
+            self.check_controller_db(db, task_id, controller_id, controller_epoch)
 
     def claim(self, request_id, task_id, controller_id):
         if not isinstance(controller_id, str) or not controller_id.strip() or len(controller_id) > 200:
             raise HubError('INVALID_ARGUMENT', 'controller_id 需要非空字符串，最多 200 字符')
-        root = self.root_id(task_id)
+        if not isinstance(task_id, str) or not task_id:
+            raise HubError('INVALID_ARGUMENT', 'task_id 需要非空字符串')
+        with self.store.connection() as db:
+            self._resolve_lease_target_db(db, task_id, allow_work_item=True)
+
         def apply():
             with self.store.connection(write=True) as db:
                 db.execute('BEGIN IMMEDIATE')
-                row = db.execute('SELECT epoch FROM controllers WHERE root_task_id=?', (root,)).fetchone()
-                epoch = row['epoch'] + 1 if row else 1
-                db.execute('INSERT INTO controllers VALUES (?,?,?) ON CONFLICT(root_task_id) DO UPDATE SET controller_id=excluded.controller_id,epoch=excluded.epoch', (root, controller_id, epoch))
-                response = dict(root_task_id=root, controller_id=controller_id, controller_epoch=epoch)
+                kind, wid, root = self._resolve_lease_target_db(db, task_id, allow_work_item=True)
+                if kind == 'work_item':
+                    row = db.execute('SELECT epoch FROM work_item_controllers WHERE work_item_id=?', (wid,)).fetchone()
+                    current_epoch = row['epoch'] if row else 0
+                    legacy_max = self._max_member_legacy_epoch_db(db, wid)
+                    epoch = max(current_epoch, legacy_max) + 1
+                    db.execute(
+                        'INSERT INTO work_item_controllers(work_item_id,controller_id,epoch) VALUES (?,?,?) '
+                        'ON CONFLICT(work_item_id) DO UPDATE SET controller_id=excluded.controller_id,epoch=excluded.epoch',
+                        (wid, controller_id, epoch))
+                    response = dict(root_task_id=root, work_item_id=wid,
+                                    controller_id=controller_id, controller_epoch=epoch)
+                else:
+                    row = db.execute('SELECT epoch FROM controllers WHERE root_task_id=?', (root,)).fetchone()
+                    epoch = row['epoch'] + 1 if row else 1
+                    db.execute(
+                        'INSERT INTO controllers VALUES (?,?,?) '
+                        'ON CONFLICT(root_task_id) DO UPDATE SET controller_id=excluded.controller_id,epoch=excluded.epoch',
+                        (root, controller_id, epoch))
+                    response = dict(root_task_id=root, work_item_id=None,
+                                    controller_id=controller_id, controller_epoch=epoch)
                 db.execute('UPDATE verification_requests SET response=? WHERE request_id=?', (json.dumps(response), request_id))
             return response
+
         return self.request(request_id, dict(tool='claim_controller', task_id=task_id, controller_id=controller_id), apply)
 
     def external(self, request_id, task_id, verifier_id, checks):

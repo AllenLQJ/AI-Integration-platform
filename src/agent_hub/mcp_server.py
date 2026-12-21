@@ -97,7 +97,8 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 mode: str, timeout_seconds: int = 1800, context: dict | None = None, acceptance: dict | None = None,
                 node_id: str | None = None, work_item_id: str | None = None,
                 relation: str | None = None, related_task_id: str | None = None,
-                controller: str | None = None, base_ref: str | None = None) -> dict:
+                controller: str | None = None, base_ref: str | None = None,
+                controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
@@ -110,10 +111,13 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     content_review 条件由总控审核后用 record_verification 登记（自动审核已移除，acceptance.review 会被拒绝）。
     迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。
     controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。
+    controller_id / controller_epoch：当 work_item_id 已有工作项租约时须提供匹配值，否则报 CONTROLLER_STALE 且不创建任务；
+    同一 request_id 且内容相同的重放直接返回原任务（不查租约，且 controller_id/epoch 不进入幂等摘要）。
     base_ref：edit_worktree 可选，指定建工作区的基线 ref 或 SHA，默认 HEAD；其他模式、远程节点，以及不在本机 Hub worktree 执行的执行器（远程 Hub、workspace=remote_machine 的插件）传入会报 INVALID_ARGUMENT。"""
     arguments = dict(locals())
-    if arguments['base_ref'] is None:
-        arguments.pop('base_ref')  # Unset: keep the request identical to older Hubs.
+    for optional_key in ('base_ref', 'controller_id', 'controller_epoch'):
+        if arguments[optional_key] is None:
+            arguments.pop(optional_key)  # Unset: keep the request identical to older Hubs.
     automatic = controller is None
     if automatic:
         arguments['controller'] = default_controller()
@@ -287,13 +291,16 @@ def get_artifact(artifact_id: str, target_host_id: str | None = None, target_nod
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
-def resume_task(request_id: str, task_id: str, intervention_id: str) -> dict:
+def resume_task(request_id: str, task_id: str, intervention_id: str,
+                controller_id: str | None = None, controller_epoch: int | None = None) -> dict:
     """仅在用户明确确认人工验证/登录/审批已处理后调用；恢复原 Muse 任务。
 
     intervention_id 来自 get_task/wait_for_task 的 intervention；同一介入只恢复一次。
+    若所属工作项（或任务根）已有 controller 租约，须提供匹配的 controller_id 与 controller_epoch。
     不代替用户完成验证，不创建新任务；确认后继续查询原 task_id。
     """
-    return invoke('resume_task', locals())
+    args = {k: v for k, v in locals().items() if v is not None}
+    return invoke('resume_task', args)
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
@@ -316,7 +323,12 @@ def get_work_item(task_id: str, include_events: bool = False) -> dict:
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
 def claim_controller(request_id: str, task_id: str, controller_id: str) -> dict:
-    """接管工作项，返回递增 controller_epoch；相同 request_id 返回原租约收据。"""
+    """取得或接管主控租约，返回递增 controller_epoch；相同 request_id 返回原租约收据。
+
+    task_id 可传 work_item_id（直接覆盖整个工作项），或传属于某工作项的成员任务 ID（落到其所属工作项），
+    或传不属于任何工作项的历史任务 ID（保持旧按根行为，返回 work_item_id=null）。
+    返回 root_task_id、work_item_id、controller_id、controller_epoch。
+    """
     return invoke('claim_controller', locals())
 
 
@@ -353,7 +365,7 @@ def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 
               controller_epoch: int | None = None) -> dict:
     """显式将历史任务补关联到工作项：只改分组元数据，不重发、不改执行结果/验收。
 
-    需要管理认证与（若有）controller 租约。拒绝跨工作项、未知 task、自环，以及伪造内部 review 字段。
+    需要管理认证与（若有）任务自身及目标工作项的 controller 租约。拒绝跨工作项、未知 task、自环，以及伪造内部 review 字段。
     不靠相似提示词/cwd/session 猜测关系。"""
     args = {k: v for k, v in locals().items() if v is not None}
     return invoke('link_task', args)

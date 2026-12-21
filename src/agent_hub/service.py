@@ -82,7 +82,6 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             'get_artifact': self._tool_get_artifact,
             'create_work_item': self._tool_create_work_item,
             'submit_task': self._tool_submit_task,
-            'resume_task': lambda a: self.resume_task(**a),
             'get_task': self._tool_get_task,
             'get_result': self._tool_get_result,
         }
@@ -92,7 +91,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     # Tools that act on an existing attempt: they carry task_id and honour the controller lease.
     CONTROLLED_TOOLS = frozenset({
         'continue_task', 'cancel_task', 'verify_task', 'record_verification', 'switch_executor',
-        'record_external_verification', 'record_activity', 'link_task', 'reconcile_task'})
+        'record_external_verification', 'record_activity', 'link_task', 'reconcile_task', 'resume_task'})
 
     def call(self, tool, arguments):
         if tool == 'transfer_artifact':
@@ -146,11 +145,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if any(k.startswith('_') for k in arguments):
             raise HubError('INVALID_ARGUMENT', '不允许设置内部任务字段')
         task_key = arguments.get('task_id') or arguments.get('related_task_id')
-        if tool == 'link_task':
+        if tool in {'link_task', 'claim_controller', 'resume_task'}:
             task_key = arguments.get('task_id')
         if not isinstance(task_key, str) or not task_key:
             raise HubError('INVALID_ARGUMENT', 'task_id 需要非空字符串')
-        root = self.verification.root_id(task_key)
+        lock_key = self.verification.lease_lock_key(task_key, allow_work_item=(tool == 'claim_controller'))
         # reconcile_task: auth/lease under lock, network I/O outside the global Service lock
         # and outside the long-held verification lock.
         if tool == 'reconcile_task':
@@ -159,15 +158,20 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 raise HubError('INVALID_ARGUMENT', 'reconcile_task 参数不正确')
             controller_id = args.pop('controller_id', None)
             controller_epoch = args.pop('controller_epoch', None)
-            with self.verification.task_lock(root):
+            with self.verification.task_lock(lock_key):
                 self.verification.check_controller(args['task_id'], controller_id, controller_epoch)
                 prepared = self._reconcile_prepare(args['request_id'], args['task_id'])
                 if prepared.get('cached'):
                     return prepared['response']
             return self._reconcile_execute(prepared, controller_id=controller_id,
                                            controller_epoch=controller_epoch)
-        with self.verification.task_lock(root):
+        with self.verification.task_lock(lock_key):
             args = dict(arguments)
+            if tool == 'link_task':
+                controller_id = args.pop('controller_id', None)
+                controller_epoch = args.pop('controller_epoch', None)
+                self.verification.check_controller(args['task_id'], controller_id, controller_epoch)
+                return self._tool_link_task(args, controller_id=controller_id, controller_epoch=controller_epoch)
             if tool in self.CONTROLLED_TOOLS:
                 self.verification.check_controller(args.get('task_id') or task_key,
                                                    args.pop('controller_id', None), args.pop('controller_epoch', None))
@@ -194,10 +198,26 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             raise HubError('INVALID_ARGUMENT', 'record_activity 参数不正确')
         return self.record_activity(**args)
 
-    def _tool_link_task(self, args):
+    def _tool_link_task(self, args, *, controller_id=None, controller_epoch=None):
         if set(args) - {'request_id', 'work_item_id', 'task_id', 'relation', 'related_task_id'}:
             raise HubError('INVALID_ARGUMENT', 'link_task 参数不正确')
-        return self.work_items.link_task(**args)
+        work_item_id = args.get('work_item_id')
+        task_id = args.get('task_id')
+        if isinstance(work_item_id, str) and work_item_id:
+            self.verification.check_work_item_controller(work_item_id, controller_id, controller_epoch)
+
+        def before_apply(db):
+            self.verification.check_controller_db(db, task_id, controller_id, controller_epoch)
+            if isinstance(work_item_id, str) and work_item_id:
+                self.verification.check_work_item_controller_db(db, work_item_id, controller_id, controller_epoch)
+
+        return self.work_items.link_task(**args, before_apply=before_apply)
+
+    def _tool_resume_task(self, args):
+        if set(args) - {'request_id', 'task_id', 'intervention_id'}:
+            raise HubError('INVALID_ARGUMENT', 'resume_task 参数不正确')
+        with self.verification.task_lock(args['task_id']), self.lock:
+            return self.resume_task(**args)
 
     def _tool_verify_task(self, args):
         result = self.verification.request(args['request_id'], dict(tool='verify_task', task_id=args['task_id']),
@@ -243,13 +263,15 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
     def _tool_submit_task(self, arguments):
         allowed = {'request_id', 'agent', 'prompt', 'cwd', 'mode', 'timeout_seconds', 'context',
                    'acceptance', 'node_id', 'work_item_id', 'relation', 'related_task_id', 'controller',
-                   'base_ref'}
+                   'base_ref', 'controller_id', 'controller_epoch'}
         if set(arguments) - allowed:
             raise HubError('INVALID_ARGUMENT', '不允许设置内部任务字段')
         args = dict(arguments)
         work_item_id = args.pop('work_item_id', None)
         relation = args.pop('relation', None)
         related_task_id = args.pop('related_task_id', None)
+        controller_id = args.pop('controller_id', None)
+        controller_epoch = args.pop('controller_epoch', None)
         if work_item_id is None:
             raise HubError('WORK_ITEM_REQUIRED',
                            '公开提交必须提供 work_item_id；请先 create_work_item，审核/返修还需 related_task_id')
@@ -258,11 +280,19 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             inherited = self.work_items.acceptance_for_dispatch(work_item_id, relation)
             if inherited is not None:
                 args['acceptance'] = inherited
+
+        def lease_check(db):
+            self.verification.check_work_item_controller_db(db, work_item_id, controller_id, controller_epoch)
+
+        def on_create(db, task_id):
+            self.work_items._attach_db(db, work_item_id, task_id, relation, related_task_id, args['request_id'])
+
         # Relation participates in task digest so replay with changed link metadata conflicts.
-        task = self.submit(**args, work_item_id=work_item_id,
-                           work_relation=relation, work_related_task_id=related_task_id)
-        self.work_items.attach(work_item_id, task['id'], relation, related_task_id, args['request_id'])
-        return task
+        # controller_id / controller_epoch stay out of the digest; lease check + insert + attach
+        # happen atomically inside the same IMMEDIATE transaction.
+        return self.submit(**args, work_item_id=work_item_id,
+                           work_relation=relation, work_related_task_id=related_task_id,
+                           _lease_check=lease_check, _on_create=on_create)
 
     def _tool_get_task(self, arguments):
         return self.public(self.store.get(arguments['task_id']))
@@ -363,8 +393,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         adapter = self.adapters[prepared['agent']]
         # Bounded probe longer than a single slow GET round-trip; client timeout must exceed this.
         observation = adapter.reconcile(task, timeout_seconds=24)
-        root = self.verification.root_id(prepared['task_id'])
-        with self.verification.task_lock(root):
+        lock_key = self.verification.lease_lock_key(prepared['task_id'])
+        with self.verification.task_lock(lock_key):
             self.verification.check_controller(prepared['task_id'], controller_id, controller_epoch)
             fresh = self.store.get(prepared['task_id'])
             try:
@@ -516,6 +546,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         work_item_id = internal.pop('work_item_id', None)
         work_relation = internal.pop('work_relation', None)
         work_related_task_id = internal.pop('work_related_task_id', None)
+        lease_check = internal.pop('_lease_check', None)
+        on_create = internal.pop('_on_create', None)
         existing = self.store.by_request(request_id)
         spec = dict(agent=agent, prompt=prompt, cwd=str(Path(cwd).resolve()), mode=mode,
                     timeout_seconds=timeout_seconds, **internal)
@@ -539,6 +571,9 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             spec['context'] = context
         if existing:
             return self.public(self.store.create(request_id, spec))
+        if lease_check is not None:
+            with self.store.connection() as db:
+                lease_check(db)
         if node_id is not None:
             node = self.nodes.get(node_id)
             if mode not in node['capabilities'].get(agent, []):
@@ -574,11 +609,10 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if controller is not None:
             # Display label for dashboards; kept out of the idempotency digest.
             initial = dict(initial or {}, controller=controller)
-        task = self.store.create(request_id, spec, initial=initial)
-        policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(task)
-        updates = {'permissions': policy}
-        self.store.update(task['id'], **updates)
-        task = self.store.get(task['id'])
+        policy = adapter.permission_policy(mode) if hasattr(adapter, 'permission_policy') else self.permissions(spec)
+        initial = dict(initial or {}, permissions=policy)
+        task = self.store.create(request_id, spec, initial=initial,
+                                 before_insert=lease_check, after_insert=on_create)
         self.verification.track(task)
         if task.get('parent_id') and task.get('acceptance'):
             self.store.event(task['parent_id'], 'session', dict(new_attempt_id=task['id'], native_session_shared=bool(task.get('resume_session'))))
@@ -777,8 +811,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                     self.auto_rework_pending.add(task['id'])
 
     def auto_rework(self, task_id):
-        root = self.verification.root_id(task_id)
-        with self.verification.task_lock(root), self.verification.task_lock(task_id), self.lock:
+        lock_key = self.verification.lease_lock_key(task_id)
+        with self.verification.task_lock(lock_key), self.verification.task_lock(task_id), self.lock:
             task = self.store.get(task_id)
             summary = self.verification.summary(task)
             checks = summary.get('checks', [])

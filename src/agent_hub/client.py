@@ -205,9 +205,10 @@ class WorkItemClient:
 
     def dispatch(self, request_id, agent, prompt, cwd, mode, timeout_seconds=1800,
                  relation='development', related_task_id=None, **extra):
-        args = dict(request_id=request_id, agent=agent, prompt=prompt, cwd=cwd, mode=mode,
-                    timeout_seconds=timeout_seconds, work_item_id=self.work_item_id,
-                    relation=relation, **extra)
+        args = self._lease(dict(request_id=request_id, agent=agent, prompt=prompt, cwd=cwd, mode=mode,
+                                timeout_seconds=timeout_seconds, work_item_id=self.work_item_id,
+                                relation=relation))
+        args.update(extra)
         if related_task_id is not None:
             args['related_task_id'] = related_task_id
         return self.client.call('submit_task', args)

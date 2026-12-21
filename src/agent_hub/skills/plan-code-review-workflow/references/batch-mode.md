@@ -4,7 +4,7 @@
 
 ## 开批前
 
-- **一个批次 = 一个 work item**。全部开发、审核、返工任务都挂在它下面，`claim_controller` 一次取得整批的主控租约（返回递增的 `controller_epoch`）。
+- **一个批次 = 一个 work item**。开批前调用 `claim_controller(task_id=<work_item_id>)` 一次取得整批的工作项租约（返回递增的 `controller_epoch`），一次覆盖该工作项下全部开发、审核、返工任务；后续所有派发（`submit_task`）与写入（`record_activity`、`continue_task`、`cancel_task`、`resume_task`、`link_task`、`reconcile_task` 等）都携带 `controller_id` 与 `controller_epoch`。
 - **批次清单**（写进第一条 checkpoint，批准后锁定，改范围、预算或验收标准就暂停）：批次 ID、仓库、基线完整 SHA、目标、非目标、允许和禁止改动的路径、受保护路径（验证脚本、批准时锁定的验收测试、CI、hooks 配置、依赖锁文件）、条目（ID、前置依赖、风险档、可观察的通过条件）、批末必跑项、预算（时限、最大派发次数、自动返工次数：普通条目最多 1 次，核心条目最多 2 次）。
 - **开工前**：基线干净、相关检查能跑、必跑套件存在。已有失败单独列出，分不清新旧失败就停。
 - **建暂存分支**：`git branch stage/<batch> <基线SHA>`。
@@ -29,7 +29,7 @@
 
 - **写法**：`record_activity(task_id=<批次根任务>, activity={"kind": "system", "title": "batch-checkpoint:<item>:<stage>", "text": <JSON>}, controller_id=..., controller_epoch=...)`。JSON 含：请求键、完整请求参数、任务 ID、模型家族、B/C、证据、返工次数、已用和预留预算、下一步。
 - **先查后派**：新会话先用 `get_events(task_id=<批次根任务>, after_seq=0, limit=200)` 按 `next_seq` 翻页至 `events` 为空，筛选 `data.title` 以 `batch-checkpoint:` 开头的 activity 事件读出全部 checkpoint（不用 `get_work_item(include_events=true)`，因其每个 attempt 只带最新 20 条事件，易被工具事件挤掉早先的 checkpoint），再查任务状态。有结果就复用；只有意图没有结果，就按 checkpoint 里的**原样参数**重放同一请求键（Hub 已受理则返回原任务，等于对账）。禁止改参数或换键；遇到 `REQUEST_CONFLICT` 就停。（Hub 的幂等摘要包含 prompt 全文，措辞一变就冲突。）
-- **接管**：确认旧会话已关闭 → `claim_controller` → 核对 stage 头等于最新 checkpoint 记录的值。旧主控的 epoch 失效后写不了 checkpoint，按「先记意图再派发」也就派不出任务。
+- **接管**：确认旧会话已关闭 → `claim_controller(task_id=<work_item_id>, ...)` 取得新 epoch → 核对 stage 头等于最新 checkpoint 记录的值。旧主控的 epoch 失效后，无论是 `submit_task` 派发新任务还是 `record_activity` 等写入都会被 Hub 拒绝（`CONTROLLER_STALE`）；同一 `request_id` 且内容相同的重放仍直接返回原任务用于对账。
 - **结果不明**：只查证（`reconcile_task`），不重发。
 
 ## 预先授权的裁决（用户已批准，遇到时按规则处理，批末报告）
@@ -41,7 +41,7 @@
 
 ## 总控自己写代码时（用户指定）
 
-在 Hub 的 `clones/`、`worktrees/` 之外从 stage 头建 detached 工作区，每个条目一个提交；核心条目派 Astra 审核时用 `relation="review"` 且不填 `related_task_id`（被审提交没有 Hub 任务），首个审核任务作为批次根任务取主控租约并记 checkpoint。其余步骤同上。
+在 Hub 的 `clones/`、`worktrees/` 之外从 stage 头建 detached 工作区，每个条目一个提交；开批前同样用 `claim_controller(task_id=<work_item_id>)` 取得工作项租约，核心条目派 Astra 审核时用 `relation="review"` 且不填 `related_task_id`（被审提交没有 Hub 任务），首个审核任务用于记 checkpoint。其余步骤同上。
 
 ## 停止条件
 

@@ -197,7 +197,8 @@ class WorkItems:
             db.execute('BEGIN IMMEDIATE')
             return self._attach_db(db, work_item_id, task_id, relation, related_task_id, request_id)
 
-    def link_task(self, request_id, work_item_id, task_id, relation='linked', related_task_id=None):
+    def link_task(self, request_id, work_item_id, task_id, relation='linked', related_task_id=None,
+                  *, before_apply=None):
         """Explicit historical association — metadata only; fully atomic with receipt."""
         if relation not in RELATIONS:
             raise HubError('INVALID_ARGUMENT', 'relation 无效')
@@ -205,6 +206,8 @@ class WorkItems:
                        relation=relation, related_task_id=related_task_id)
 
         def apply(db):
+            if before_apply is not None:
+                before_apply(db)
             return self._attach_db(
                 db, work_item_id, task_id, relation, related_task_id, request_id, audit=True)
 

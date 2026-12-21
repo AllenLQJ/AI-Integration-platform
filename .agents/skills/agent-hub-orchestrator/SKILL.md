@@ -15,8 +15,8 @@ Before the first task in a session, call `list_agents` to check which executors 
 ### 2. Initialize a Work Item
 `submit_task` requires `work_item_id`, so create one before every public submission, including single tasks.
 - Call `create_work_item` with a unique `request_id`, a clear title, and optional acceptance criteria. One requirement = one work item; plan review, coding, review, rework, check runs and acceptance all hang under it.
-- After an attempt exists, call `claim_controller` with `request_id`, `task_id`, and your `controller_id` before controlled mutations or executor switches. Always pass the returned `controller_epoch` on subsequent controller operations.
-- Use `link_task` if an earlier standalone `task_id` needs to be attached to the `work_item_id`.
+- Call `claim_controller` with `request_id`, `task_id=<work_item_id>` (or a member `task_id`), and your `controller_id` to acquire a work-item lease covering the whole work item. Once claimed, pass `controller_id` and `controller_epoch` on all subsequent dispatches (`submit_task`) and controlled mutations (`record_activity`, `continue_task`, `cancel_task`, `resume_task`, `switch_executor`, `link_task`, `reconcile_task`, etc.). Same-content `submit_task` replay with an existing `request_id` returns the original task for reconciliation regardless of epoch.
+- Use `link_task` if an earlier standalone `task_id` needs to be attached to the `work_item_id` (enforces both the task's and target work item's lease when present).
 
 ### 3. Submit Tasks with the Least-Privileged Mode
 Call `submit_task` with a unique `request_id`, the `work_item_id`, and the least-privileged `mode` the target advertises:

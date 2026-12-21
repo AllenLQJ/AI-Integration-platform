@@ -236,9 +236,13 @@ class Store:
             return dict(evidence, result_available=False, result_error_code='RESULT_UNAVAILABLE',
                         result_error='执行结果文件不可用，请检查数据目录或备份。')
 
-    def create(self, request_id, spec, initial=None):
+    def create(self, request_id, spec, initial=None, *, before_insert=None, after_insert=None):
         """Insert a queued task; `initial` fields are stored in the same INSERT but kept out of
-        the idempotency digest (derived server-side, e.g. solidified workspace_isolation)."""
+        the idempotency digest (derived server-side, e.g. solidified workspace_isolation).
+
+        `before_insert(db)` and `after_insert(db, task_id)` run inside the same IMMEDIATE
+        transaction only when creating a new task (never on idempotent replay).
+        """
         serialized = json.dumps(spec, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(serialized.encode()).hexdigest()
         stored = json.dumps(dict(spec, **initial), sort_keys=True, ensure_ascii=False) if initial else serialized
@@ -249,6 +253,8 @@ class Store:
                 if row['digest'] != digest:
                     raise HubError('REQUEST_CONFLICT', 'request_id 已用于不同内容')
                 return self.decode(row)
+            if before_insert is not None:
+                before_insert(db)
             ident, now = uuid.uuid4().hex, time.time()
             quarantined = 1 if spec.get('workspace_quarantined') else 0
             db.execute(
@@ -257,6 +263,8 @@ class Store:
                 (ident, request_id, digest, 'queued', stored, now, now, quarantined))
             db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
                        (ident, 'state', '{"state":"queued"}', now))
+            if after_insert is not None:
+                after_insert(db, ident)
             return self.decode(db.execute('SELECT * FROM tasks WHERE id=?', (ident,)).fetchone())
 
     def get(self, task_id):
