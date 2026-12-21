@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import ast
 import json
+import re
 import shlex
 import subprocess
 import sys
@@ -34,9 +35,18 @@ STATIC_LIMITATIONS = (
     "arbitrary duck-typed attribute receivers."
 )
 IMPACT_LIMITATIONS = (
-    "Static AST import graph cannot trace dynamic importlib loading, subprocess "
-    "invocations, or runtime monkey-patching; conservative text-matching fallback "
-    "is applied on test files, and missing/unparseable files fall back to the full suite."
+    "Static AST import graph is augmented with subprocess (-m / script path) "
+    "entry-point transitive closures, literal importlib resolution, conservative "
+    "all-module dependencies for unresolvable dynamic loading (non-literal "
+    "importlib/runpy, exec/eval), and full-path/module-name text fallback on "
+    "test files; missing or unparseable files fall back to the full suite."
+)
+_PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)?)?|py)(?:\.exe)?$", re.IGNORECASE)
+_SHELL_PY_M_RE = re.compile(
+    r"(?:^|[\s;|&'\"])(?:python(?:\d+(?:\.\d+)?)?|py)\b[^\n;|&]*?\s-m\s+([A-Za-z_][A-Za-z0-9_.]*)"
+)
+_SHELL_PY_SCRIPT_RE = re.compile(
+    r"(?:^|[\s;|&'\"])(?:python(?:\d+(?:\.\d+)?)?|py)\b(?:\s+-[A-Za-z0-9]+)*\s+([^\s'\";|&]+\.py)"
 )
 
 
@@ -135,6 +145,9 @@ class CodeIndex:
         self.refs: list[SymbolRef] = []
         self.outgoing: dict[str, dict[str, list[ImportEdge]]] = {}
         self.incoming: dict[str, dict[str, list[ImportEdge]]] = {}
+        self.runtime_outgoing: dict[str, set[str]] = {}
+        self.runtime_incoming: dict[str, set[str]] = {}
+        self.conservative_deps: dict[str, list[str]] = {}
         self.aliases_by_module: dict[str, dict[str, str]] = {}
         self.test_sources: dict[str, str] = {}
         self.parse_errors: list[dict[str, Any]] = []
@@ -192,6 +205,8 @@ class CodeIndex:
             self.path_to_module[rel_str] = mod_name
             self.outgoing[mod_name] = {}
             self.incoming[mod_name] = {}
+            self.runtime_outgoing[mod_name] = set()
+            self.runtime_incoming[mod_name] = set()
             self.aliases_by_module[mod_name] = {}
             parsed.append((mod_name, path, rel_str, is_pkg, tree))
 
@@ -199,6 +214,8 @@ class CodeIndex:
             self._index_defs(mod_name, rel_str, tree)
             self._index_imports(mod_name, rel_str, is_pkg, tree)
             self._index_refs(mod_name, rel_str, tree)
+            if rel_str.startswith("tests/"):
+                self._index_runtime_deps(mod_name, rel_str, tree)
 
     @staticmethod
     def _format_args(args: ast.arguments) -> str:
@@ -623,20 +640,297 @@ class CodeIndex:
             "imported_by_edges": [e.to_dict() for e in imported_by_edges],
         }
 
+    def _record_runtime_dep(self, source_mod: str, target_mod: str) -> None:
+        if target_mod == source_mod or target_mod not in self.modules:
+            return
+        self.runtime_outgoing[source_mod].add(target_mod)
+        self.runtime_incoming[target_mod].add(source_mod)
+
+    def _add_runtime_dep(
+        self, source_mod: str, target_mod: str, *, include_main: bool = False
+    ) -> None:
+        if target_mod not in self.modules:
+            return
+        self._record_runtime_dep(source_mod, target_mod)
+        parts = target_mod.split(".")
+        for idx in range(1, len(parts)):
+            parent_mod = ".".join(parts[:idx])
+            if parent_mod in self.modules:
+                self._record_runtime_dep(source_mod, parent_mod)
+        if include_main and self.modules[target_mod].is_package:
+            main_mod = f"{target_mod}.__main__"
+            if main_mod in self.modules:
+                self._record_runtime_dep(source_mod, main_mod)
+
+    def _record_conservative_dep(self, mod_name: str, reason: str) -> None:
+        reasons = self.conservative_deps.setdefault(mod_name, [])
+        if reason not in reasons:
+            reasons.append(reason)
+
+    def _resolve_project_path(self, path_str: str) -> str | None:
+        norm = path_str.replace("\\", "/").lstrip("./")
+        if not norm:
+            return None
+        if norm in self.path_to_module:
+            return self.path_to_module[norm]
+        if f"src/{norm}" in self.path_to_module:
+            return self.path_to_module[f"src/{norm}"]
+        if "/" in norm and norm.endswith(".py"):
+            matches = [m for p, m in self.path_to_module.items() if p.endswith(f"/{norm}")]
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
     @staticmethod
-    def _text_fallback_needles(file_spec: str, mod_name: str | None) -> list[str]:
+    def _extract_path_string(node: ast.AST, bindings: dict[str, str]) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value
+        if isinstance(node, ast.Name):
+            return bindings.get(node.id)
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+            right = CodeIndex._extract_path_string(node.right, bindings)
+            if right is None:
+                return None
+            left = CodeIndex._extract_path_string(node.left, bindings)
+            if left:
+                return f"{left.rstrip('/')}/{right.lstrip('/')}"
+            return right.lstrip("/")
+        if isinstance(node, ast.Call):
+            func_name = ""
+            if isinstance(node.func, ast.Name):
+                func_name = node.func.id
+            elif isinstance(node.func, ast.Attribute):
+                func_name = node.func.attr
+            if func_name in ("str", "Path") and len(node.args) == 1 and not node.keywords:
+                return CodeIndex._extract_path_string(node.args[0], bindings)
+            if func_name == "join" and node.args:
+                parts: list[str] = []
+                for arg in node.args:
+                    val = CodeIndex._extract_path_string(arg, bindings)
+                    if val is None:
+                        if parts:
+                            return None
+                        continue
+                    parts.append(val.strip("/"))
+                return "/".join(p for p in parts if p) if parts else None
+        return None
+
+    @staticmethod
+    def _is_python_argv(elts: list[ast.expr]) -> bool:
+        if not elts:
+            return False
+        first = elts[0]
+        if isinstance(first, ast.Attribute) and first.attr == "executable":
+            return True
+        if isinstance(first, ast.Name) and first.id in (
+            "executable",
+            "python",
+            "PYTHON",
+            "PY",
+            "sys_executable",
+        ):
+            return True
+        if isinstance(first, ast.Constant) and isinstance(first.value, str):
+            return bool(_PYTHON_BIN_RE.match(Path(first.value).name))
+        return False
+
+    @staticmethod
+    def _call_fullname(func: ast.expr, local_aliases: dict[str, str]) -> str:
+        if isinstance(func, ast.Name):
+            return local_aliases.get(func.id, func.id)
+        if isinstance(func, ast.Attribute):
+            base = CodeIndex._call_fullname(func.value, local_aliases)
+            return f"{base}.{func.attr}" if base else func.attr
+        return ""
+
+    @staticmethod
+    def _get_call_arg(
+        node: ast.Call, pos: int, kw_name: str
+    ) -> ast.expr | None:
+        if len(node.args) > pos:
+            return node.args[pos]
+        for kw in node.keywords:
+            if kw.arg == kw_name:
+                return kw.value
+        return None
+
+    def _index_runtime_deps(self, mod_name: str, rel_str: str, tree: ast.Module) -> None:
+        # Collect stdlib/local import aliases for resolving importlib/runpy/builtins calls.
+        local_aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    local = alias.asname or alias.name.split(".")[0]
+                    if alias.asname:
+                        local_aliases[local] = alias.name
+                    else:
+                        local_aliases[local] = alias.name.split(".")[0]
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    local = alias.asname or alias.name
+                    local_aliases[local] = f"{node.module}.{alias.name}"
+
+        # Collect simple top-level constant path bindings (e.g. SCRIPT = ROOT / "scripts" / "batch.py").
+        bindings: dict[str, str] = {}
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+                if isinstance(target, ast.Name):
+                    val = self._extract_path_string(stmt.value, bindings)
+                    if val is not None:
+                        bindings[target.id] = val
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value:
+                val = self._extract_path_string(stmt.value, bindings)
+                if val is not None:
+                    bindings[stmt.target.id] = val
+
+        for node in ast.walk(tree):
+            if isinstance(node, (ast.List, ast.Tuple)):
+                elts = node.elts
+                is_py = self._is_python_argv(elts)
+                for idx, elt in enumerate(elts):
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        if elt.value == "-m" and idx + 1 < len(elts):
+                            nxt = elts[idx + 1]
+                            if isinstance(nxt, ast.Constant) and isinstance(nxt.value, str):
+                                resolved = self._resolve_module_candidate(mod_name, nxt.value)
+                                if resolved:
+                                    self._add_runtime_dep(mod_name, resolved, include_main=True)
+                            elif is_py:
+                                self._record_conservative_dep(
+                                    mod_name,
+                                    f"{rel_str}:{elt.lineno}: unresolvable python -m invocation ({ast.unparse(node)})",
+                                )
+                        elif elt.value.startswith("-m") and len(elt.value) > 2:
+                            resolved = self._resolve_module_candidate(mod_name, elt.value[2:])
+                            if resolved:
+                                self._add_runtime_dep(mod_name, resolved, include_main=True)
+                    if is_py and idx > 0:
+                        p_str = self._extract_path_string(elt, bindings)
+                        if p_str:
+                            target_mod = self._resolve_project_path(p_str)
+                            if target_mod:
+                                self._add_runtime_dep(mod_name, target_mod)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value
+                if "-m" in text:
+                    for m in _SHELL_PY_M_RE.finditer(text):
+                        resolved = self._resolve_module_candidate(mod_name, m.group(1))
+                        if resolved:
+                            self._add_runtime_dep(mod_name, resolved, include_main=True)
+                if ".py" in text:
+                    for m in _SHELL_PY_SCRIPT_RE.finditer(text):
+                        target_mod = self._resolve_project_path(m.group(1))
+                        if target_mod:
+                            self._add_runtime_dep(mod_name, target_mod)
+            elif isinstance(node, ast.Call):
+                call_name = self._call_fullname(node.func, local_aliases)
+                if call_name in ("importlib.import_module", "__import__", "builtins.__import__"):
+                    arg = self._get_call_arg(node, 0, "name")
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        target_name = arg.value
+                        if target_name.startswith("."):
+                            pkg_arg = self._get_call_arg(node, 1, "package")
+                            if isinstance(pkg_arg, ast.Constant) and isinstance(pkg_arg.value, str):
+                                dots = len(target_name) - len(target_name.lstrip("."))
+                                tail = target_name.lstrip(".")
+                                pkg_parts = pkg_arg.value.split(".")
+                                base = pkg_parts[: len(pkg_parts) - (dots - 1)] if dots > 1 else pkg_parts
+                                target_name = ".".join([*base, tail]) if tail else ".".join(base)
+                            else:
+                                self._record_conservative_dep(
+                                    mod_name,
+                                    f"{rel_str}:{node.lineno}: unresolvable relative dynamic import ({ast.unparse(node)})",
+                                )
+                                continue
+                        resolved = self._resolve_module_candidate(mod_name, target_name)
+                        if resolved:
+                            self._add_runtime_dep(mod_name, resolved)
+                    else:
+                        self._record_conservative_dep(
+                            mod_name,
+                            f"{rel_str}:{node.lineno}: unresolvable dynamic import ({ast.unparse(node)})",
+                        )
+                elif call_name == "importlib.util.spec_from_file_location":
+                    loc = self._get_call_arg(node, 1, "location")
+                    p_str = self._extract_path_string(loc, bindings) if loc is not None else None
+                    if p_str is not None:
+                        target_mod = self._resolve_project_path(p_str)
+                        if target_mod:
+                            self._add_runtime_dep(mod_name, target_mod)
+                    else:
+                        self._record_conservative_dep(
+                            mod_name,
+                            f"{rel_str}:{node.lineno}: unresolvable dynamic file load ({ast.unparse(node)})",
+                        )
+                elif call_name == "importlib.util.find_spec":
+                    arg = self._get_call_arg(node, 0, "name")
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        resolved = self._resolve_module_candidate(mod_name, arg.value)
+                        if resolved:
+                            self._add_runtime_dep(mod_name, resolved)
+                    else:
+                        self._record_conservative_dep(
+                            mod_name,
+                            f"{rel_str}:{node.lineno}: unresolvable dynamic find_spec ({ast.unparse(node)})",
+                        )
+                elif call_name == "runpy.run_module":
+                    arg = self._get_call_arg(node, 0, "mod_name")
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        resolved = self._resolve_module_candidate(mod_name, arg.value)
+                        if resolved:
+                            self._add_runtime_dep(mod_name, resolved, include_main=True)
+                    else:
+                        self._record_conservative_dep(
+                            mod_name,
+                            f"{rel_str}:{node.lineno}: unresolvable dynamic runpy.run_module ({ast.unparse(node)})",
+                        )
+                elif call_name == "runpy.run_path":
+                    arg = self._get_call_arg(node, 0, "path_name")
+                    p_str = self._extract_path_string(arg, bindings) if arg is not None else None
+                    if p_str is not None:
+                        target_mod = self._resolve_project_path(p_str)
+                        if target_mod:
+                            self._add_runtime_dep(mod_name, target_mod)
+                    else:
+                        self._record_conservative_dep(
+                            mod_name,
+                            f"{rel_str}:{node.lineno}: unresolvable dynamic runpy.run_path ({ast.unparse(node)})",
+                        )
+                elif call_name in ("exec", "builtins.exec", "eval", "builtins.eval"):
+                    self._record_conservative_dep(
+                        mod_name,
+                        f"{rel_str}:{node.lineno}: dynamic code execution ({ast.unparse(node)})",
+                    )
+
+    @staticmethod
+    def _text_fallback_needles(
+        file_spec: str, mod_name: str | None
+    ) -> tuple[list[str], list[str]]:
+        """Return (strong_needles, weak_basename_needles) for text fallback matching."""
         norm = file_spec.replace("\\", "/").lstrip("./")
-        needles: list[str] = []
+        strong: list[str] = []
+        weak: list[str] = []
         if norm:
-            needles.append(norm)
+            strong.append(norm)
             if norm.startswith("src/"):
-                needles.append(norm[4:])
+                strong.append(norm[4:])
             basename = Path(norm).name
             if basename and basename not in ("__init__.py", "__main__.py"):
-                needles.append(basename)
-        if mod_name and ("." in mod_name or not norm.endswith("__init__.py")):
-            needles.append(mod_name)
-        return list(dict.fromkeys(needles))
+                weak.append(basename)
+        if mod_name:
+            strong.append(mod_name)
+        return list(dict.fromkeys(strong)), list(dict.fromkeys(weak))
+
+    @staticmethod
+    def _needle_matches_source(needle: str, source: str) -> bool:
+        if "/" in needle or needle.endswith(".py"):
+            pattern = rf"(?<![A-Za-z0-9_.-]){re.escape(needle)}(?![A-Za-z0-9_.-])"
+        else:
+            pattern = rf"(?<![A-Za-z0-9_]){re.escape(needle)}(?![A-Za-z0-9_])"
+        return bool(re.search(pattern, source))
 
     def compute_impact(self, files: list[str]) -> dict[str, Any]:
         changed_modules: list[str] = []
@@ -672,38 +966,86 @@ class CodeIndex:
                 if dep not in visited:
                     visited.add(dep)
                     queue.append(dep)
+            for dep in sorted(self.runtime_incoming.get(cur, set())):
+                if dep not in visited:
+                    visited.add(dep)
+                    queue.append(dep)
 
-        # Conservative text-matching fallback for dynamic loading / subprocess calls.
+        # Tests with unresolvable dynamic loading conservatively depend on all project modules.
+        conservative_reasons: list[str] = []
+        has_project_change = any(not self.modules[m].is_test for m in changed_modules)
+        if has_project_change and self.conservative_deps:
+            cons_queue: deque[str] = deque()
+            for mod_name, reasons in sorted(self.conservative_deps.items()):
+                conservative_reasons.extend(reasons)
+                if mod_name not in visited:
+                    visited.add(mod_name)
+                    cons_queue.append(mod_name)
+            while cons_queue:
+                cur = cons_queue.popleft()
+                for dep in sorted(self.incoming.get(cur, {})):
+                    if dep not in visited:
+                        visited.add(dep)
+                        cons_queue.append(dep)
+
+        # Conservative text-matching fallback: strong needles (full relative path or module/package
+        # name) count as affected; basename-only matches are downgraded to possible_tests.
         fallback_matched_tests: list[str] = []
-        all_needles: list[str] = []
+        possible_tests: list[str] = []
+        strong_needles: list[str] = []
+        weak_needles: list[str] = []
         for f in files:
             mod = self.resolve_module_name(f)
-            all_needles.extend(self._text_fallback_needles(f, mod))
-        if all_needles:
+            s_needles, w_needles = self._text_fallback_needles(f, mod)
+            strong_needles.extend(s_needles)
+            weak_needles.extend(w_needles)
+        strong_needles = list(dict.fromkeys(strong_needles))
+        weak_needles = list(dict.fromkeys(weak_needles))
+
+        if strong_needles:
             for test_mod, source in self.test_sources.items():
-                if test_mod not in visited and any(n in source for n in all_needles):
+                if test_mod not in visited and any(
+                    self._needle_matches_source(n, source) for n in strong_needles
+                ):
                     visited.add(test_mod)
                     fallback_matched_tests.append(self.modules[test_mod].path)
+
+        if weak_needles:
+            for test_mod, source in self.test_sources.items():
+                if test_mod not in visited and any(
+                    self._needle_matches_source(n, source) for n in weak_needles
+                ):
+                    possible_tests.append(self.modules[test_mod].path)
 
         recommend_full_suite = bool(fallback_reasons)
         if recommend_full_suite:
             for mod_name, info in self.modules.items():
                 if info.is_test:
                     visited.add(mod_name)
+            possible_tests = []
 
         affected_modules = sorted(visited)
         affected_tests = sorted(
             self.modules[m].path for m in affected_modules if self.modules[m].is_test
         )
         patterns = [Path(p).name for p in affected_tests]
+        src_dir = (self.root / "src").resolve() if (self.root / "src").is_dir() else self.root.resolve()
+        env_prefix = f"env PYTHONPATH={shlex.quote(str(src_dir))} PYTHONDONTWRITEBYTECODE=1"
         py_exec = shlex.quote(sys.executable)
         if recommend_full_suite:
-            suggested_commands = [f"{py_exec} -m unittest discover -s tests"]
+            suggested_commands = [f"{env_prefix} {py_exec} -m unittest discover -s tests"]
         else:
             suggested_commands = [
-                f"{py_exec} -m unittest discover -s tests -p {shlex.quote(pat)}"
+                f"{env_prefix} {py_exec} -m unittest discover -s tests -p {shlex.quote(pat)}"
                 for pat in patterns
             ]
+
+        limitations = IMPACT_LIMITATIONS
+        if conservative_reasons:
+            limitations = (
+                f"{IMPACT_LIMITATIONS} Conservative dynamic-load dependencies applied: "
+                + "; ".join(conservative_reasons)
+            )
 
         return {
             "input_files": files,
@@ -712,14 +1054,16 @@ class CodeIndex:
             "parse_errors": changed_parse_errors or self.parse_errors,
             "recommend_full_suite": recommend_full_suite,
             "fallback_reasons": fallback_reasons,
+            "conservative_reasons": conservative_reasons,
             "fallback_matched_tests": sorted(fallback_matched_tests),
+            "possible_tests": sorted(possible_tests),
             "affected_modules": [
                 {"module": m, "path": self.modules[m].path} for m in affected_modules
             ],
             "affected_tests": affected_tests,
             "test_patterns": patterns,
             "suggested_commands": suggested_commands,
-            "limitations": IMPACT_LIMITATIONS,
+            "limitations": limitations,
         }
 
     def get_outline(self, file_spec: str) -> dict[str, Any]:
@@ -791,6 +1135,8 @@ def _format_impact_text(data: dict[str, Any]) -> str:
     lines: list[str] = []
     for reason in data.get("fallback_reasons", []):
         lines.append(f"# WARNING: {reason}")
+    for reason in data.get("conservative_reasons", []):
+        lines.append(f"# conservative: {reason}")
     if data.get("recommend_full_suite"):
         lines.append("# fallback: recommend full test suite")
     for item in data["affected_modules"]:
@@ -798,6 +1144,10 @@ def _format_impact_text(data: dict[str, Any]) -> str:
     for test_path in data["affected_tests"]:
         pat = Path(test_path).name
         lines.append(f"{test_path}:1  test (-p {pat})")
+    if data.get("possible_tests"):
+        lines.append("# possibly related tests (basename match only, not required):")
+        for test_path in data["possible_tests"]:
+            lines.append(f"  {test_path}:1  possible test")
     if data.get("suggested_commands"):
         lines.append("# suggested unittest commands:")
         for cmd in data["suggested_commands"]:

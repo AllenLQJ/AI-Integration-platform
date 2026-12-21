@@ -6,6 +6,7 @@ import ast
 import contextlib
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -272,32 +273,156 @@ class CodemapTests(unittest.TestCase):
         self.assertEqual(data2["affected_tests"], ["tests/test_sub.py"])
 
     def test_impact_dynamic_loading_and_subprocess_fallback(self) -> None:
-        _write(self.root / "scripts" / "batch.py", "def run_batch():\n    return 42\n")
+        _write(self.root / "scripts" / "sample_batch.py", "def run_batch():\n    return 42\n")
         _write(
-            self.root / "tests" / "test_batch_script.py",
+            self.root / "tests" / "test_sample_batch.py",
             (
                 "import importlib.util\n"
                 "import subprocess\n"
                 "from pathlib import Path\n\n"
+                "SCRIPT = Path(__file__).resolve().parents[1] / 'scripts' / 'sample_batch.py'\n\n"
                 "def test_dynamic():\n"
-                "    p = Path(__file__).resolve().parents[1] / 'scripts' / 'batch.py'\n"
-                "    spec = importlib.util.spec_from_file_location('batch', p)\n"
+                "    spec = importlib.util.spec_from_file_location('sample_batch', SCRIPT)\n"
                 "    assert spec is not None\n"
-                "    _ = ['python', 'scripts/batch.py']\n"
+                "    _ = ['python', 'scripts/sample_batch.py']\n"
             ),
         )
-        rc, out, _ = _run_cli(self.root, "impact", "scripts/batch.py", "--json")
+        rc, out, _ = _run_cli(self.root, "impact", "scripts/sample_batch.py", "--json")
         self.assertEqual(rc, 0)
         data = json.loads(out)
-        self.assertIn("tests/test_batch_script.py", data["affected_tests"])
-        self.assertIn("tests/test_batch_script.py", data["fallback_matched_tests"])
+        self.assertIn("tests/test_sample_batch.py", data["affected_tests"])
+        self.assertFalse(data["conservative_reasons"])
         self.assertIn("limitations", data)
         self.assertTrue(data["limitations"])
 
-        rc2, text_out, _ = _run_cli(self.root, "impact", "scripts/batch.py")
+        rc2, text_out, _ = _run_cli(self.root, "impact", "scripts/sample_batch.py")
         self.assertEqual(rc2, 0)
         self.assertIn("# Note:", text_out)
-        self.assertIn("test_batch_script.py", text_out)
+        self.assertIn("test_sample_batch.py", text_out)
+
+    def test_impact_package_init_selects_dynamic_string_import(self) -> None:
+        _write(
+            self.root / "tests" / "test_pkg_dist.py",
+            (
+                "import subprocess, sys\n\n"
+                "SMOKE = '''\n"
+                "import mypkg\n"
+                "print(mypkg.PKG_VERSION)\n"
+                "'''\n\n"
+                "def test_dist():\n"
+                "    assert 'mypkg' in SMOKE\n"
+            ),
+        )
+        _write(
+            self.root / "tests" / "test_pkg_importlib.py",
+            (
+                "import importlib\n\n"
+                "def test_import_pkg():\n"
+                "    mod = importlib.import_module('mypkg')\n"
+                "    assert mod is not None\n"
+            ),
+        )
+        rc, out, _ = _run_cli(self.root, "impact", "src/mypkg/__init__.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("tests/test_pkg_dist.py", data["affected_tests"])
+        self.assertIn("tests/test_pkg_importlib.py", data["affected_tests"])
+        self.assertIn("tests/test_pkg_dist.py", data["fallback_matched_tests"])
+
+    def test_impact_subprocess_dash_m_and_script_transitive_closure(self) -> None:
+        _write(
+            self.root / "src" / "mypkg" / "__main__.py",
+            "from .api import execute\n\nif __name__ == '__main__':\n    execute()\n",
+        )
+        _write(
+            self.root / "tests" / "test_cli_pkg_m.py",
+            (
+                "import subprocess, sys\n\n"
+                "def test_cli_pkg():\n"
+                "    cmd = [sys.executable, '-m', 'mypkg', 'status']\n"
+                "    assert cmd[1] == '-m'\n"
+            ),
+        )
+        _write(
+            self.root / "tests" / "test_cli_submod_m.py",
+            (
+                "import subprocess, sys\n\n"
+                "def test_cli_submod():\n"
+                "    cmd = [sys.executable, '-m', 'mypkg.api']\n"
+                "    assert cmd[2] == 'mypkg.api'\n"
+            ),
+        )
+        _write(
+            self.root / "tests" / "test_cli_script.py",
+            (
+                "import subprocess, sys\n\n"
+                "def test_cli_script():\n"
+                "    cmd = [sys.executable, 'scripts/run_tool.py']\n"
+                "    assert cmd[1].endswith('.py')\n"
+            ),
+        )
+        # core.py -> api.py -> __main__.py (and scripts/run_tool.py)
+        rc, out, _ = _run_cli(self.root, "impact", "src/mypkg/core.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertIn("tests/test_cli_pkg_m.py", data["affected_tests"])
+        self.assertIn("tests/test_cli_submod_m.py", data["affected_tests"])
+        self.assertIn("tests/test_cli_script.py", data["affected_tests"])
+
+    def test_impact_non_literal_importlib_and_exec_conservative(self) -> None:
+        _write(self.root / "src" / "mypkg" / "isolated.py", "VALUE = 1\n")
+        _write(
+            self.root / "tests" / "test_dyn_importlib.py",
+            (
+                "import importlib\n\n"
+                "def load(name):\n"
+                "    return importlib.import_module(name)\n"
+            ),
+        )
+        _write(
+            self.root / "tests" / "test_dyn_exec.py",
+            (
+                "def run_code(src):\n"
+                "    exec(src)\n"
+            ),
+        )
+        rc, out, _ = _run_cli(self.root, "impact", "src/mypkg/isolated.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertFalse(data["recommend_full_suite"])
+        self.assertIn("tests/test_dyn_importlib.py", data["affected_tests"])
+        self.assertIn("tests/test_dyn_exec.py", data["affected_tests"])
+        # Normal unrelated tests should not be forced in
+        self.assertNotIn("tests/test_core.py", data["affected_tests"])
+        self.assertNotIn("tests/test_api.py", data["affected_tests"])
+        # Conservative reasons must be recorded in both conservative_reasons and limitations
+        reasons_joined = "\n".join(data["conservative_reasons"])
+        self.assertIn("test_dyn_importlib.py", reasons_joined)
+        self.assertIn("test_dyn_exec.py", reasons_joined)
+        self.assertIn("test_dyn_importlib.py", data["limitations"])
+        self.assertIn("test_dyn_exec.py", data["limitations"])
+
+    def test_impact_basename_only_downgraded_to_possible_tests(self) -> None:
+        _write(self.root / "scripts" / "demo_job.py", "def run():\n    return 1\n")
+        _write(
+            self.root / "tests" / "test_demo_exact.py",
+            "DOC = 'exercises scripts/demo_job.py'\n",
+        )
+        _write(
+            self.root / "tests" / "test_demo_basename_only.py",
+            "MOCK = 'tmp/demo_job.py'\n",
+        )
+        rc, out, _ = _run_cli(self.root, "impact", "scripts/demo_job.py", "--json")
+        self.assertEqual(rc, 0)
+        data = json.loads(out)
+        self.assertEqual(data["affected_tests"], ["tests/test_demo_exact.py"])
+        self.assertEqual(data["possible_tests"], ["tests/test_demo_basename_only.py"])
+        self.assertFalse(any("test_demo_basename_only.py" in c for c in data["suggested_commands"]))
+
+        rc2, text_out, _ = _run_cli(self.root, "impact", "scripts/demo_job.py")
+        self.assertEqual(rc2, 0)
+        self.assertIn("possibly related tests", text_out)
+        self.assertIn("tests/test_demo_basename_only.py", text_out)
 
     def test_impact_deleted_and_syntax_error_fallback(self) -> None:
         # Deleted / missing file
@@ -310,6 +435,8 @@ class CodemapTests(unittest.TestCase):
         self.assertEqual(data["affected_tests"], ["tests/test_api.py", "tests/test_core.py"])
         self.assertEqual(len(data["suggested_commands"]), 1)
         self.assertIn("discover -s tests", data["suggested_commands"][0])
+        self.assertIn(f"PYTHONPATH={shlex.quote(str((self.root / 'src').resolve()))}", data["suggested_commands"][0])
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1", data["suggested_commands"][0])
 
         # Syntax error file
         _write(self.root / "src" / "mypkg" / "broken.py", "def bad(:\n    pass\n")
@@ -355,12 +482,15 @@ class CodemapTests(unittest.TestCase):
         data = json.loads(out)
         cmds = data["suggested_commands"]
         self.assertEqual(len(cmds), 2)
-        env = {"PYTHONPATH": str(self.root / "src")}
+        expected_src = str((self.root / "src").resolve())
+        clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
         for cmd in cmds:
+            self.assertIn(f"PYTHONPATH={shlex.quote(expected_src)}", cmd)
+            self.assertIn("PYTHONDONTWRITEBYTECODE=1", cmd)
             proc = subprocess.run(
                 shlex.split(cmd),
                 cwd=self.root,
-                env=env,
+                env=clean_env,
                 capture_output=True,
                 text=True,
                 check=False,
