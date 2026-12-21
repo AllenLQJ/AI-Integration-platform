@@ -461,20 +461,91 @@ class TestBatchCandidate(unittest.TestCase):
         wt_list = _git(self.repo, "worktree", "list", "--porcelain").stdout
         self.assertNotIn(str(checkout.resolve()), wt_list)
 
-    def test_remove_worktree_prunes_when_dir_deleted_externally(self) -> None:
-        batch = _load_batch_module()
-        wt = self.root / "externally-deleted-wt"
-        os.mkdir(wt)
-        _git(self.repo, "worktree", "add", "--detach", "--", str(wt), self.base)
-        shutil.rmtree(wt)
-        # Still registered in git worktree list before cleanup
-        wt_list_before = _git(self.repo, "worktree", "list", "--porcelain").stdout
-        self.assertIn(str(wt.resolve()), wt_list_before)
+    def test_candidate_rejects_existing_registration_at_resolved_path(self) -> None:
+        tid = _task_id(16)
+        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        checkout = self.root / "existing worktree"
+        _git(self.repo, "worktree", "add", "--detach", str(checkout), self.base)
+        shutil.rmtree(checkout)
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        before = _git(self.repo, "worktree", "list", "--porcelain", "-z").stdout
 
-        ok, err = batch._remove_worktree(self.repo, wt)
-        self.assertTrue(ok, err)
-        wt_list_after = _git(self.repo, "worktree", "list", "--porcelain").stdout
-        self.assertNotIn(str(wt.resolve()), wt_list_after)
+        proc = _run_batch(
+            self.repo, "candidate", "--task", tid, "--base", self.base,
+            "--allow", "src/app.py", "--checkout", str(alias / checkout.name),
+            "--hub-data", str(self.hub_data),
+        )
+
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL checkout-unregistered", proc.stdout)
+        self.assertTrue(proc.stdout.splitlines()[-1].endswith("cleanup=none"))
+        self.assertFalse(checkout.exists())
+        self.assertEqual(_git(self.repo, "worktree", "list", "--porcelain", "-z").stdout, before)
+
+    def test_remove_worktree_only_removes_its_own_missing_registration(self) -> None:
+        batch = _load_batch_module()
+        unrelated = self.root / "unrelated"
+        _git(self.repo, "worktree", "add", "--detach", str(unrelated), self.base)
+        shutil.rmtree(unrelated)
+        for name in ("with space", 'with "quote"', "with\nnewline", "中文"):
+            with self.subTest(name=name):
+                wt = self.root / name
+                _git(self.repo, "worktree", "add", "--detach", str(wt), self.base)
+                self.assertEqual(batch._worktree_is_registered(self.repo, wt), (True, ""))
+                shutil.rmtree(wt)
+                self.assertEqual(batch._worktree_is_registered(self.repo, wt), (True, ""))
+                ok, err = batch._remove_worktree(self.repo, wt)
+                self.assertTrue(ok, err)
+                self.assertEqual(batch._worktree_is_registered(self.repo, wt), (False, ""))
+                self.assertEqual(batch._worktree_is_registered(self.repo, unrelated), (True, ""))
+
+    def test_candidate_cleanup_exception_reports_result(self) -> None:
+        tid = _task_id(17)
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        checkout = self.root / "checkout"
+        batch = _load_batch_module()
+        real_resolve = batch._resolve_commit
+
+        def fake_resolve(ref, *, cwd):
+            if ref == "HEAD" and cwd == checkout:
+                return None
+            return real_resolve(ref, cwd=cwd)
+
+        old_cwd = Path.cwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.repo)
+            with (
+                mock.patch.object(batch, "_resolve_commit", side_effect=fake_resolve),
+                mock.patch.object(batch, "_remove_worktree", side_effect=RuntimeError("cleanup boom")),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = batch.main([
+                    "candidate", "--task", tid, "--base", self.base,
+                    "--allow", "src/app.py", "--checkout", str(checkout),
+                    "--hub-data", str(self.hub_data),
+                ])
+        finally:
+            os.chdir(old_cwd)
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn("WARN cleanup: cleanup boom", buf.getvalue())
+        self.assertEqual(buf.getvalue().splitlines()[-1],
+                         f"RESULT candidate C={cand} checkout={checkout} cleanup=failed")
+
+    def test_candidate_path_resolution_exception_reports_result(self) -> None:
+        checkout = self.root / "loop"
+        checkout.symlink_to(checkout)
+        proc = _run_batch(
+            self.repo, "candidate", "--task", _task_id(18), "--base", self.base,
+            "--allow", "src/app.py", "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL unexpected:", proc.stdout)
+        self.assertTrue(proc.stdout.splitlines()[-1].startswith("RESULT candidate "))
+        self.assertTrue(proc.stdout.splitlines()[-1].endswith("cleanup=none"))
 
 
 class TestBatchLand(unittest.TestCase):
@@ -904,6 +975,36 @@ class TestBatchLand(unittest.TestCase):
         self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=yes cleanup=failed")
         stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
         self.assertEqual(stage_head, cand)
+
+    def test_land_cleanup_exception_reports_applied_result(self) -> None:
+        cand = self._make_candidate_from(self.base, "hub/cleanup-exception", {"src/app.py": "VALUE = 7\n"}, "edit")
+        batch = _load_batch_module()
+        real_remove = batch._remove_worktree
+
+        def remove_then_raise(*args):
+            real_remove(*args)
+            raise RuntimeError("cleanup boom")
+
+        old_cwd = Path.cwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.repo)
+            with (
+                mock.patch.object(batch, "_remove_worktree", side_effect=remove_then_raise),
+                contextlib.redirect_stdout(buf),
+            ):
+                rc = batch.main([
+                    "land", "--stage", self.stage, "--commit", cand,
+                    "--base", self.base, "--allow", "src/app.py", "--apply",
+                ])
+        finally:
+            os.chdir(old_cwd)
+
+        self.assertNotEqual(rc, 0)
+        self.assertIn("WARN cleanup: cleanup boom", buf.getvalue())
+        self.assertEqual(buf.getvalue().splitlines()[-1],
+                         f"RESULT land B={self.base} C'={cand} applied=yes cleanup=failed")
+        self.assertEqual(_git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip(), cand)
 
     def test_land_unexpected_exception_still_cleans_up_and_prints_result(self) -> None:
         cand = self._make_candidate_from(self.base, "hub/exc", {"src/app.py": "VALUE = 6\n"}, "edit")

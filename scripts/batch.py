@@ -172,14 +172,14 @@ def _print_check(ok: bool, name: str, detail: str = "") -> bool:
 
 
 def _worktree_is_registered(repo_root: Path, worktree: Path) -> tuple[bool | None, str]:
-    proc = _git_text(["worktree", "list", "--porcelain"], cwd=repo_root)
+    proc = _run_git(["worktree", "list", "--porcelain", "-z"], cwd=repo_root)
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        detail = os.fsdecode(proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
         return None, f"worktree list failed ({detail})"
     target = worktree.resolve()
-    for line in proc.stdout.splitlines():
-        if line.startswith("worktree "):
-            listed = Path(line[len("worktree "):]).resolve()
+    for field in proc.stdout.split(b"\x00"):
+        if field.startswith(b"worktree "):
+            listed = Path(os.fsdecode(field[len(b"worktree "):])).resolve()
             if listed == target:
                 return True, ""
     return False, ""
@@ -191,16 +191,11 @@ def _remove_worktree(repo_root: Path, worktree: Path, tmpdir: Path | None = None
     if reg is None:
         errors.append(reg_err)
     elif reg:
-        if worktree.exists():
-            proc = _git_text(["worktree", "remove", "--force", "--", str(worktree)], cwd=repo_root)
-            if proc.returncode != 0:
-                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-                errors.append(f"worktree remove failed ({detail})")
-        else:
-            proc = _git_text(["worktree", "prune"], cwd=repo_root)
-            if proc.returncode != 0:
-                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
-                errors.append(f"worktree prune failed ({detail})")
+        # Remove only this registration, even if its directory has disappeared.
+        proc = _git_text(["worktree", "remove", "--force", "--", str(worktree)], cwd=repo_root)
+        if proc.returncode != 0:
+            detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+            errors.append(f"worktree remove failed ({detail})")
 
     target_dir = tmpdir if tmpdir is not None else worktree
     if target_dir.exists():
@@ -209,21 +204,21 @@ def _remove_worktree(repo_root: Path, worktree: Path, tmpdir: Path | None = None
         except OSError as exc:
             errors.append(f"rmtree failed ({exc})")
 
-    # Verify worktree is no longer registered; prune if dir is gone but registration remains
+    # Verify worktree is no longer registered; retry targeted removal if its directory is gone.
     reg_after, reg_after_err = _worktree_is_registered(repo_root, worktree)
     if reg_after is None:
         errors.append(reg_after_err)
     elif reg_after:
         if not worktree.exists():
-            prune_proc = _git_text(["worktree", "prune"], cwd=repo_root)
-            if prune_proc.returncode != 0:
-                detail = prune_proc.stderr.strip() or prune_proc.stdout.strip() or f"exit {prune_proc.returncode}"
-                errors.append(f"worktree prune failed ({detail})")
+            remove_proc = _git_text(["worktree", "remove", "--force", "--", str(worktree)], cwd=repo_root)
+            if remove_proc.returncode != 0:
+                detail = remove_proc.stderr.strip() or remove_proc.stdout.strip() or f"exit {remove_proc.returncode}"
+                errors.append(f"worktree remove failed ({detail})")
             reg_after, reg_after_err = _worktree_is_registered(repo_root, worktree)
             if reg_after is None:
                 errors.append(reg_after_err)
             elif reg_after:
-                errors.append(f"worktree still registered after prune: {worktree}")
+                errors.append(f"worktree still registered after remove: {worktree}")
         else:
             errors.append(f"worktree still registered: {worktree}")
 
@@ -256,8 +251,7 @@ def _validate_stage_name(stage: str) -> tuple[bool, str]:
 
 
 def cmd_candidate(args: argparse.Namespace) -> int:
-    repo_root = Path.cwd()
-    checkout_path = Path(args.checkout).expanduser().resolve()
+    checkout_path = None
     cand_sha = "none"
     created_checkout = False
     keep_checkout = False
@@ -265,6 +259,8 @@ def cmd_candidate(args: argparse.Namespace) -> int:
     exit_code = 1
 
     try:
+        repo_root = Path.cwd()
+        checkout_path = Path(args.checkout).expanduser().resolve()
         if not _validate_task_id(args.task):
             print(f"FAIL resolve task_id: invalid task id {args.task!r} (expected 32 lowercase hex chars)", file=sys.stderr)
             return 1
@@ -336,6 +332,11 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         if not all_ok:
             return 1
 
+        registered, reg_err = _worktree_is_registered(repo_root, checkout_path)
+        if registered is not False:
+            _print_check(False, "checkout-unregistered", reg_err or f"{checkout_path} already registered")
+            return 1
+
         # Exclusively create checkout directory; fail without cleanup if it already exists
         try:
             checkout_path.parent.mkdir(parents=True, exist_ok=True)
@@ -367,7 +368,10 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         exit_code = 1
     finally:
         if created_checkout and not keep_checkout:
-            c_ok, c_err = _remove_worktree(repo_root, checkout_path)
+            try:
+                c_ok, c_err = _remove_worktree(repo_root, checkout_path)
+            except Exception as exc:
+                c_ok, c_err = False, str(exc)
             if c_ok:
                 cleanup_state = "ok"
             else:
@@ -376,12 +380,14 @@ def cmd_candidate(args: argparse.Namespace) -> int:
                 print(f"WARN cleanup: {c_err}")
         else:
             cleanup_state = "none"
-        print(f"RESULT candidate C={cand_sha} checkout={checkout_path} cleanup={cleanup_state}")
+        checkout_display = str(checkout_path)
+        if len(checkout_display.splitlines()) != 1 or not checkout_display.isprintable():
+            checkout_display = repr(checkout_display)
+        print(f"RESULT candidate C={cand_sha} checkout={checkout_display} cleanup={cleanup_state}")
     return exit_code
 
 
 def cmd_land(args: argparse.Namespace) -> int:
-    repo_root = Path.cwd()
     stage_ref = ""
     stage_sha = "none"
     c_prime = "none"
@@ -389,11 +395,13 @@ def cmd_land(args: argparse.Namespace) -> int:
     tmpdir: Path | None = None
     worktree: Path | None = None
     created_worktree_dir = False
-    keep_worktree = bool(args.keep)
+    keep_worktree = False
     cleanup_state = "none"
     exit_code = 1
 
     try:
+        repo_root = Path.cwd()
+        keep_worktree = bool(args.keep)
         stage_ok, stage_info = _validate_stage_name(args.stage)
         if not stage_ok:
             print(f"FAIL stage: {stage_info}", file=sys.stderr)
@@ -420,8 +428,14 @@ def cmd_land(args: argparse.Namespace) -> int:
             print(f"FAIL resolve --base: expected full commit SHA, got {args.base!r}", file=sys.stderr)
             return 1
 
-        tmpdir = Path(tempfile.mkdtemp(prefix="batch-land-")).resolve()
+        tmpdir = Path(tempfile.mkdtemp(prefix="batch-land-"))
+        tmpdir = tmpdir.resolve()
         worktree = (tmpdir / "tree").resolve()
+        registered, reg_err = _worktree_is_registered(repo_root, worktree)
+        if registered is not False:
+            _print_check(False, "checkout-unregistered", reg_err or f"{worktree} already registered")
+            keep_worktree = False
+            return 1
         try:
             os.mkdir(worktree)
             created_worktree_dir = True
@@ -578,27 +592,27 @@ def cmd_land(args: argparse.Namespace) -> int:
         print(f"FAIL unexpected: {exc}")
         exit_code = 1
     finally:
-        if tmpdir is not None:
-            if keep_worktree and worktree is not None and worktree.exists():
-                print(f"KEPT worktree={worktree}")
-                cleanup_state = "none"
-            else:
-                if created_worktree_dir and worktree is not None:
-                    c_ok, c_err = _remove_worktree(repo_root, worktree, tmpdir)
+        try:
+            if tmpdir is not None:
+                if keep_worktree and created_worktree_dir and worktree is not None and worktree.exists():
+                    print(f"KEPT worktree={worktree}")
                 else:
-                    try:
+                    if created_worktree_dir and worktree is not None:
+                        c_ok, c_err = _remove_worktree(repo_root, worktree, tmpdir)
+                    else:
                         if tmpdir.exists():
                             shutil.rmtree(tmpdir)
                         c_ok, c_err = True, ""
-                    except OSError as exc:
-                        c_ok, c_err = False, f"rmtree failed ({exc})"
-                if c_ok:
-                    cleanup_state = "ok"
-                else:
-                    cleanup_state = "failed"
-                    exit_code = 1
-                    applied_note = f" (已合入 {stage_ref} -> {c_prime})" if applied else ""
-                    print(f"WARN cleanup: {c_err}{applied_note}")
+                    cleanup_state = "ok" if c_ok else "failed"
+                    if not c_ok:
+                        exit_code = 1
+                        applied_note = f" (已合入 {stage_ref} -> {c_prime})" if applied else ""
+                        print(f"WARN cleanup: {c_err}{applied_note}")
+        except Exception as exc:
+            cleanup_state = "failed"
+            exit_code = 1
+            applied_note = f" (已合入 {stage_ref} -> {c_prime})" if applied else ""
+            print(f"WARN cleanup: {exc}{applied_note}")
         print(f"RESULT land B={stage_sha} C'={c_prime} applied={'yes' if applied else 'no'} cleanup={cleanup_state}")
     return exit_code
 
