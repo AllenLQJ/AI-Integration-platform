@@ -128,14 +128,14 @@ class TestBatchCandidate(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={checkout.resolve()}")
+        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={checkout.resolve()} cleanup=none")
         self.assertTrue(checkout.is_dir())
         actual_head = _git(checkout, "rev-parse", "HEAD").stdout.strip()
         self.assertEqual(actual_head, cand)
 
     def test_candidate_disallowed_path_fails_without_checkout(self) -> None:
         tid = _task_id(2)
-        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n", "README.md": "sneaky\n"})
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n", "README.md": "sneaky\n"})
         checkout = self.root / "checkouts" / tid
         proc = _run_batch(
             self.repo,
@@ -148,6 +148,8 @@ class TestBatchCandidate(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("FAIL allowlist", proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={checkout.resolve()} cleanup=none")
         self.assertFalse(checkout.exists())
 
     def test_candidate_empty_diff_fails(self) -> None:
@@ -248,7 +250,6 @@ class TestBatchCandidate(unittest.TestCase):
         hub_wt = self.hub_data / "worktrees" / tid
         hub_wt.parent.mkdir(parents=True, exist_ok=True)
         _git(self.repo, "worktree", "add", "--detach", str(hub_wt), cand)
-        # Hide untracked files in repo config; batch.py must still detect them
         _git(self.repo, "config", "status.showUntrackedFiles", "no")
         (hub_wt / "untracked.txt").write_text("dirty\n", encoding="utf-8")
 
@@ -268,9 +269,11 @@ class TestBatchCandidate(unittest.TestCase):
 
     def test_candidate_fails_if_checkout_exists(self) -> None:
         tid = _task_id(9)
-        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
         checkout = self.root / "checkouts" / tid
         checkout.mkdir(parents=True)
+        sentinel = checkout / "keep.txt"
+        sentinel.write_text("precious\n", encoding="utf-8")
         proc = _run_batch(
             self.repo,
             "candidate",
@@ -282,8 +285,50 @@ class TestBatchCandidate(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("FAIL checkout-absent", proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={checkout.resolve()} cleanup=none")
+        self.assertTrue(sentinel.exists())
 
-    def test_candidate_rejects_invalid_task_id(self) -> None:
+    def test_candidate_raced_mkdir_fails_without_deleting_existing_dir(self) -> None:
+        tid = _task_id(13)
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        checkout = self.root / "checkouts" / tid
+        batch = _load_batch_module()
+        real_mkdir = os.mkdir
+
+        def racing_mkdir(path, *args, **kwargs):
+            # Simulate another process creating checkout + a file right before our os.mkdir
+            if Path(path).resolve() == checkout.resolve():
+                real_mkdir(path)
+                (Path(path) / "keep_me.txt").write_text("do not delete\n", encoding="utf-8")
+                raise FileExistsError(f"File exists: {path}")
+            return real_mkdir(path, *args, **kwargs)
+
+        old_cwd = Path.cwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.repo)
+            with mock.patch.object(batch.os, "mkdir", side_effect=racing_mkdir):
+                with contextlib.redirect_stdout(buf):
+                    rc = batch.main([
+                        "candidate",
+                        "--task", tid,
+                        "--base", self.base,
+                        "--allow", "src/app.py",
+                        "--checkout", str(checkout),
+                        "--hub-data", str(self.hub_data),
+                    ])
+        finally:
+            os.chdir(old_cwd)
+
+        out = buf.getvalue()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL checkout-mkdir", out)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={checkout.resolve()} cleanup=none")
+        self.assertTrue((checkout / "keep_me.txt").exists())
+
+    def test_candidate_rejects_invalid_task_id_and_prints_result(self) -> None:
         checkout = self.root / "checkouts" / "bad"
         for bad_id in ("t1", "A" * 32, "0" * 31, "0" * 33, "../" + "0" * 29):
             proc = _run_batch(
@@ -296,7 +341,45 @@ class TestBatchCandidate(unittest.TestCase):
                 "--hub-data", str(self.hub_data),
             )
             self.assertNotEqual(proc.returncode, 0, bad_id)
+            lines = [line for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(lines[-1], f"RESULT candidate C=none checkout={checkout.resolve()} cleanup=none")
             self.assertFalse(checkout.exists())
+
+    def test_candidate_rejects_short_sha_ref_and_tag_shadowing(self) -> None:
+        tid = _task_id(14)
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        checkout = self.root / "checkouts" / tid
+
+        # Short SHA and ref name rejected for --base
+        for bad_base in (self.base[:12], "main", "HEAD"):
+            proc = _run_batch(
+                self.repo,
+                "candidate",
+                "--task", tid,
+                "--base", bad_base,
+                "--allow", "src/app.py",
+                "--checkout", str(checkout),
+                "--hub-data", str(self.hub_data),
+            )
+            self.assertNotEqual(proc.returncode, 0, bad_base)
+            self.assertIn("expected full commit SHA", proc.stderr)
+            self.assertFalse(checkout.exists())
+
+        # Tag named hub/<tid_tag> without matching refs/heads/hub/<tid_tag> must be rejected
+        tid_tag = _task_id(15)
+        _git(self.repo, "tag", f"hub/{tid_tag}", cand)
+        proc_tag = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid_tag,
+            "--base", self.base,
+            "--allow", "src/app.py",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertNotEqual(proc_tag.returncode, 0)
+        self.assertIn("FAIL resolve task branch", proc_tag.stderr)
+        self.assertFalse(checkout.exists())
 
     def test_candidate_rename_requires_both_old_and_new_paths_allowed(self) -> None:
         tid = _task_id(10)
@@ -337,12 +420,12 @@ class TestBatchCandidate(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={expected_abs}")
+        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={expected_abs} cleanup=none")
         self.assertTrue(expected_abs.is_dir())
 
     def test_candidate_rolls_back_worktree_on_head_mismatch(self) -> None:
         tid = _task_id(12)
-        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
         checkout = self.root / "checkouts" / tid
         batch = _load_batch_module()
         real_resolve = batch._resolve_commit
@@ -369,11 +452,29 @@ class TestBatchCandidate(unittest.TestCase):
         finally:
             os.chdir(old_cwd)
 
+        out = buf.getvalue()
         self.assertNotEqual(rc, 0)
-        self.assertIn("FAIL checkout-head", buf.getvalue())
+        self.assertIn("FAIL checkout-head", out)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], f"RESULT candidate C={cand} checkout={checkout.resolve()} cleanup=ok")
         self.assertFalse(checkout.exists())
         wt_list = _git(self.repo, "worktree", "list", "--porcelain").stdout
         self.assertNotIn(str(checkout.resolve()), wt_list)
+
+    def test_remove_worktree_prunes_when_dir_deleted_externally(self) -> None:
+        batch = _load_batch_module()
+        wt = self.root / "externally-deleted-wt"
+        os.mkdir(wt)
+        _git(self.repo, "worktree", "add", "--detach", "--", str(wt), self.base)
+        shutil.rmtree(wt)
+        # Still registered in git worktree list before cleanup
+        wt_list_before = _git(self.repo, "worktree", "list", "--porcelain").stdout
+        self.assertIn(str(wt.resolve()), wt_list_before)
+
+        ok, err = batch._remove_worktree(self.repo, wt)
+        self.assertTrue(ok, err)
+        wt_list_after = _git(self.repo, "worktree", "list", "--porcelain").stdout
+        self.assertNotIn(str(wt.resolve()), wt_list_after)
 
 
 class TestBatchLand(unittest.TestCase):
@@ -428,7 +529,7 @@ class TestBatchLand(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no")
+        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no cleanup=ok")
         self.assertIn("Ran 1 test", proc.stdout)
         stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
         self.assertEqual(stage_head, self.base)
@@ -467,7 +568,7 @@ class TestBatchLand(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
         self.assertTrue(lines[-1].startswith(f"RESULT land B={stage_b} C'="), lines[-1])
-        self.assertTrue(lines[-1].endswith(" applied=yes"), lines[-1])
+        self.assertTrue(lines[-1].endswith(" applied=yes cleanup=ok"), lines[-1])
 
         c_prime = lines[-1].split("C'=")[1].split()[0]
         self.assertNotEqual(c_prime, cand)
@@ -486,7 +587,7 @@ class TestBatchLand(unittest.TestCase):
             "candidate edit",
         )
         _git(self.repo, "checkout", self.stage)
-        _commit_file(self.repo, "src/app.py", "VALUE = 200\n", "conflicting stage edit")
+        stage_b = _commit_file(self.repo, "src/app.py", "VALUE = 200\n", "conflicting stage edit")
         _git(self.repo, "checkout", "main")
 
         custom_tmp = self.root / "isolated-tmp"
@@ -502,6 +603,8 @@ class TestBatchLand(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("FAIL cherry-pick", proc.stdout)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], f"RESULT land B={stage_b} C'=none applied=no cleanup=ok")
         self.assertEqual(list(custom_tmp.iterdir()), [])
 
     def test_land_apply_detects_stage_drift(self) -> None:
@@ -537,7 +640,7 @@ class TestBatchLand(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("版本漂移", proc.stdout)
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no")
+        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no cleanup=ok")
         stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
         self.assertEqual(stage_head, other)
 
@@ -569,13 +672,31 @@ class TestBatchLand(unittest.TestCase):
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("FAIL status-after-tests", proc.stdout)
         lines = [line for line in proc.stdout.splitlines() if line.strip()]
-        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no")
+        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no cleanup=ok")
         stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
         self.assertEqual(stage_head, self.base)
 
     def test_land_rejects_invalid_and_forbidden_stage_names(self) -> None:
         cand = self._make_candidate_from(self.base, "hub/sval", {"src/app.py": "VALUE = 2\n"}, "edit")
-        for bad_stage in ("main", "master", "-bad", "/bad", "stage/a..b", "stage/bad name"):
+        bad_stages = (
+            "main",
+            "MAIN",
+            "master",
+            "MASTER",
+            "STAGE/trial-4",
+            "-bad",
+            "/bad",
+            "stage/",
+            "stage/a/",
+            "stage/a//b",
+            "stage/../main",
+            "stage/.hidden",
+            "stage/foo.lock",
+            "stage/a/b.lock/c",
+            "stage/a..b",
+            "stage/bad name",
+        )
+        for bad_stage in bad_stages:
             proc = _run_batch(
                 self.repo,
                 "land",
@@ -586,7 +707,9 @@ class TestBatchLand(unittest.TestCase):
                 "--apply",
             )
             self.assertNotEqual(proc.returncode, 0, bad_stage)
-            self.assertIn("FAIL stage:", proc.stderr)
+            self.assertIn("FAIL stage:", proc.stderr, bad_stage)
+            lines = [line for line in proc.stdout.splitlines() if line.strip()]
+            self.assertEqual(lines[-1], "RESULT land B=none C'=none applied=no cleanup=none", bad_stage)
 
     def test_land_rejects_symbolic_stage_ref(self) -> None:
         cand = self._make_candidate_from(self.base, "hub/sym", {"src/app.py": "VALUE = 2\n"}, "edit")
@@ -602,8 +725,48 @@ class TestBatchLand(unittest.TestCase):
         )
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("symbolic ref", proc.stderr)
+        lines = [line for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], "RESULT land B=none C'=none applied=no cleanup=none")
         main_head = _git(self.repo, "rev-parse", "refs/heads/main").stdout.strip()
         self.assertEqual(main_head, self.base)
+
+    def test_land_rejects_tag_shadowing_and_non_full_sha(self) -> None:
+        cand = self._make_candidate_from(self.base, "hub/tagtest", {"src/app.py": "VALUE = 2\n"}, "edit")
+        # Tag named stage/onlytag without branch refs/heads/stage/onlytag
+        _git(self.repo, "tag", "stage/onlytag", self.base)
+        proc_tag = _run_batch(
+            self.repo,
+            "land",
+            "--stage", "stage/onlytag",
+            "--commit", cand,
+            "--base", self.base,
+            "--allow", "src/app.py",
+        )
+        self.assertNotEqual(proc_tag.returncode, 0)
+        self.assertIn("FAIL resolve --stage", proc_tag.stderr)
+
+        # Short SHA / ref name rejected for --commit and --base
+        proc_short = _run_batch(
+            self.repo,
+            "land",
+            "--stage", self.stage,
+            "--commit", cand[:12],
+            "--base", self.base,
+            "--allow", "src/app.py",
+        )
+        self.assertNotEqual(proc_short.returncode, 0)
+        self.assertIn("expected full commit SHA", proc_short.stderr)
+
+        proc_ref = _run_batch(
+            self.repo,
+            "land",
+            "--stage", self.stage,
+            "--commit", cand,
+            "--base", "main",
+            "--allow", "src/app.py",
+        )
+        self.assertNotEqual(proc_ref.returncode, 0)
+        self.assertIn("expected full commit SHA", proc_ref.stderr)
 
     def test_land_fails_when_test_moves_head(self) -> None:
         cand = self._make_candidate_from(
@@ -652,8 +815,35 @@ class TestBatchLand(unittest.TestCase):
         stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
         self.assertEqual(stage_head, self.base)
 
+    def test_land_fails_when_stdout_fakes_ran_tests_with_zero_real_tests(self) -> None:
+        cand = self._make_candidate_from(
+            self.base,
+            "hub/fakestdout",
+            {
+                "tests/test_fake_stdout.py": (
+                    "print('Ran 1 test in 0.001s')\n"
+                    "print('OK')\n"
+                ),
+            },
+            "add fake stdout test module",
+        )
+        proc = _run_batch(
+            self.repo,
+            "land",
+            "--stage", self.stage,
+            "--commit", cand,
+            "--base", self.base,
+            "--allow", "tests/test_fake_stdout.py",
+            "--test", "test_fake_stdout.py",
+            "--apply",
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL test:", proc.stdout)
+        self.assertIn("Ran 0 tests", proc.stdout)
+        stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
+        self.assertEqual(stage_head, self.base)
+
     def test_land_rejects_patch_id_mismatch(self) -> None:
-        # Advance stage first, then base candidate on stage_b while passing older orig_base
         _git(self.repo, "checkout", self.stage)
         stage_b = _commit_file(self.repo, "README.md", "stage change\n", "stage advance")
         _git(self.repo, "checkout", "main")
@@ -714,6 +904,31 @@ class TestBatchLand(unittest.TestCase):
         self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=yes cleanup=failed")
         stage_head = _git(self.repo, "rev-parse", f"refs/heads/{self.stage}").stdout.strip()
         self.assertEqual(stage_head, cand)
+
+    def test_land_unexpected_exception_still_cleans_up_and_prints_result(self) -> None:
+        cand = self._make_candidate_from(self.base, "hub/exc", {"src/app.py": "VALUE = 6\n"}, "edit")
+        batch = _load_batch_module()
+        old_cwd = Path.cwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.repo)
+            with mock.patch.object(batch, "_patch_id", side_effect=RuntimeError("boom")):
+                with contextlib.redirect_stdout(buf):
+                    rc = batch.main([
+                        "land",
+                        "--stage", self.stage,
+                        "--commit", cand,
+                        "--base", self.base,
+                        "--allow", "src/app.py",
+                    ])
+        finally:
+            os.chdir(old_cwd)
+
+        out = buf.getvalue()
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL unexpected: boom", out)
+        lines = [line for line in out.splitlines() if line.strip()]
+        self.assertEqual(lines[-1], f"RESULT land B={self.base} C'={cand} applied=no cleanup=ok")
 
 
 if __name__ == "__main__":
