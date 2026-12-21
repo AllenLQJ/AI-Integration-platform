@@ -20,6 +20,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 import overnight
 
 from agent_hub import mcp_server
+from agent_hub.activity import normalize_activity
 from agent_hub.models import HubError
 from agent_hub.store import Store
 from agent_hub.work_items import WorkItems
@@ -144,6 +145,7 @@ class FakeClient:
                     nested_result["answer"] = preset["answer"]
             task = {
                 "id": tid,
+                "work_item_id": args.get("work_item_id"),
                 "state": preset.get("state", "succeeded"),
                 "result": nested_result,
                 "contract_version": "1.0",
@@ -194,6 +196,7 @@ class FakeClient:
             }
         if tool == "record_activity":
             self._check_lease(args)
+            normalize_activity(args.get("activity"), "", force_provenance="controller_reported")
             return {"ok": True}
         if tool == "cancel_task":
             self._check_lease(args)
@@ -464,7 +467,12 @@ class OvernightRunnerTests(unittest.TestCase):
         client.lease_controller_id = "overnight"
         client.lease_epoch = 7
         tid = "a" * 32
-        client.tasks[tid] = {"id": tid, "state": "succeeded", "result": {"answer": "done"}}
+        client.tasks[tid] = {
+            "id": tid,
+            "work_item_id": client.work_item_id,
+            "state": "succeeded",
+            "result": {"answer": "done"},
+        }
         self.out.mkdir(parents=True)
         (self.out / "state.json").write_text(
             json.dumps(
@@ -567,7 +575,12 @@ class OvernightRunnerTests(unittest.TestCase):
         client_rec.lease_controller_id = "overnight"
         client_rec.lease_epoch = 7
         tid_run = "d" * 32
-        client_rec.tasks[tid_run] = {"id": tid_run, "state": "running", "result": {}}
+        client_rec.tasks[tid_run] = {
+            "id": tid_run,
+            "work_item_id": client_rec.work_item_id,
+            "state": "running",
+            "result": {},
+        }
         (out2 / "state.json").write_text(
             json.dumps(
                 {
@@ -763,84 +776,6 @@ class OvernightRunnerTests(unittest.TestCase):
         self.assertIn("cancelling", md_b)
         self.assertIn("cancel_pending", md_b)
 
-    def test_existing_checkout_requires_verified_record_and_matching_sha(self) -> None:
-        # Sub-case A: checkout dir exists without passed record -> fail closed
-        client_a = FakeClient()
-        checkout_a = self.out / "checkouts" / "doc-1"
-        checkout_a.mkdir(parents=True)
-        runner_a = overnight.OvernightRunner(
-            queue_items=[_make_item("doc-1")],
-            repo_root=self.repo,
-            output_dir=self.out,
-            date_str="2026-12-21",
-            dry_run=False,
-            client=client_a,
-        )
-        rep_a = runner_a.run()
-        self.assertTrue(rep_a["items"][0]["candidate_result"].startswith("failed:"))
-        self.assertEqual(rep_a["items"][0]["failure_category"], "candidate_failed")
-
-        # Sub-case B: state has passed record & checkout HEAD matches SHA -> verified
-        out_b = self.root / "out_cand_ok"
-        checkout_b = out_b / "checkouts" / "doc-1"
-        checkout_b.mkdir(parents=True)
-        good_sha = "1" * 40
-        tid = "e" * 32
-        client_b = FakeClient(epoch=7)
-        client_b.lease_controller_id = "overnight"
-        client_b.lease_epoch = 7
-        client_b.tasks[tid] = {"id": tid, "state": "succeeded", "result": {"answer": "done"}}
-        (out_b / "state.json").write_text(
-            json.dumps(
-                {
-                    "date": "2026-12-21",
-                    "work_item_id": client_b.work_item_id,
-                    "controller_epoch": 7,
-                    "tasks": {
-                        "doc-1": {
-                            "request_id": "overnight:2026-12-21:doc-1",
-                            "task_id": tid,
-                            "candidate": {
-                                "task_id": tid,
-                                "base_ref": "stage/r7",
-                                "sha": good_sha,
-                                "status": "passed",
-                                "checkout_dir": str(checkout_b),
-                            },
-                        }
-                    },
-                }
-            ),
-            encoding="utf-8",
-        )
-        with mock.patch.object(overnight, "_resolve_sha_in_repo", return_value=good_sha):
-            runner_b = overnight.OvernightRunner(
-                queue_items=[_make_item("doc-1")],
-                repo_root=self.repo,
-                output_dir=out_b,
-                date_str="2026-12-21",
-                dry_run=False,
-                client=client_b,
-            )
-            rep_b = runner_b.run()
-        self.assertEqual(rep_b["items"][0]["candidate_sha"], good_sha)
-        self.assertIn("passed", rep_b["items"][0]["candidate_result"])
-        self.assertEqual(rep_b["items"][0]["failure_category"], "")
-
-        # Sub-case C: HEAD SHA mismatch -> fail closed
-        with mock.patch.object(overnight, "_resolve_sha_in_repo", return_value="2" * 40):
-            runner_c = overnight.OvernightRunner(
-                queue_items=[_make_item("doc-1")],
-                repo_root=self.repo,
-                output_dir=out_b,
-                date_str="2026-12-21",
-                dry_run=False,
-                client=client_b,
-            )
-            rep_c = runner_c.run()
-        self.assertTrue(rep_c["items"][0]["candidate_result"].startswith("failed:"))
-        self.assertEqual(rep_c["items"][0]["failure_category"], "candidate_failed")
-
     def test_run_batch_candidate_timeout(self) -> None:
         with (
             mock.patch.object(overnight, "_resolve_sha_in_repo", return_value="a" * 40),
@@ -861,6 +796,268 @@ class OvernightRunnerTests(unittest.TestCase):
         self.assertIsNone(sha)
         self.assertIn("timed out", detail)
         self.assertEqual(mock_run.call_args.kwargs.get("timeout"), 15)
+
+    def test_restart_probes_root_work_item_and_rejects_mismatched_task_work_item_id(self) -> None:
+        client = FakeClient(epoch=7)
+        client.lease_controller_id = "overnight"
+        client.lease_epoch = 7
+        tid = "f" * 32
+        # Recorded task belongs to a DIFFERENT work item
+        client.tasks[tid] = {
+            "id": tid,
+            "work_item_id": "wi" + "9" * 30,
+            "state": "succeeded",
+            "result": {"answer": "done"},
+        }
+        self.out.mkdir(parents=True)
+        (self.out / "state.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-12-21",
+                    "work_item_id": client.work_item_id,
+                    "controller_epoch": 7,
+                    "tasks": {"doc-1": {"request_id": "overnight:2026-12-21:doc-1", "task_id": tid}},
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner = overnight.OvernightRunner(
+            queue_items=[
+                _make_item("doc-1", mode="read_only", kind="inspect"),
+                _make_item("doc-2", mode="read_only", kind="inspect"),
+            ],
+            repo_root=self.repo,
+            output_dir=self.out,
+            date_str="2026-12-21",
+            dry_run=False,
+            client=client,
+        )
+        report = runner.run()
+        self.assertNotEqual(report["stopped_reason"], "completed")
+        self.assertEqual([t for t, _ in client.calls if t == "submit_task"], [])
+        act_calls = [args for tool, args in client.calls if tool == "record_activity"]
+        self.assertEqual(len(act_calls), 1)
+        self.assertEqual(act_calls[0]["task_id"], client.work_item_id)
+        self.assertEqual(act_calls[0]["activity"], {"kind": "system", "title": "overnight 恢复核验"})
+        self.assertNotIn(tid, [a["task_id"] for a in act_calls])
+
+    def test_restart_without_saved_tasks_probes_root_lease_and_stops_on_stale_or_error(self) -> None:
+        # Case A: empty tasks in state.json, online controller took over lease -> CONTROLLER_STALE
+        client_a = FakeClient(epoch=9)
+        client_a.lease_controller_id = "mini-03"
+        client_a.lease_epoch = 9
+        self.out.mkdir(parents=True)
+        (self.out / "state.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-12-21",
+                    "work_item_id": client_a.work_item_id,
+                    "controller_epoch": 7,
+                    "tasks": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner_a = overnight.OvernightRunner(
+            queue_items=[_make_item("doc-1", mode="read_only", kind="inspect")],
+            repo_root=self.repo,
+            output_dir=self.out,
+            date_str="2026-12-21",
+            dry_run=False,
+            client=client_a,
+        )
+        rep_a = runner_a.run()
+        self.assertEqual(rep_a["stopped_reason"], "controller_stale")
+        self.assertEqual([t for t, _ in client_a.calls if t == "submit_task"], [])
+        self.assertEqual([t for t, _ in client_a.calls if t == "claim_controller"], [])
+        act_calls_a = [args for tool, args in client_a.calls if tool == "record_activity"]
+        self.assertEqual(len(act_calls_a), 1)
+        self.assertEqual(act_calls_a[0]["task_id"], client_a.work_item_id)
+        self.assertEqual(act_calls_a[0]["activity"], {"kind": "system", "title": "overnight 恢复核验"})
+        md_a = (self.out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("已被在线主控接管/租约无效", md_a)
+
+        # Case B: empty tasks in state.json, probe raises non-stale error -> also stops
+        out_b = self.root / "out_probe_err"
+        out_b.mkdir(parents=True)
+        client_b = FakeClient(epoch=7)
+        client_b.lease_controller_id = "overnight"
+        client_b.lease_epoch = 7
+        orig_call = client_b.call
+
+        def fail_probe(tool: str, arguments: dict | None = None) -> dict:
+            if tool == "record_activity":
+                client_b.calls.append((tool, dict(arguments or {})))
+                raise HubError("TASK_NOT_FOUND", "root task missing")
+            return orig_call(tool, arguments)
+
+        client_b.call = fail_probe  # type: ignore[method-assign]
+        (out_b / "state.json").write_text(
+            json.dumps(
+                {
+                    "date": "2026-12-21",
+                    "work_item_id": client_b.work_item_id,
+                    "controller_epoch": 7,
+                    "tasks": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        runner_b = overnight.OvernightRunner(
+            queue_items=[_make_item("doc-1", mode="read_only", kind="inspect")],
+            repo_root=self.repo,
+            output_dir=out_b,
+            date_str="2026-12-21",
+            dry_run=False,
+            client=client_b,
+        )
+        rep_b = runner_b.run()
+        self.assertEqual(rep_b["stopped_reason"], "controller_stale")
+        self.assertEqual([t for t, _ in client_b.calls if t == "submit_task"], [])
+        md_b = (out_b / "report.md").read_text(encoding="utf-8")
+        self.assertIn("已被在线主控接管/租约无效", md_b)
+
+    def test_cancelling_task_keeps_concurrency_slot_and_stops_dispatch_after_grace(self) -> None:
+        client = FakeClient()
+        tid_1 = f"{1:032x}"
+        client.next_task_results["overnight:2026-12-21:c1"] = {"state": "running"}
+        client.cancel_stays_cancelling_polls[tid_1] = 999
+
+        mono = [100.0]
+
+        def fake_monotonic() -> float:
+            val = mono[0]
+            mono[0] += 5.0
+            return val
+
+        with mock.patch.object(overnight.time, "monotonic", side_effect=fake_monotonic):
+            runner = overnight.OvernightRunner(
+                queue_items=[
+                    _make_item("c1", mode="read_only", kind="inspect", timeout_seconds=1),
+                    _make_item("c2", mode="read_only", kind="inspect", timeout_seconds=300),
+                ],
+                repo_root=self.repo,
+                output_dir=self.out,
+                date_str="2026-12-21",
+                dry_run=False,
+                max_parallel=1,
+                poll_interval=0.0,
+                cancel_grace_seconds=10.0,
+                sleep_fn=lambda _: None,
+                client=client,
+            )
+            report = runner.run()
+
+        submits = [args["request_id"] for tool, args in client.calls if tool == "submit_task"]
+        self.assertEqual(submits, ["overnight:2026-12-21:c1"])
+        by_id = {i["id"]: i for i in report["items"]}
+        self.assertEqual(by_id["c1"]["status"], "cancelling")
+        self.assertEqual(by_id["c1"]["failure_category"], "cancel_pending")
+        self.assertEqual(by_id["c2"]["status"], "skipped")
+        self.assertEqual(report["stopped_reason"], "cancel_pending")
+
+    def test_candidate_always_uses_unique_checkout_dir_and_lists_old_dirs(self) -> None:
+        client = FakeClient()
+        old_dir_1 = self.out / "checkouts" / "doc-1"
+        old_dir_2 = self.out / "checkouts" / "doc-1-oldnonce"
+        old_dir_1.mkdir(parents=True)
+        old_dir_2.mkdir(parents=True)
+        seen_dirs: list[Path] = []
+
+        def fake_candidate(repo_root, task_id, base_ref, allowed_paths, checkout_dir, hub_data, **kwargs):
+            seen_dirs.append(checkout_dir)
+            return True, "deadbeef" * 5, "RESULT candidate C=" + ("deadbeef" * 5)
+
+        runner = overnight.OvernightRunner(
+            queue_items=[_make_item("doc-1")],
+            repo_root=self.repo,
+            output_dir=self.out,
+            date_str="2026-12-21",
+            dry_run=False,
+            client=client,
+            candidate_fn=fake_candidate,
+        )
+        report = runner.run()
+        self.assertEqual(len(seen_dirs), 1)
+        new_dir = seen_dirs[0]
+        self.assertNotEqual(new_dir, old_dir_1)
+        self.assertNotEqual(new_dir, old_dir_2)
+        self.assertTrue(new_dir.name.startswith("doc-1-"))
+        self.assertTrue(old_dir_1.exists())
+        self.assertTrue(old_dir_2.exists())
+        item_rep = report["items"][0]
+        self.assertEqual(item_rep["candidate_result"], "passed")
+        self.assertEqual(
+            sorted(item_rep.get("previous_checkouts", [])),
+            sorted([str(old_dir_1), str(old_dir_2)]),
+        )
+        md_text = (self.out / "report.md").read_text(encoding="utf-8")
+        self.assertIn("doc-1-oldnonce", md_text)
+
+    def test_candidate_timeout_respects_deadline_and_skips_when_expired(self) -> None:
+        # Case A: 4s left before --until -> timeout_seconds <= 4.0 (not 10.0 or 300.0)
+        client_a = FakeClient()
+        seen_timeouts: list[float] = []
+
+        def fake_candidate_a(repo_root, task_id, base_ref, allowed_paths, checkout_dir, hub_data, **kwargs):
+            seen_timeouts.append(kwargs["timeout_seconds"])
+            return True, "deadbeef" * 5, "ok"
+
+        t0 = datetime(2026, 12, 21, 23, 0, 0)
+        # Start at 23:00:00 with until=23:01, then when candidate runs it's 23:00:56 (4s remaining)
+        now_calls_a = [0]
+
+        def now_a() -> datetime:
+            now_calls_a[0] += 1
+            return t0 if now_calls_a[0] <= 2 else t0 + timedelta(seconds=56)
+
+        runner_a = overnight.OvernightRunner(
+            queue_items=[_make_item("doc-1")],
+            repo_root=self.repo,
+            output_dir=self.out,
+            date_str="2026-12-21",
+            dry_run=False,
+            until="23:01",
+            now_fn=now_a,
+            client=client_a,
+            candidate_fn=fake_candidate_a,
+        )
+        rep_a = runner_a.run()
+        self.assertEqual(rep_a["items"][0]["candidate_result"], "passed")
+        self.assertEqual(len(seen_timeouts), 1)
+        self.assertAlmostEqual(seen_timeouts[0], 4.0, places=3)
+
+        # Case B: deadline already expired (rem <= 0) -> candidate not run, marked skipped_deadline
+        client_b = FakeClient()
+        cand_called_b = [0]
+
+        def fake_candidate_b(*args, **kwargs):
+            cand_called_b[0] += 1
+            return True, "deadbeef" * 5, "ok"
+
+        now_calls_b = [0]
+
+        def now_b() -> datetime:
+            now_calls_b[0] += 1
+            return t0 if now_calls_b[0] <= 2 else t0 + timedelta(seconds=65)
+
+        out_b = self.root / "out_cand_expired"
+        runner_b = overnight.OvernightRunner(
+            queue_items=[_make_item("doc-1")],
+            repo_root=self.repo,
+            output_dir=out_b,
+            date_str="2026-12-21",
+            dry_run=False,
+            until="23:01",
+            now_fn=now_b,
+            client=client_b,
+            candidate_fn=fake_candidate_b,
+        )
+        rep_b = runner_b.run()
+        self.assertEqual(cand_called_b[0], 0)
+        self.assertEqual(rep_b["items"][0]["candidate_result"], "skipped_deadline")
+        md_b = (out_b / "report.md").read_text(encoding="utf-8")
+        self.assertIn("skipped_deadline", md_b)
 
 
 if __name__ == "__main__":

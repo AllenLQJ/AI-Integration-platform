@@ -465,19 +465,26 @@ class OvernightRunner:
             return "budget_max_hours"
         return None
 
-    def _candidate_timeout(self) -> float:
+    def _candidate_timeout(self) -> float | None:
         timeout = float(self.candidate_timeout_seconds)
         now = self.now_fn()
         for dt in (self.until_dt, self.max_hours_dt):
             if dt is not None:
                 rem = (dt - now).total_seconds()
-                if rem > 0:
-                    timeout = min(timeout, max(10.0, rem))
+                if rem <= 0:
+                    return None
+                timeout = min(timeout, rem)
         return timeout
 
-    def _mark_controller_stale(self, message: str = "lease taken over") -> None:
-        self.stopped_reason = "controller_stale"
-        self.stopped_note = "已被在线主控接管"
+    def _mark_controller_stale(
+        self,
+        message: str = "lease taken over",
+        *,
+        reason: str = "controller_stale",
+        note: str = "已被在线主控接管/租约无效",
+    ) -> None:
+        self.stopped_reason = reason
+        self.stopped_note = note
         raise _ControllerStaleStop(message)
 
     def _call_write(self, tool: str, arguments: dict) -> dict:
@@ -491,7 +498,7 @@ class OvernightRunner:
                 self._mark_controller_stale(str(exc))
             raise
 
-    def _record_activity(self, task_id: str, kind: str, summary: str) -> None:
+    def _record_activity(self, task_id: str, kind: str, title: str) -> None:
         if not task_id:
             return
         self._event_seq += 1
@@ -502,7 +509,7 @@ class OvernightRunner:
                 "request_id": req_id,
                 "task_id": task_id,
                 "event_id": f"evt-{self._event_seq}",
-                "activity": {"kind": kind, "summary": summary},
+                "activity": {"kind": kind, "title": title},
             },
         )
 
@@ -517,33 +524,37 @@ class OvernightRunner:
             if type(saved_epoch) is not int:
                 self._mark_controller_stale("missing saved controller_epoch on restart")
             self.controller_epoch = saved_epoch
-            # Verify existing lease without re-claiming
-            known_tid = next(
-                (
-                    rec.get("task_id")
-                    for rec in self._state.get("tasks", {}).values()
-                    if isinstance(rec, dict) and isinstance(rec.get("task_id"), str) and rec.get("task_id")
-                ),
-                None,
-            )
-            if known_tid:
+            probe_task_id = self._state.get("root_task_id")
+            if not isinstance(probe_task_id, str) or not probe_task_id:
+                probe_task_id = saved_wid
+            # Probe the work item root task itself with saved controller_id/epoch
+            try:
+                self._record_activity(probe_task_id, "system", "overnight 恢复核验")
+            except _ControllerStaleStop:
+                raise
+            except (HubError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                self._mark_controller_stale(f"restart lease probe failed: {exc}")
+            # Verify all previously recorded tasks belong to this work_item_id
+            for item_id, rec in self._state.get("tasks", {}).items():
+                if not isinstance(rec, dict):
+                    continue
+                known_tid = rec.get("task_id")
+                if not isinstance(known_tid, str) or not known_tid:
+                    continue
                 try:
-                    wi_view = self.client.call(
-                        "get_work_item", {"task_id": known_tid, "include_events": False}
+                    existing = self.client.call("get_task", {"task_id": known_tid})
+                except (HubError, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
+                    self._mark_controller_stale(
+                        f"failed to verify recorded task {known_tid}: {exc}",
+                        reason="work_item_mismatch",
+                        note=f"状态记录任务 {item_id}({known_tid}) 核验失败",
                     )
-                except HubError as exc:
-                    if exc.code == "CONTROLLER_STALE":
-                        self._mark_controller_stale(str(exc))
-                    wi_view = None
-                if isinstance(wi_view, dict):
-                    controller = wi_view.get("controller")
-                    if isinstance(controller, dict) and (
-                        controller.get("controller_id") != CONTROLLER_ID
-                        or controller.get("epoch") != self.controller_epoch
-                    ):
-                        self._mark_controller_stale("lease taken over by another controller")
-                # Harmless controlled write with saved epoch to verify active lease
-                self._record_activity(known_tid, "system", "overnight restart lease check")
+                if not isinstance(existing, dict) or existing.get("work_item_id") != self.work_item_id:
+                    self._mark_controller_stale(
+                        f"recorded task {known_tid} work_item_id mismatch",
+                        reason="work_item_mismatch",
+                        note=f"状态记录任务 {item_id}({known_tid}) 不属于工作项 {self.work_item_id}",
+                    )
             return
 
         wi_req = f"overnight-wi:{self.date_str}"
@@ -569,6 +580,7 @@ class OvernightRunner:
             raise
         self.controller_epoch = lease["controller_epoch"]
         self._state["controller_epoch"] = self.controller_epoch
+        self._state["root_task_id"] = lease.get("root_task_id") or self.work_item_id
         self._save_state()
 
     def _make_entry(self, item: dict, **overrides) -> dict:
@@ -584,6 +596,8 @@ class OvernightRunner:
             "status": "pending",
             "candidate_sha": None,
             "candidate_result": "not_applicable",
+            "checkout_dir": None,
+            "previous_checkouts": [],
             "failure_category": "",
             "skip_reason": "",
             "still_running": False,
@@ -600,24 +614,16 @@ class OvernightRunner:
         except HubError:
             return None
 
-    def _verify_existing_checkout(self, item: dict, entry: dict, checkout_dir: Path) -> tuple[bool, str | None, str]:
-        task_rec = self._state.get("tasks", {}).get(item["id"], {})
-        saved_cand = task_rec.get("candidate") if isinstance(task_rec, dict) else None
-        if not isinstance(saved_cand, dict):
-            return False, None, "failed: existing checkout unverified (no candidate record)"
-        cand_sha = saved_cand.get("sha")
-        if (
-            saved_cand.get("status") != "passed"
-            or saved_cand.get("task_id") != entry["task_id"]
-            or saved_cand.get("base_ref") != item.get("base_ref")
-            or not isinstance(cand_sha, str)
-            or not _FULL_SHA_RE.fullmatch(cand_sha)
-        ):
-            return False, None, "failed: existing checkout record mismatch"
-        head_sha = _resolve_sha_in_repo("HEAD", checkout_dir)
-        if head_sha != cand_sha:
-            return False, None, f"failed: existing checkout HEAD {head_sha!r} != recorded {cand_sha[:12]}"
-        return True, cand_sha, "passed (verified_existing)"
+    def _list_previous_checkouts(self, item_id: str) -> list[str]:
+        checkouts_root = self.output_dir / "checkouts"
+        if not checkouts_root.is_dir():
+            return []
+        prefix = f"{item_id}-"
+        return [
+            str(p)
+            for p in sorted(checkouts_root.iterdir(), key=lambda x: x.name)
+            if p.name == item_id or p.name.startswith(prefix)
+        ]
 
     def _finalize_task(self, item: dict, entry: dict, task: dict) -> None:
         state = task.get("state", "failed")
@@ -631,18 +637,18 @@ class OvernightRunner:
 
         cand_ok: bool | None = None
         if item["mode"] == "edit_worktree" and state == "succeeded":
-            checkout_dir = self.output_dir / "checkouts" / item["id"]
-            if checkout_dir.exists():
-                cand_ok, cand_sha, cand_detail = self._verify_existing_checkout(item, entry, checkout_dir)
-                entry["candidate_sha"] = cand_sha
-                entry["candidate_result"] = cand_detail
-                if not cand_ok:
-                    self._record_activity(
-                        entry["task_id"],
-                        "system",
-                        f"overnight candidate check: {entry['candidate_result']}",
-                    )
+            prev_dirs = self._list_previous_checkouts(item["id"])
+            if prev_dirs:
+                entry["previous_checkouts"] = prev_dirs
+            cand_timeout = self._candidate_timeout()
+            if cand_timeout is None:
+                entry["candidate_result"] = "skipped_deadline"
             else:
+                checkouts_root = self.output_dir / "checkouts"
+                checkout_dir = checkouts_root / f"{item['id']}-{uuid.uuid4().hex[:8]}"
+                while checkout_dir.exists():
+                    checkout_dir = checkouts_root / f"{item['id']}-{uuid.uuid4().hex[:8]}"
+                entry["checkout_dir"] = str(checkout_dir)
                 cand_ok, cand_sha, cand_detail = self.candidate_fn(
                     self.repo_root,
                     entry["task_id"],
@@ -650,23 +656,10 @@ class OvernightRunner:
                     item["allowed_paths"],
                     checkout_dir,
                     self.hub_data,
-                    timeout_seconds=self._candidate_timeout(),
+                    timeout_seconds=cand_timeout,
                 )
                 entry["candidate_sha"] = cand_sha
                 entry["candidate_result"] = "passed" if cand_ok else f"failed: {cand_detail}"
-                if cand_ok and cand_sha:
-                    task_state = self._state.setdefault("tasks", {}).setdefault(
-                        item["id"],
-                        {"request_id": entry["request_id"], "task_id": entry["task_id"]},
-                    )
-                    task_state["candidate"] = {
-                        "task_id": entry["task_id"],
-                        "base_ref": item["base_ref"],
-                        "sha": cand_sha,
-                        "status": "passed",
-                        "checkout_dir": str(checkout_dir),
-                    }
-                    self._save_state()
                 self._record_activity(
                     entry["task_id"],
                     "system",
@@ -738,6 +731,7 @@ class OvernightRunner:
         while idx < len(pending_items) or in_flight:
             # 1. Poll in-flight tasks
             still_running: list[dict] = []
+            cancel_pending_exceeded = False
             for rec in in_flight:
                 item = rec["item"]
                 entry = rec["entry"]
@@ -752,8 +746,8 @@ class OvernightRunner:
                         entry["status"] = state or "cancelling"
                         entry["still_running"] = True
                         entry["failure_category"] = "cancel_pending"
-                    else:
-                        still_running.append(rec)
+                        cancel_pending_exceeded = True
+                    still_running.append(rec)
                     continue
 
                 deadline_reason = self._deadline_reached()
@@ -777,6 +771,18 @@ class OvernightRunner:
                 else:
                     still_running.append(rec)
             in_flight = still_running
+
+            if cancel_pending_exceeded:
+                self.stopped_reason = "cancel_pending"
+                idx = self._skip_remaining(
+                    pending_items, idx, "cancel_pending: cancelling task still running after grace period"
+                )
+                for rec in in_flight:
+                    ent = rec["entry"]
+                    if ent["status"] == "pending":
+                        ent["status"] = "running"
+                    ent["still_running"] = True
+                break
 
             # 2. Dispatch more if capacity & budget allow
             while idx < len(pending_items) and len(in_flight) < self.max_parallel:
@@ -898,6 +904,13 @@ def format_report_md(report: dict) -> str:
     ]
     if unfinished:
         lines.append(f"- Unfinished/cancelling tasks: `{', '.join(str(x) for x in unfinished)}`")
+    prev_checkout_items = [
+        f"{item.get('id')}: {', '.join(Path(p).name for p in item.get('previous_checkouts', []))}"
+        for item in report.get("items", [])
+        if item.get("previous_checkouts")
+    ]
+    if prev_checkout_items:
+        lines.append(f"- Previous checkouts (not reused): `{'; '.join(prev_checkout_items)}`")
     lines.extend(
         [
             "",

@@ -9,7 +9,7 @@
 | 触发与运行 | 总控实时交互驱动 | 用户终端手动启动（可放 `tmux`/`nohup`），**不安装** `launchd`/`cron`/`systemd` |
 | 任务范围 | 全量开发、核心模块与架构变更 | 仅低风险：`docs` / `tests` / `lint_fix` / `review_readonly` / `inspect` |
 | 分支与写操作 | 总控审核后执行 `batch.py land` | 仅在独立 worktree 产出候选并跑 `batch.py candidate`；**不落分支、不合并、不推送** |
-| 租约控制 | 在线总控可随时 `claim_controller` 接管 | 使用 `controller_id="overnight"`；重启复用并核验旧租约，收到 `CONTROLLER_STALE` 立即停止并标注「已被在线主控接管」，绝不抢占 |
+| 租约控制 | 在线总控可随时 `claim_controller` 接管 | 使用 `controller_id="overnight"`；重启先对工作项根任务探测核验旧租约并核对已记录任务归属，收到 `CONTROLLER_STALE` 或错误立即停止并标注「已被在线主控接管/租约无效」，绝不抢占 |
 | 验收方式 | 在线执行 `scripts/check.py` 与跨家族终审 | 过夜仅做 `batch.py candidate` 预检；次日由在线总控审阅晨报后决定是否进入在线审核与合入 |
 
 ## 启动与停止命令
@@ -40,7 +40,7 @@ python scripts/overnight.py --queue examples/overnight/queue.example.json \
   - `id` / `kind` / `agent` / `mode` / `base_ref` / `request_id` / `task_id`
   - `status`：任务终态、`skipped` 或 `dry_run_valid`
   - `candidate_sha`：`edit_worktree` 成功后的候选提交 SHA
-  - `candidate_result`：`scripts/batch.py candidate` 结果（`passed` / `failed: ...` / `not_applicable`）
+  - `candidate_result`：`scripts/batch.py candidate` 结果（`passed` / `failed: ...` / `skipped_deadline` / `not_applicable`）；每次使用唯一目录 `<output>/checkouts/<id>-<nonce>` 重新检出，旧目录仅在 `previous_checkouts` 列出不复用不删除
   - `failure_category`：`quota_exhausted` / `timeout` / `cancelled` / `cancel_pending` / `interrupted` / `task_failed` / `candidate_failed`
   - `skip_reason`：低风险校验不通过、预算截止或额度熔断的跳过原因
 
