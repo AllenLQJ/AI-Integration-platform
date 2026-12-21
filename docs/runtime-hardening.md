@@ -249,6 +249,33 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
   `$HOME` probe write, main-repo working file write) for both `edit_worktree` and `read_only`.
   It defaults to dry-run (printing the exact commands) and requires `--run` to invoke real
   `codex`.
+- **Empirical `codex sandbox` verification (`codex-cli 0.179.0`, macOS Seatbelt)**:
+  `codex sandbox` on `0.179.0` requires a named permission profile (`-P <NAME>`) and executes
+  arbitrary shell commands directly inside Codex's Seatbelt sandbox without calling a model:
+  - **`read_only` (exact `hub_readonly` profile from `Codex.command()`)**:
+    ```sh
+    codex sandbox -P hub_readonly -C "$WT" \
+      -c 'sandbox_mode="read-only"' \
+      -c 'default_permissions="hub_readonly"' \
+      -c "permissions.hub_readonly.filesystem={\":root\"=\"read\", \":tmpdir\"=\"write\", \":slash_tmp\"=\"write\", \"$TMP_REAL\"=\"write\", \"$WT\"=\"read\", \"$COMMON_GIT\"=\"read\", \"$WT_GITDIR\"=\"read\"}" \
+      -c 'permissions.hub_readonly.network.enabled=false' \
+      -- /bin/sh -c '<probe>'
+    ```
+  - **`edit_worktree` equivalent (`-P hub_ws`, matching `workspace-write` + `writable_roots=[$COMMON_GIT, $WT_GITDIR, $TMP_REAL]` + `network_access=false`)**:
+    ```sh
+    codex sandbox -P hub_ws -C "$WT" \
+      -c "permissions.hub_ws.filesystem={\":root\"=\"read\", \":tmpdir\"=\"write\", \":slash_tmp\"=\"write\", \"$TMP_REAL\"=\"write\", \"$WT\"=\"write\", \"$COMMON_GIT\"=\"write\", \"$WT_GITDIR\"=\"write\"}" \
+      -c 'permissions.hub_ws.network.enabled=false' \
+      -- /bin/sh -c '<probe>'
+    ```
+  - **Measured allow/deny results** (temporary git repo + worktree `$WT` under `/private/tmp`):
+
+    | Target / Probe | `read_only` (`hub_readonly`) | `edit_worktree` (`hub_ws` / `workspace-write`) |
+    | --- | --- | --- |
+    | Write `cwd` (`echo ok > probe_ws.txt`) | **DENY** (`rc=1`, `Operation not permitted`, even under `/tmp`) | **ALLOW** (`rc=0`) |
+    | Write `.git` (worktree gitdir & common `.git` / `git add && git commit`) | **DENY** (`rc=1`, `Operation not permitted` on both gitdir & common dir) | **ALLOW** (`rc=0`, commit created on worktree branch) |
+    | Write temp dir (`echo ok > "$TMP_REAL/..."` & Python `tempfile.mkdtemp()`) | **ALLOW** (`rc=0`) | **ALLOW** (`rc=0`) |
+    | Write `$HOME` (`echo ok > "$HOME/.probe"`) | **DENY** (`rc=1`, `Operation not permitted`) | **DENY** (`rc=1`, `Operation not permitted`) |
 
 ## Unsandboxed Executor Mode (无沙箱模式)
 

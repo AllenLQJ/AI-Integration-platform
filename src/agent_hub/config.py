@@ -99,6 +99,7 @@ def private_dir(root):
 _SANDBOX_KEY_OWNERS = {
     'sandbox_mode': 'codex',
     'readonly_sandbox': 'codex',
+    'network_access': 'codex',
     'os_sandbox': 'antigravity',
 }
 
@@ -141,9 +142,14 @@ def _executable(item, label):
 
 
 def _build_codex(name, item, root):
+    sandbox_mode = item.get('sandbox_mode', 'workspace-write')
+    readonly_sandbox = item.get('readonly_sandbox', 'enabled')
+    network_access = item.get('network_access', False)
+    if type(network_access) is not bool:
+        raise HubError('INVALID_CONFIG', 'Codex network_access 必须为布尔值')
     return Codex(_executable(item, 'Codex'), item.get('env'), item.get('windows_sandbox', 'mxc'),
-                 item.get('model'), item.get('reasoning_effort'), item.get('sandbox_mode', 'workspace-write'),
-                 item.get('readonly_sandbox', 'enabled'))
+                 item.get('model'), item.get('reasoning_effort'), sandbox_mode,
+                 readonly_sandbox, network_access=network_access)
 
 
 def _build_claude(name, item, root):

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from agent_hub.adapters.codex import Codex
+from agent_hub.config import adapters as load_adapters
 from agent_hub.models import HubError
 
 
@@ -237,6 +238,114 @@ class CodexSandboxTests(unittest.TestCase):
             self.assertEqual(ro_overrides['sandbox_mode'], '"read-only"')
             self.assertEqual(ro_overrides['default_permissions'], '"hub_readonly"')
             self.assertEqual(ro_overrides['permissions.hub_readonly.network.enabled'], 'false')
+
+    def test_config_network_access_parsing_and_cli_args(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, wt, _, _ = _make_git_worktree(td)
+            cfg_dir = Path(td) / 'hub_cfg'
+            cfg_dir.mkdir()
+            cfg = cfg_dir / 'config.json'
+
+            cfg.write_text(json.dumps({'agents': {
+                'codex': {'executable': 'codex'},
+                'codex_false': {'kind': 'codex', 'executable': 'codex', 'network_access': False},
+                'codex_true': {'kind': 'codex', 'executable': 'codex', 'network_access': True},
+            }}), encoding='utf-8')
+            loaded = load_adapters(cfg_dir)
+
+            self.assertFalse(loaded['codex'].network_access)
+            self.assertFalse(loaded['codex_false'].network_access)
+            self.assertTrue(loaded['codex_true'].network_access)
+
+            for name, expected_net in (('codex', 'false'), ('codex_false', 'false'), ('codex_true', 'true')):
+                edit_ov = _extract_c_overrides(
+                    loaded[name].command({'prompt': 'edit', 'mode': 'edit_worktree', 'workspace': str(wt)})
+                )
+                self.assertEqual(edit_ov['sandbox_mode'], '"workspace-write"')
+                self.assertEqual(edit_ov['sandbox_workspace_write.network_access'], expected_net)
+
+                ro_ov = _extract_c_overrides(
+                    loaded[name].command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt)})
+                )
+                self.assertEqual(ro_ov['sandbox_mode'], '"read-only"')
+                self.assertEqual(ro_ov['default_permissions'], '"hub_readonly"')
+                self.assertEqual(ro_ov['permissions.hub_readonly.network.enabled'], 'false')
+
+            for bad in ('true', 'false', 1, 0, None, [], {}):
+                cfg.write_text(json.dumps({'agents': {
+                    'codex': {'executable': 'codex', 'network_access': bad},
+                }}), encoding='utf-8')
+                with self.subTest(bad=bad), self.assertRaises(HubError) as caught:
+                    load_adapters(cfg_dir)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+
+            for misplaced in (
+                {'network_access': True, 'agents': {'codex': {'executable': 'codex'}}},
+                {'agents': {'antigravity': {'executable': 'agy', 'network_access': True}}},
+                {'agents': {'codex': {'executable': 'codex', 'Network_Access': True}}},
+            ):
+                cfg.write_text(json.dumps(misplaced), encoding='utf-8')
+                with self.subTest(misplaced=misplaced), self.assertRaises(HubError) as caught:
+                    load_adapters(cfg_dir)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
+                self.assertIn('network_access', str(caught.exception))
+                self.assertIn('codex', str(caught.exception))
+
+    def test_config_sandbox_mode_and_readonly_sandbox_passthrough(self):
+        with tempfile.TemporaryDirectory() as td:
+            _, wt, _, _ = _make_git_worktree(td)
+            cfg_dir = Path(td) / 'hub_cfg'
+            cfg_dir.mkdir()
+            cfg = cfg_dir / 'config.json'
+
+            cfg.write_text(json.dumps({'agents': {
+                'codex': {'executable': 'codex'},
+                'codex_full_ro_on': {'kind': 'codex', 'executable': 'codex',
+                                     'sandbox_mode': 'danger-full-access'},
+                'codex_full_ro_off': {'kind': 'codex', 'executable': 'codex',
+                                      'sandbox_mode': 'danger-full-access',
+                                      'readonly_sandbox': 'disabled',
+                                      'network_access': True},
+            }}), encoding='utf-8')
+            loaded = load_adapters(cfg_dir)
+
+            self.assertEqual(loaded['codex'].sandbox_mode, 'workspace-write')
+            self.assertEqual(loaded['codex'].readonly_sandbox, 'enabled')
+            self.assertEqual(loaded['codex_full_ro_on'].sandbox_mode, 'danger-full-access')
+            self.assertEqual(loaded['codex_full_ro_on'].readonly_sandbox, 'enabled')
+            self.assertEqual(loaded['codex_full_ro_off'].sandbox_mode, 'danger-full-access')
+            self.assertEqual(loaded['codex_full_ro_off'].readonly_sandbox, 'disabled')
+            self.assertTrue(loaded['codex_full_ro_off'].network_access)
+
+            # danger-full-access with default readonly_sandbox=enabled keeps read_only sandboxed.
+            full_edit_ov = _extract_c_overrides(
+                loaded['codex_full_ro_on'].command({'prompt': 'edit', 'mode': 'edit_worktree', 'workspace': str(wt)})
+            )
+            self.assertEqual(full_edit_ov['sandbox_mode'], '"danger-full-access"')
+            self.assertNotIn('sandbox_workspace_write.writable_roots', full_edit_ov)
+            full_ro_ov = _extract_c_overrides(
+                loaded['codex_full_ro_on'].command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt)})
+            )
+            self.assertEqual(full_ro_ov['sandbox_mode'], '"read-only"')
+            self.assertEqual(full_ro_ov['default_permissions'], '"hub_readonly"')
+
+            # danger-full-access + readonly_sandbox=disabled turns off sandbox in read_only too.
+            open_ro_ov = _extract_c_overrides(
+                loaded['codex_full_ro_off'].command({'prompt': 'review', 'mode': 'read_only', 'workspace': str(wt)})
+            )
+            self.assertEqual(open_ro_ov['sandbox_mode'], '"danger-full-access"')
+            self.assertNotIn('default_permissions', open_ro_ov)
+
+            for bad_codex in (
+                {'executable': 'codex', 'sandbox_mode': 'read-only'},
+                {'executable': 'codex', 'sandbox_mode': None},
+                {'executable': 'codex', 'readonly_sandbox': 'disabled'},
+                {'executable': 'codex', 'sandbox_mode': 'danger-full-access', 'readonly_sandbox': False},
+            ):
+                cfg.write_text(json.dumps({'agents': {'codex': bad_codex}}), encoding='utf-8')
+                with self.subTest(bad_codex=bad_codex), self.assertRaises(HubError) as caught:
+                    load_adapters(cfg_dir)
+                self.assertEqual(caught.exception.code, 'INVALID_CONFIG')
 
 
 if __name__ == '__main__':
