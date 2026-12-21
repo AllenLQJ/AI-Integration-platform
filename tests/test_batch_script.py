@@ -1237,6 +1237,37 @@ class TestBatchNonUtf8(unittest.TestCase):
             )
             self.assertEqual(land_proc.returncode, 0, land_proc.stdout + land_proc.stderr)
 
+    def test_non_utf8_checkout_path_display_is_reversible(self) -> None:
+        import ast
+
+        batch = _load_batch_module()
+        raw_name = os.fsdecode(b"checkout-caf\xe9-\xff")
+        checkout = self.root / raw_name
+        old_cwd = Path.cwd()
+        buf = io.StringIO()
+        try:
+            os.chdir(self.repo)
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(io.StringIO()):
+                rc = batch.main([
+                    "candidate",
+                    "--task", "bad-task-id",
+                    "--base", self.base,
+                    "--allow", "src/app.py",
+                    "--checkout", str(checkout),
+                    "--hub-data", str(self.hub_data),
+                ])
+        finally:
+            os.chdir(old_cwd)
+
+        self.assertNotEqual(rc, 0)
+        result_line = buf.getvalue().splitlines()[-1]
+        self.assertTrue(result_line.startswith("RESULT candidate C=none checkout="))
+        self.assertTrue(result_line.endswith(" cleanup=none"))
+        displayed = result_line.removeprefix("RESULT candidate C=none checkout=").removesuffix(" cleanup=none")
+        self.assertNotIn("\ufffd", displayed)
+        recovered = ast.literal_eval(displayed)
+        self.assertEqual(recovered.encode("utf-8", "surrogateescape"), os.fsencode(checkout.resolve()))
+
 
 if __name__ == "__main__":
     unittest.main()

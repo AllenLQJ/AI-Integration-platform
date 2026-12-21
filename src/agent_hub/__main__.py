@@ -81,7 +81,7 @@ def main():
     parser.add_argument('--drain', action='store_true',
                         help='stop：先排空（不再派发新任务，等在途任务与验收结束）再退出；超时则保持运行')
     parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
-                        help='wait：最长等待秒数（1–86400）；并发等待一个或多个 task_id；退出码 0=done（全部终态），3=needs_user（任一需人工介入），2=timeout（超时），多任务取最需要关注的状态（needs_user > timeout > done）。stop --drain / restart：排空最长等待秒数')
+                        help='wait：最长等待秒数（1–86400）；等待一个或多个 task_id；退出码 0=done（全部终态），3=needs_user（任一需人工介入），2=timeout（超时），多任务取最需要关注的状态（needs_user > timeout > done）。stop --drain / restart：排空最长等待秒数')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
     parser.add_argument('--ssh-host', help='已有 SSH 主机别名；调用目标机 Hub')
     parser.add_argument('--remote-python', help='目标机虚拟环境 Python 绝对路径')

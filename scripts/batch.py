@@ -416,9 +416,12 @@ def cmd_candidate(args: argparse.Namespace) -> int:
                 print(f"WARN cleanup: {c_err}")
         else:
             cleanup_state = "none"
-        checkout_display = _safe_display(str(checkout_path))
-        if len(checkout_display.splitlines()) != 1 or not checkout_display.isprintable():
-            checkout_display = repr(checkout_display)
+        checkout_raw = str(checkout_path)
+        has_surrogates = any(0xD800 <= ord(ch) <= 0xDFFF for ch in checkout_raw)
+        if has_surrogates or len(checkout_raw.splitlines()) != 1 or not checkout_raw.isprintable():
+            checkout_display = repr(checkout_raw)
+        else:
+            checkout_display = checkout_raw
         print(f"RESULT candidate C={cand_sha} checkout={checkout_display} cleanup={cleanup_state}")
     return exit_code
 
