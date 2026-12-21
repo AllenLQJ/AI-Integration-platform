@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -1090,12 +1091,14 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             if task.get('mode') == 'edit_worktree' and (task.get('workspace') or task.get('ref_snapshot') is not None):
                 try:
                     ref_integrity = self._attribute_ref_changes(task, self.workspaces.check_ref_integrity(task))
-                except HubError as error:
+                except (HubError, OSError, subprocess.SubprocessError) as error:
+                    summary = str(error).strip()[:500] or type(error).__name__
                     ref_integrity = {
                         'status': 'error',
-                        'error': str(error),
+                        'error': summary,
                         'changed': [],
-                        'note': '引用快照比对失败（仅报告、不归责、不回滚）',
+                        'merge_blocked': True,
+                        'note': '引用快照比对失败，无法核实其他分支是否被改动；合并前须人工核对',
                     }
                 if ref_integrity:
                     result['ref_integrity'] = ref_integrity
@@ -1117,10 +1120,14 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                             'attributed': ref_integrity.get('attributed', []),
                         })
                     elif status not in ('not_checked', 'unchanged', None):
+                        if ref_integrity.get('merge_blocked') is True:
+                            result['merge_blocked'] = True
                         self.store.event(ident, 'system', {
                             'event': 'ref_integrity_warning',
                             'code': 'REF_INTEGRITY_CHANGED',
                             'changed': ref_integrity.get('changed', []),
+                            **({'merge_blocked': ref_integrity['merge_blocked']}
+                               if 'merge_blocked' in ref_integrity else {}),
                             **({'note': ref_integrity['note']} if 'note' in ref_integrity else {}),
                             **({'error': ref_integrity['error']} if 'error' in ref_integrity else {}),
                         })

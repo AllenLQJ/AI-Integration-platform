@@ -32,7 +32,25 @@ class WorkspaceIntegrityMixin:
 
     def _readonly_report(self, task, before, result):
         """Record in the result, and as an event, what changed during a watched read-only run."""
-        after = readonly_state(task['cwd'])
+        if isinstance(before, dict) and 'unverified' in before:
+            unverified_error = before['unverified']
+            after = None
+        else:
+            after = readonly_state(task['cwd'])
+            unverified_error = after['unverified'] if isinstance(after, dict) and 'unverified' in after else None
+        if unverified_error is not None or (isinstance(before, dict) and 'unverified' in before) or (
+                isinstance(after, dict) and 'unverified' in after):
+            report = {
+                'status': 'unverified',
+                'error': str(unverified_error or ''),
+                'note': '无法核实只读任务是否改动了工作目录，请人工核对',
+            }
+            result['workspace_modified'] = report
+            self.store.event(task['id'], 'system', {
+                'message': '无法核实只读任务是否改动了工作目录',
+                'workspace_modified': report,
+            })
+            return
         changes = readonly_changes(before, after) if after is not None else {}
         if changes:
             changes['note'] = '只读任务运行期间目录发生变化；可能来自本任务，也可能来自同时运行的其他任务或用户。未自动回滚'

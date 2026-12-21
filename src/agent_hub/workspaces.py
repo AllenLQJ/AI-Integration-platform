@@ -139,6 +139,9 @@ def _filter_disable_config(cwd, extra_config=(), git_dir=None, work_tree=None, c
     Fails closed (raises HubError('INVALID_WORKSPACE', ...)) on subprocess errors, timeouts,
     or unexpected git config exit codes so the main git command never runs with unprobed
     filter drivers. Exit code 1 means no matching filter.* entries and returns ().
+
+    Known limitation: probing and running the main git command are two separate processes,
+    so a TOCTOU window remains if repository config is replaced between them.
     """
     try:
         result = subprocess.run(
@@ -510,19 +513,43 @@ def snapshot_refs(cwd):
 READONLY_STATUS_LIMIT = 500
 
 
+def _in_git_worktree(cwd):
+    """Return True when cwd or any ancestor contains a .git file or directory."""
+    try:
+        current = Path(cwd).resolve()
+    except OSError:
+        current = Path(os.path.abspath(cwd))
+    for directory in (current, *current.parents):
+        dot_git = directory / '.git'
+        try:
+            if dot_git.exists() or dot_git.is_symlink():
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def readonly_state(cwd):
     """What a read-only run must leave as it was, or None outside a git work tree.
 
     HEAD, branch refs and every `git status` entry with the size and mtime of its path,
     so a further write to a file that was already modified is noticed too. Ignored
-    files are not covered.
+    files are not covered. Inside a git work tree, git errors fail closed by returning
+    {'unverified': <summary>} instead of None.
     """
+    if not _in_git_worktree(cwd):
+        return None
     try:
         status = git(cwd, 'status', '--porcelain=v1', '-z', '--untracked-files=normal')
-        head = run_safe_git(cwd, 'rev-parse', '--verify', '-q', 'HEAD', timeout=30).stdout.strip() or None
+        head_res = run_safe_git(cwd, 'rev-parse', '--verify', '-q', 'HEAD', timeout=30)
+        if head_res.returncode not in (0, 1):
+            detail = (head_res.stderr or '').strip()[:500] or f'exit={head_res.returncode}'
+            return {'unverified': f'Git HEAD 读取失败：{detail}'}
+        head = (head_res.stdout.strip() or None) if head_res.returncode == 0 else None
         refs = snapshot_refs(cwd)
-    except (HubError, OSError, subprocess.SubprocessError):
-        return None
+    except (HubError, OSError, subprocess.SubprocessError) as error:
+        summary = str(error).strip()[:500] or type(error).__name__
+        return {'unverified': summary}
     files, tokens = {}, iter(status.split('\0'))
     truncated = False
     for token in tokens:

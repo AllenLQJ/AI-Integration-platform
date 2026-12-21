@@ -88,6 +88,58 @@ class ReadonlyWatchTests(unittest.TestCase):
             time.sleep(.02)
         self.assertNotIn('workspace_modified', self.service.call('get_result', {'task_id': task['id']}))
 
+    def test_readonly_state_returns_none_outside_git(self):
+        from agent_hub.workspaces import readonly_state
+
+        plain = Path(self.tmp.name) / 'plain_direct'
+        plain.mkdir()
+        self.assertIsNone(readonly_state(plain))
+
+    def test_git_failure_at_start_reports_unverified(self):
+        from agent_hub.models import HubError
+
+        with patch('agent_hub.workspaces.git', side_effect=HubError('INVALID_WORKSPACE', 'filter probe failed')), \
+             patch('agent_hub.workspace_integrity.readonly_changes', side_effect=AssertionError('must not diff unverified')):
+            ident, result = self.run_task('fail-start')
+        modified = result['workspace_modified']
+        self.assertEqual(modified['status'], 'unverified')
+        self.assertIn('filter probe failed', modified['error'])
+        self.assertEqual(modified['note'], '无法核实只读任务是否改动了工作目录，请人工核对')
+        events = self.service.store.events(ident, 0, 200)['events']
+        self.assertTrue(any(
+            e['kind'] == 'system'
+            and e['data'].get('workspace_modified', {}).get('status') == 'unverified'
+            for e in events
+        ))
+
+    def test_git_failure_at_end_reports_unverified(self):
+        from agent_hub import workspaces
+        from agent_hub.models import HubError
+
+        real_git = workspaces.git
+        calls = {'count': 0}
+
+        def fail_on_after(cwd, *args, **kwargs):
+            calls['count'] += 1
+            # First two git() calls happen in before snapshot (status + snapshot_refs).
+            if calls['count'] >= 3:
+                raise HubError('INVALID_WORKSPACE', 'git failed after run')
+            return real_git(cwd, *args, **kwargs)
+
+        with patch('agent_hub.workspaces.git', side_effect=fail_on_after), \
+             patch('agent_hub.workspace_integrity.readonly_changes', side_effect=AssertionError('must not diff unverified')):
+            ident, result = self.run_task('fail-end')
+        modified = result['workspace_modified']
+        self.assertEqual(modified['status'], 'unverified')
+        self.assertIn('git failed after run', modified['error'])
+        self.assertEqual(modified['note'], '无法核实只读任务是否改动了工作目录，请人工核对')
+        events = self.service.store.events(ident, 0, 200)['events']
+        self.assertTrue(any(
+            e['kind'] == 'system'
+            and e['data'].get('workspace_modified', {}).get('status') == 'unverified'
+            for e in events
+        ))
+
 
 if __name__ == '__main__':
     unittest.main()

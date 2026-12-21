@@ -894,6 +894,62 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertTrue(result.get('merge_blocked'))
         self.assertTrue(task.get('workspace_quarantined'))
 
+    def test_deleted_and_moved_replace_refs_during_task_block_merge(self):
+        service = Service(self.root / 'data_replace_del_move', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+        base_sha = git(self.repo, 'rev-parse', 'HEAD').decode('utf-8').strip()
+        git(self.repo, 'update-ref', 'refs/replace/to-delete', base_sha)
+        git(self.repo, 'update-ref', 'refs/replace/to-move', base_sha)
+
+        def mutate_replace_refs(task):
+            target = Path(task['workspace'])
+            (target / 'tracked.txt').write_text('base\nnew\n', encoding='utf-8')
+            git(target, 'commit', '-qam', 'new commit')
+            new_sha = git(target, 'rev-parse', 'HEAD').decode('utf-8').strip()
+            git(target, 'update-ref', '-d', 'refs/replace/to-delete')
+            git(target, 'update-ref', 'refs/replace/to-move', new_sha)
+
+        task, result, _ = self._run_edit_task(service, 'req-replace-del-move', mutate_replace_refs)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'changed', info)
+        self.assertEqual(
+            [(i['ref'], i['change']) for i in info['changed']],
+            [('refs/replace/to-delete', 'deleted'), ('refs/replace/to-move', 'moved')],
+        )
+        self.assertFalse(info.get('attributed'))
+        self.assertIs(info.get('merge_blocked'), True)
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+
+    def test_ref_integrity_check_error_blocks_merge_without_quarantine(self):
+        cases = [
+            ('hub_error', HubError('INVALID_WORKSPACE', 'Git filter 配置探测失败：exit=128')),
+            ('os_error', OSError('git binary missing')),
+            ('timeout', subprocess.TimeoutExpired(['git', 'for-each-ref'], 30)),
+        ]
+        for name, exc in cases:
+            with self.subTest(case=name):
+                service = Service(self.root / ('data_ref_err_' + name), {'fake': _CallbackAdapter(lambda task: None)})
+                self.addCleanup(service.close)
+                with patch.object(service.workspaces, 'check_ref_integrity', side_effect=exc):
+                    task, result, events = self._run_edit_task(service, 'req-ref-err-' + name, lambda task: None)
+                self.assertEqual(task['state'], 'succeeded')
+                self.assertFalse(task.get('workspace_quarantined'))
+                self.assertIs(result.get('merge_blocked'), True)
+                self.assertIs(task.get('merge_blocked'), True)
+                info = result['ref_integrity']
+                self.assertEqual(info['status'], 'error')
+                self.assertEqual(info['changed'], [])
+                self.assertIs(info.get('merge_blocked'), True)
+                self.assertIn('引用快照比对失败', info['note'])
+                self.assertTrue(info['error'])
+                self.assertTrue(any(
+                    e['kind'] == 'system'
+                    and e['data'].get('event') == 'ref_integrity_warning'
+                    and e['data'].get('merge_blocked') is True
+                    for e in events
+                ))
+
     def test_filter_probe_fail_closed_on_errors_and_unexpected_exit_codes(self):
         from agent_hub import workspaces
 
