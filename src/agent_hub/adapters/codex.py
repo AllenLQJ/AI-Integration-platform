@@ -10,6 +10,23 @@ _READONLY_PROMPT_CONSTRAINT = (
 )
 
 
+def _extract_error_message(event):
+    if not isinstance(event, dict):
+        return None
+    event_type = event.get('type')
+    if event_type == 'turn.failed':
+        err = event.get('error')
+        if isinstance(err, dict):
+            msg = err.get('message')
+            if isinstance(msg, str) and msg.strip():
+                return msg
+    elif event_type == 'error':
+        msg = event.get('message')
+        if isinstance(msg, str) and msg.strip():
+            return msg
+    return None
+
+
 class Codex(CLI):
     def permission_policy(self, mode):
         if mode == 'read_only' and self._unsandboxed_readonly():
@@ -100,6 +117,27 @@ class Codex(CLI):
             return args + ['--', task['resume_session'], prompt]
         return args + ['--', prompt]
 
+    def failure_detail(self, out, err):
+        last_turn_failed = None
+        last_error = None
+        if isinstance(out, str):
+            for line in out.splitlines():
+                try:
+                    event = json.loads(line)
+                except ValueError:
+                    continue
+                msg = _extract_error_message(event)
+                if msg is None:
+                    continue
+                if event.get('type') == 'turn.failed':
+                    last_turn_failed = msg
+                else:
+                    last_error = msg
+        chosen = last_turn_failed if last_turn_failed is not None else last_error
+        if chosen is not None:
+            return chosen[:1000]
+        return super().failure_detail(out, err)
+
     def parse(self, output):
         answer, session, completed = [], None, False
         for line in output.splitlines():
@@ -107,12 +145,16 @@ class Codex(CLI):
                 event = json.loads(line)
             except ValueError:
                 continue
+            if not isinstance(event, dict):
+                continue
             if event.get('type') == 'thread.started': session = event.get('thread_id')
             if event.get('type') == 'turn.completed': completed = True
             if event.get('type') == 'turn.failed':
-                raise HubError('CLI_FAILED', 'Codex turn.failed')
+                msg = _extract_error_message(event)
+                raise HubError('CLI_FAILED', f'Codex turn.failed: {msg}' if msg else 'Codex turn.failed')
             item = event.get('item', {})
-            if item.get('type') == 'agent_message': answer.append(item.get('text', ''))
+            if isinstance(item, dict) and item.get('type') == 'agent_message':
+                answer.append(item.get('text', ''))
         if not completed:
             raise HubError('INVALID_OUTPUT', 'Codex 没有返回完成事件')
         return {'answer': '\n'.join(answer), 'session_id': session}

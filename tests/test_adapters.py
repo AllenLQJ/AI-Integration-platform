@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 from agent_hub.adapters.codex import Codex
 from agent_hub.adapters.claude import Claude
 from agent_hub.adapters.muse import Muse
@@ -390,5 +391,84 @@ class AdapterTests(unittest.TestCase):
         answer, links = Muse.answer_with_links(rows, reply)
         self.assertEqual(len(links), 1)
         self.assertEqual(answer.count(links[0]), 1)
+
+    def test_codex_failure_detail_from_stdout_and_fallback(self):
+        adapter = Codex('codex.exe')
+        real_stdout = '\n'.join([
+            json.dumps({'type': 'error', 'message': 'You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 4:32 AM.'}),
+            json.dumps({'type': 'turn.failed', 'error': {'message': 'You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro) or try again at 4:32 AM.'}}),
+        ])
+        real_stderr = 'Reading additional input from stdin. Close stdin to start the turn.'
+        logs = {'stdout': 'out.log', 'stderr': 'err.log'}
+        task = {'workspace': '.', 'deadline': None, 'log_dir': '.', 'prompt': 'hi', 'mode': 'read_only'}
+
+        with mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
+             mock.patch('agent_hub.adapters.base.run_process', return_value=(1, real_stdout, real_stderr, logs)):
+            with self.assertRaises(HubError) as caught:
+                adapter.run(task, cancel=None, event=lambda *_: None)
+        self.assertEqual(caught.exception.code, 'CLI_FAILED')
+        self.assertIn('usage limit', str(caught.exception))
+        self.assertNotIn('Reading additional input', str(caught.exception))
+        self.assertEqual(caught.exception.details['exit_code'], 1)
+        self.assertEqual(caught.exception.details['artifacts']['logs'], logs)
+
+        # stdout 无 error 事件时退回 stderr 末尾
+        no_err_stdout = '\n'.join([json.dumps({'type': 'thread.started', 'thread_id': 't1'}), 'plain text'])
+        with mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
+             mock.patch('agent_hub.adapters.base.run_process', return_value=(2, no_err_stdout, 'x' * 1200 + 'TAIL', logs)):
+            with self.assertRaises(HubError) as caught:
+                adapter.run(task, cancel=None, event=lambda *_: None)
+        self.assertEqual(caught.exception.code, 'CLI_FAILED')
+        self.assertTrue(str(caught.exception).endswith('TAIL'))
+        self.assertEqual(len(str(caught.exception).split(': ', 1)[1]), 1000)
+
+        # 优先级（最后一条 turn.failed > 最后一条 error）与异常行容错、截断
+        mixed_stdout = '\n'.join([
+            'not json',
+            '{bad json',
+            '123',
+            '["list"]',
+            json.dumps({'type': 'error', 'message': 'first error'}),
+            json.dumps({'type': 'error', 'message': 999}),
+            json.dumps({'type': 'turn.failed', 'error': 'not a dict'}),
+            json.dumps({'type': 'turn.failed', 'error': {'message': 'first fail'}}),
+            json.dumps({'type': 'error', 'message': 'second error'}),
+            json.dumps({'type': 'turn.failed', 'error': {'message': 'last fail ' + 'a' * 1050}}),
+        ])
+        detail = adapter.failure_detail(mixed_stdout, 'stderr fallback')
+        self.assertTrue(detail.startswith('last fail '))
+        self.assertEqual(len(detail), 1000)
+
+        error_only_stdout = '\n'.join([
+            json.dumps({'type': 'error', 'message': 'e1'}),
+            json.dumps({'type': 'error', 'message': 'e2'}),
+            json.dumps({'type': 'turn.failed'}),
+        ])
+        self.assertEqual(adapter.failure_detail(error_only_stdout, 'stderr fallback'), 'e2')
+
+    def test_codex_parse_turn_failed_message(self):
+        adapter = Codex('codex.exe')
+        with self.assertRaises(HubError) as caught:
+            adapter.parse(json.dumps({'type': 'turn.failed', 'error': {'message': 'usage limit reached'}}))
+        self.assertEqual(caught.exception.code, 'CLI_FAILED')
+        self.assertIn('usage limit reached', str(caught.exception))
+
+        with self.assertRaises(HubError) as caught_empty:
+            adapter.parse(json.dumps({'type': 'turn.failed'}))
+        self.assertEqual(caught_empty.exception.code, 'CLI_FAILED')
+        self.assertEqual(str(caught_empty.exception), 'Codex turn.failed')
+
+    def test_other_adapter_rc_nonzero_keeps_stderr_behavior(self):
+        claude = Claude('claude.exe')
+        stdout = json.dumps({'type': 'turn.failed', 'error': {'message': 'should be ignored by Claude'}})
+        stderr = 'claude stderr reason'
+        logs = {'stdout': 'out.log', 'stderr': 'err.log'}
+        task = {'workspace': '.', 'deadline': None, 'log_dir': '.', 'prompt': 'hi', 'mode': 'read_only'}
+        with mock.patch('agent_hub.adapters.base.executable_available', return_value=True), \
+             mock.patch('agent_hub.adapters.base.run_process', return_value=(1, stdout, stderr, logs)):
+            with self.assertRaises(HubError) as caught:
+                claude.run(task, cancel=None, event=lambda *_: None)
+        self.assertEqual(caught.exception.code, 'CLI_FAILED')
+        self.assertEqual(str(caught.exception), '执行器退出码 1: claude stderr reason')
 
 if __name__ == '__main__': unittest.main()

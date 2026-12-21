@@ -123,6 +123,9 @@ class CLI:
         with self.pinned_executable() as resolved:
             return self._run(resolved, task, cancel, event)
 
+    def failure_detail(self, out, err):
+        return err[-1000:]
+
     def _run(self, resolved, task, cancel, event):
         if not executable_available(resolved):
             raise self.unavailable(resolved, 'not found')
@@ -144,7 +147,7 @@ class CLI:
             # failures propagate with their own codes.
             raise self.unavailable(resolved, str(error)) from error.cause
         if rc:
-            raise HubError('CLI_FAILED', '执行器退出码 ' + str(rc) + ': ' + err[-1000:],
+            raise HubError('CLI_FAILED', '执行器退出码 ' + str(rc) + ': ' + self.failure_detail(out, err),
                            {'exit_code': rc, 'artifacts': {'logs': logs}})
         try: result = self.parse(out)
         except HubError as error:
