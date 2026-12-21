@@ -28,7 +28,7 @@
 ## checkpoint 与恢复
 
 - **写法**：`record_activity(task_id=<批次根任务>, activity={"kind": "system", "title": "batch-checkpoint:<item>:<stage>", "text": <JSON>}, controller_id=..., controller_epoch=...)`。JSON 含：请求键、完整请求参数、任务 ID、模型家族、B/C、证据、返工次数、已用和预留预算、下一步。
-- **先查后派**：新会话先读 checkpoint（`get_work_item(include_events=true)`）和任务状态。有结果就复用；只有意图没有结果，就按 checkpoint 里的**原样参数**重放同一请求键（Hub 已受理则返回原任务，等于对账）。禁止改参数或换键；遇到 `REQUEST_CONFLICT` 就停。（Hub 的幂等摘要包含 prompt 全文，措辞一变就冲突。）
+- **先查后派**：新会话先用 `get_events(task_id=<批次根任务>, after_seq=0, limit=200)` 按 `next_seq` 翻页至 `events` 为空，筛选 `data.title` 以 `batch-checkpoint:` 开头的 activity 事件读出全部 checkpoint（不用 `get_work_item(include_events=true)`，因其每个 attempt 只带最新 20 条事件，易被工具事件挤掉早先的 checkpoint），再查任务状态。有结果就复用；只有意图没有结果，就按 checkpoint 里的**原样参数**重放同一请求键（Hub 已受理则返回原任务，等于对账）。禁止改参数或换键；遇到 `REQUEST_CONFLICT` 就停。（Hub 的幂等摘要包含 prompt 全文，措辞一变就冲突。）
 - **接管**：确认旧会话已关闭 → `claim_controller` → 核对 stage 头等于最新 checkpoint 记录的值。旧主控的 epoch 失效后写不了 checkpoint，按「先记意图再派发」也就派不出任务。
 - **结果不明**：只查证（`reconcile_task`），不重发。
 
