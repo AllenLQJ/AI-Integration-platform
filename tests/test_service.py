@@ -864,4 +864,66 @@ class ExecutionOutputTests(unittest.TestCase):
                 finally:
                     service.close()
 
+    def test_get_work_item_include_events_and_argument_validation(self):
+        class RichFake(Fake):
+            def run(self, task, cancel, event):
+                event('tool', {'name': 'exec', 'operation': {'command_display': 'echo hi'}})
+                event('message', {'message': 'm' * 1500})
+                return {'answer': 'ok'}
+
+        service = Service(self.root / 'wi-events', {'fake': RichFake()}, per_agent_concurrency={'fake': 0})
+        try:
+            from hub_fixtures import with_work_item
+            task = service.call('submit_task', with_work_item(
+                service, dict(request_id='wi-1', agent='fake', prompt='work', cwd=str(self.root), mode='read_only')))
+            service.execute(service.store.get(task['id']), threading.Event())
+
+            # Omitted include_events: full result (backwards-compatible for internal callers).
+            default_item = service.call('get_work_item', {'task_id': task['id']})
+            default_kinds = [e['kind'] for e in default_item['attempts'][0]['events']]
+            self.assertIn('tool', default_kinds)
+            self.assertNotIn('events_omitted', default_item['attempts'][0])
+
+            # include_events=True: full result.
+            full_item = service.call('get_work_item', {'task_id': task['id'], 'include_events': True})
+            self.assertEqual(full_item, default_item)
+
+            # include_events=False: compact result matching MCP default.
+            compact_item = service.call('get_work_item', {'task_id': task['id'], 'include_events': False})
+            compact_attempt = compact_item['attempts'][0]
+            self.assertEqual(compact_attempt['events_omitted'], {'tool': 1})
+            self.assertNotIn('tool', [e['kind'] for e in compact_attempt['events']])
+            self.assertIn('include_events', compact_item['events_hint'])
+
+            # Non-bool include_events or unknown parameters -> INVALID_ARGUMENT (not TypeError).
+            for bad in ({'task_id': task['id'], 'include_events': 'true'},
+                        {'task_id': task['id'], 'include_events': 1},
+                        {'task_id': task['id'], 'include_events': None},
+                        {'task_id': task['id'], 'unknown_arg': 1},
+                        {'include_events': False}):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(HubError) as ctx:
+                        service.call('get_work_item', bad)
+                    self.assertEqual(ctx.exception.code, 'INVALID_ARGUMENT')
+        finally:
+            service.close()
+
+    def test_get_events_argument_validation(self):
+        from hub_fixtures import with_work_item
+        service = Service(self.root / 'ev-val', {'fake': Fake()}, per_agent_concurrency={'fake': 0})
+        try:
+            task = service.call('submit_task', with_work_item(
+                service, dict(request_id='ev-val', agent='fake', prompt='work', cwd=str(self.root), mode='read_only')))
+            for bad in ({'task_id': task['id'], 'unknown_arg': 1},
+                        {'task_id': task['id'], 'limit': 'bad'},
+                        {'task_id': task['id'], 'limit': True},
+                        {'task_id': task['id'], 'after_seq': None},
+                        {}):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(HubError) as ctx:
+                        service.call('get_events', bad)
+                    self.assertEqual(ctx.exception.code, 'INVALID_ARGUMENT')
+        finally:
+            service.close()
+
 if __name__ == '__main__': unittest.main()

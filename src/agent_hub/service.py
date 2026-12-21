@@ -14,6 +14,7 @@ from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, validate_base_ref, workspace_key
 from .verification import Verification, validate
 from .scheduler import EXECUTION_LOST_GRACE_SECONDS, SchedulerMixin
+from .work_item_view import compact_work_item
 from .workspace_integrity import WorkspaceIntegrityMixin
 
 
@@ -114,9 +115,27 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             return agents if verbose else {name: self._compact_diagnosis(info) for name, info in agents.items()}
         # Pure SQLite snapshot reads: they do not need the scheduler/submit lock.
         if tool == 'get_work_item':
-            return self.verification.work_item(**arguments)
+            if (not isinstance(arguments, dict)
+                    or set(arguments) - {'task_id', 'include_events'}
+                    or not isinstance(arguments.get('task_id'), str)):
+                raise HubError('INVALID_ARGUMENT', 'get_work_item 参数不正确')
+            include_events = arguments.get('include_events', True)
+            if type(include_events) is not bool:
+                raise HubError('INVALID_ARGUMENT', 'include_events 须为布尔值')
+            item = self.verification.work_item(task_id=arguments['task_id'])
+            return item if include_events else compact_work_item(item)
         if tool == 'get_events':
-            return dict(self.store.events(**arguments), contract_version='1.0')
+            if (not isinstance(arguments, dict)
+                    or set(arguments) - {'task_id', 'after_seq', 'limit'}
+                    or not isinstance(arguments.get('task_id'), str)):
+                raise HubError('INVALID_ARGUMENT', 'get_events 参数不正确')
+            for key in ('after_seq', 'limit'):
+                if key in arguments and (type(arguments[key]) is bool or not isinstance(arguments[key], int)):
+                    raise HubError('INVALID_ARGUMENT', 'get_events 参数不正确')
+            try:
+                return dict(self.store.events(**arguments), contract_version='1.0')
+            except (TypeError, ValueError):
+                raise HubError('INVALID_ARGUMENT', 'get_events 参数不正确') from None
         handler = self._locked_tools.get(tool)
         if handler is None:
             raise HubError('UNKNOWN_TOOL', '未知工具')

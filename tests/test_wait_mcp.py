@@ -182,3 +182,14 @@ class ThreadedToolTests(unittest.TestCase):
                          {'request_id', 'agent', 'prompt', 'cwd', 'mode'})
         # Direct callers still get the synchronous function.
         self.assertFalse(asyncio.iscoroutinefunction(mcp_server.get_task))
+
+    def test_get_work_item_forwards_include_events_without_recompacting(self):
+        from unittest.mock import patch
+        from agent_hub import mcp_server
+
+        sentinel = {'attempts': [{'events': [{'kind': 'tool', 'seq': 1, 'data': {}}]}]}
+        with patch.object(mcp_server, 'invoke', return_value=sentinel) as mocked:
+            self.assertIs(mcp_server.get_work_item('t1'), sentinel)
+            mocked.assert_called_with('get_work_item', {'task_id': 't1', 'include_events': False})
+            self.assertIs(mcp_server.get_work_item('t1', include_events=True), sentinel)
+            mocked.assert_called_with('get_work_item', {'task_id': 't1', 'include_events': True})

@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import urlsplit
 from pathlib import Path
@@ -21,6 +22,27 @@ def daemon_environment(environ=None):
     environ = os.environ if environ is None else environ
     return {key: value for key, value in environ.items()
             if key.upper() not in SESSION_ENV_NAMES and not key.upper().startswith(SESSION_ENV_PREFIXES)}
+
+
+def _http_error_to_hub_error(exc):
+    """Convert an urllib HTTPError into a HubError, preserving daemon JSON error payloads."""
+    try:
+        raw = exc.read()
+    except OSError:
+        raw = b''
+    text = raw.decode('utf-8', 'replace') if isinstance(raw, (bytes, bytearray)) else str(raw or '')
+    try:
+        payload = json.loads(text)
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict) and isinstance(payload.get('error'), dict):
+        err = payload['error']
+        code, message = err.get('code'), err.get('message')
+        if isinstance(code, str) and code and isinstance(message, str):
+            return HubError(code, message, err.get('details'))
+    snippet = text.strip()[:200]
+    detail = f'HTTP {exc.code}: {snippet}' if snippet else f'HTTP {exc.code}'
+    return HubError('HTTP_ERROR', detail)
 
 
 class Client:
@@ -87,7 +109,10 @@ class Client:
         # Mutating calls are never automatically retried after uncertain transport errors.
         # reconcile_task probe deadline is up to 24s; HTTP timeout must exceed the service bound.
         timeout = 45 if tool == 'reconcile_task' else 15
-        response = self.request('/rpc', {'tool': tool, 'arguments': arguments or {}}, timeout=timeout)
+        try:
+            response = self.request('/rpc', {'tool': tool, 'arguments': arguments or {}}, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            raise _http_error_to_hub_error(exc) from None
         if 'error' in response:
             raise HubError(response['error']['code'], response['error']['message'], response['error'].get('details'))
         return response['result']
