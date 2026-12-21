@@ -12,20 +12,29 @@ Coverage:
   inspecting call sites, so functions defined above imports or using aliases /
   from-imports are still checked.
 - Conservative external-command policy across `subprocess.*` (`run`, `Popen`,
-  `call`, `check_call`, `check_output`, `getoutput`, `getstatusoutput`) and
-  `os.*` (`system`, `popen`, `exec*`, `spawn*`) with no data-flow tracking:
-  - Literal list/tuple argv whose first element is a string literal: if its
+  `call`, `check_call`, `check_output`, `getoutput`, `getstatusoutput`,
+  including `executable=...` keyword overrides), `os.*` (`system`, `popen`,
+  `exec*`, `spawn*`, `posix_spawn`, `posix_spawnp`), and `asyncio`
+  (`create_subprocess_exec`, `create_subprocess_shell`) with no data-flow
+  tracking:
+  - Wildcard imports (`from subprocess import *`, `from asyncio import *`) are
+    rejected directly; explicit imports are required.
+  - Literal list/tuple argv whose first element is a string literal (and for
+    `os.posix_spawn`/`os.posix_spawnp`, both literal `path` and `argv[0]`; for
+    `subprocess.*(..., executable=...)`, literal `executable` as well): if its
     basename is `git` or `git.exe` (including absolute POSIX/Windows paths),
     the call site `(path, qualname)` must be in `ALLOWED_DIRECT_GIT_SUBPROCESS`;
     otherwise it is allowed.
   - Literal command string (e.g., `os.system`, `os.popen`, `os.exec*`,
-    `subprocess.getoutput`, or string argv in `subprocess.*`): if its leading
-    token basename is `git` or `git.exe`, it must be in
-    `ALLOWED_DIRECT_GIT_SUBPROCESS`; otherwise it is allowed.
+    `subprocess.getoutput`, `asyncio.create_subprocess_shell`, or string argv
+    in `subprocess.*`): if its leading token basename is `git` or `git.exe`,
+    it must be in `ALLOWED_DIRECT_GIT_SUBPROCESS`; otherwise it is allowed.
+  - Literal program string in `asyncio.create_subprocess_exec`: checked by
+    executable basename (`git` / `git.exe`).
   - All other command forms (variables, expressions, concatenations, call
-    results, lists with non-literal first element, `os.spawn*`, etc.) are
-    conservatively rejected unless the call site `(path, qualname)` is
-    registered with a reason in `ALLOWED_DYNAMIC_COMMANDS`.
+    results, lists with non-literal first element, non-literal `executable=`,
+    `os.spawn*`, etc.) are conservatively rejected unless the call site
+    `(path, qualname)` is registered with a reason in `ALLOWED_DYNAMIC_COMMANDS`.
 - Dynamic `mcp` imports via `importlib.import_module('mcp...')` and
   `__import__('mcp...')` when given literal string arguments.
 
@@ -35,9 +44,13 @@ the code):
   `getattr(importlib, 'import_module')`, passing `subprocess.run` through
   callbacks/variables, `exec`/`eval`).
 - Non-literal arguments to `importlib.import_module(...)` / `__import__(...)`,
-  or `shell=...` when the value is not a literal `True`.
+  `shell=...` when the value is not a literal `True`, or `**kwargs` unpacking
+  hiding `executable=` / `shell=True`.
 - Non-standard executable wrappers/symlinks or prefixed shell invocations
   (e.g., `env git status` or `git-wrapper`).
+- Other process-spawning APIs outside the checked sets (e.g., `pty.spawn`,
+  `asyncio.subprocess` submodule imports, `multiprocessing`, `ctypes`/`cffi`,
+  or `from os import *`).
 """
 import ast
 from collections.abc import Mapping
@@ -108,6 +121,14 @@ OS_SHELL_CALL_NAMES = frozenset({
     'system',
     'popen',
 })
+
+OS_POSIX_SPAWN_CALL_NAMES = frozenset({
+    'posix_spawn',
+    'posix_spawnp',
+})
+
+ASYNCIO_EXEC_CALL_NAME = 'create_subprocess_exec'
+ASYNCIO_SHELL_CALL_NAME = 'create_subprocess_shell'
 
 _FIRST_CMD_TOKEN_RE = re.compile(r'^\s*(?:"([^"]+)"|\'([^\']+)\'|([^\s;&|]+))')
 
@@ -307,7 +328,29 @@ def _find_shell_true_calls(source: str, rel_path: str) -> list[str]:
 
 
 def _is_os_command_name(name: str) -> bool:
-    return name in OS_SHELL_CALL_NAMES or name.startswith(('exec', 'spawn'))
+    return (
+        name in OS_SHELL_CALL_NAMES
+        or name in OS_POSIX_SPAWN_CALL_NAMES
+        or name.startswith(('exec', 'spawn'))
+    )
+
+
+def _get_kwarg(node: ast.Call, names: tuple[str, ...]) -> ast.expr | None:
+    for kw in node.keywords:
+        if kw.arg in names:
+            return kw.value
+    return None
+
+
+def _is_literal_str_argv(node: ast.expr | None) -> str | None:
+    if (
+        isinstance(node, (ast.List, ast.Tuple))
+        and node.elts
+        and isinstance(node.elts[0], ast.Constant)
+        and isinstance(node.elts[0].value, str)
+    ):
+        return node.elts[0].value
+    return None
 
 
 def _is_git_executable(token: str) -> bool:
@@ -333,6 +376,10 @@ class _ExternalCommandVisitor(ast.NodeVisitor):
         subprocess_funcs: set[str],
         os_aliases: set[str],
         os_funcs: set[str],
+        os_posix_spawn_funcs: set[str],
+        asyncio_aliases: set[str],
+        asyncio_exec_funcs: set[str],
+        asyncio_shell_funcs: set[str],
     ):
         self.rel_path = rel_path
         self.allowlist = allowlist
@@ -342,6 +389,10 @@ class _ExternalCommandVisitor(ast.NodeVisitor):
         self.subprocess_funcs = subprocess_funcs
         self.os_aliases = os_aliases
         self.os_funcs = os_funcs
+        self.os_posix_spawn_funcs = os_posix_spawn_funcs
+        self.asyncio_aliases = asyncio_aliases
+        self.asyncio_exec_funcs = asyncio_exec_funcs
+        self.asyncio_shell_funcs = asyncio_shell_funcs
         self.violations: list[str] = []
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -377,57 +428,52 @@ class _ExternalCommandVisitor(ast.NodeVisitor):
         self.scope_stack.pop()
 
     def visit_Call(self, node: ast.Call):
-        if self._is_external_command_call(node):
-            self._check_command_call(node)
+        kind = self._classify_command_call(node)
+        if kind is not None:
+            self._check_command_call(node, kind)
         self.generic_visit(node)
 
-    def _is_external_command_call(self, node: ast.Call) -> bool:
+    def _classify_command_call(self, node: ast.Call) -> str | None:
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             base = node.func.value.id
             attr = node.func.attr
             if base in self.subprocess_aliases and attr in SUBPROCESS_CALL_NAMES:
-                return True
-            if base in self.os_aliases and _is_os_command_name(attr):
-                return True
-            return False
+                return 'subprocess'
+            if base in self.os_aliases:
+                if attr in OS_POSIX_SPAWN_CALL_NAMES:
+                    return 'os_posix_spawn'
+                if _is_os_command_name(attr):
+                    return 'os_other'
+            if base in self.asyncio_aliases:
+                if attr == ASYNCIO_EXEC_CALL_NAME:
+                    return 'asyncio_exec'
+                if attr == ASYNCIO_SHELL_CALL_NAME:
+                    return 'asyncio_shell'
+            return None
         if isinstance(node.func, ast.Name):
-            return node.func.id in self.subprocess_funcs or node.func.id in self.os_funcs
-        return False
+            name = node.func.id
+            if name in self.subprocess_funcs:
+                return 'subprocess'
+            if name in self.os_posix_spawn_funcs:
+                return 'os_posix_spawn'
+            if name in self.os_funcs:
+                return 'os_other'
+            if name in self.asyncio_exec_funcs:
+                return 'asyncio_exec'
+            if name in self.asyncio_shell_funcs:
+                return 'asyncio_shell'
+        return None
 
-    def _check_command_call(self, node: ast.Call) -> None:
-        enclosing = '.'.join(self.scope_stack) if self.scope_stack else '<module>'
-        cmd = node.args[0] if node.args else None
-        if cmd is None:
-            for kw in node.keywords:
-                if kw.arg in ('args', 'cmd', 'command', 'path', 'file'):
-                    cmd = kw.value
-                    break
+    def _report_git_violation(self, node: ast.Call, enclosing: str) -> None:
+        if (self.rel_path, enclosing) not in self.allowlist:
+            self.violations.append(
+                f'{self.rel_path}:{node.lineno} (in {enclosing}): direct subprocess/shell call invoking "git" '
+                f'(use run_safe_git / popen_safe_git / git from agent_hub.workspaces instead; '
+                f'if a low-level git wrapper truly requires direct subprocess invocation, register '
+                f'({self.rel_path!r}, {enclosing!r}) in ALLOWED_DIRECT_GIT_SUBPROCESS in tests/test_architecture.py)'
+            )
 
-        if (
-            isinstance(cmd, (ast.List, ast.Tuple))
-            and cmd.elts
-            and isinstance(cmd.elts[0], ast.Constant)
-            and isinstance(cmd.elts[0].value, str)
-        ):
-            if _is_git_executable(cmd.elts[0].value) and (self.rel_path, enclosing) not in self.allowlist:
-                self.violations.append(
-                    f'{self.rel_path}:{node.lineno} (in {enclosing}): direct subprocess/shell call invoking "git" '
-                    f'(use run_safe_git / popen_safe_git / git from agent_hub.workspaces instead; '
-                    f'if a low-level git wrapper truly requires direct subprocess invocation, register '
-                    f'({self.rel_path!r}, {enclosing!r}) in ALLOWED_DIRECT_GIT_SUBPROCESS in tests/test_architecture.py)'
-                )
-            return
-
-        if isinstance(cmd, ast.Constant) and isinstance(cmd.value, str):
-            if _command_string_starts_with_git(cmd.value) and (self.rel_path, enclosing) not in self.allowlist:
-                self.violations.append(
-                    f'{self.rel_path}:{node.lineno} (in {enclosing}): direct subprocess/shell call invoking "git" '
-                    f'(use run_safe_git / popen_safe_git / git from agent_hub.workspaces instead; '
-                    f'if a low-level git wrapper truly requires direct subprocess invocation, register '
-                    f'({self.rel_path!r}, {enclosing!r}) in ALLOWED_DIRECT_GIT_SUBPROCESS in tests/test_architecture.py)'
-                )
-            return
-
+    def _report_dynamic_violation(self, node: ast.Call, enclosing: str) -> None:
         if not self.dynamic_allowlist.get((self.rel_path, enclosing)):
             self.violations.append(
                 f'{self.rel_path}:{node.lineno} (in {enclosing}): unregistered dynamic external command call '
@@ -436,6 +482,69 @@ class _ExternalCommandVisitor(ast.NodeVisitor):
                 f'verify the command and register ({self.rel_path!r}, {enclosing!r}): "<reason>" in '
                 f'ALLOWED_DYNAMIC_COMMANDS in tests/test_architecture.py)'
             )
+
+    def _check_command_call(self, node: ast.Call, kind: str) -> None:
+        enclosing = '.'.join(self.scope_stack) if self.scope_stack else '<module>'
+
+        if kind == 'os_posix_spawn':
+            path_arg = node.args[0] if len(node.args) >= 1 else _get_kwarg(node, ('path', 'file'))
+            argv_arg = node.args[1] if len(node.args) >= 2 else _get_kwarg(node, ('argv',))
+            if not (isinstance(path_arg, ast.Constant) and isinstance(path_arg.value, str)):
+                self._report_dynamic_violation(node, enclosing)
+                return
+            if _is_git_executable(path_arg.value):
+                self._report_git_violation(node, enclosing)
+                return
+            argv0 = _is_literal_str_argv(argv_arg)
+            if argv0 is None:
+                self._report_dynamic_violation(node, enclosing)
+                return
+            if _is_git_executable(argv0):
+                self._report_git_violation(node, enclosing)
+            return
+
+        if kind == 'asyncio_exec':
+            program = node.args[0] if node.args else _get_kwarg(node, ('program',))
+            if isinstance(program, ast.Constant) and isinstance(program.value, str):
+                if _is_git_executable(program.value):
+                    self._report_git_violation(node, enclosing)
+                return
+            self._report_dynamic_violation(node, enclosing)
+            return
+
+        if kind == 'asyncio_shell':
+            cmd = node.args[0] if node.args else _get_kwarg(node, ('cmd',))
+            if isinstance(cmd, ast.Constant) and isinstance(cmd.value, str):
+                if _command_string_starts_with_git(cmd.value):
+                    self._report_git_violation(node, enclosing)
+                return
+            self._report_dynamic_violation(node, enclosing)
+            return
+
+        if kind == 'subprocess':
+            exe_kw = _get_kwarg(node, ('executable',))
+            if exe_kw is not None and not (isinstance(exe_kw, ast.Constant) and exe_kw.value is None):
+                if isinstance(exe_kw, ast.Constant) and isinstance(exe_kw.value, str):
+                    if _is_git_executable(exe_kw.value):
+                        self._report_git_violation(node, enclosing)
+                        return
+                else:
+                    self._report_dynamic_violation(node, enclosing)
+                    return
+
+        cmd = node.args[0] if node.args else _get_kwarg(node, ('args', 'cmd', 'command', 'path', 'file'))
+        argv0 = _is_literal_str_argv(cmd)
+        if argv0 is not None:
+            if _is_git_executable(argv0):
+                self._report_git_violation(node, enclosing)
+            return
+
+        if isinstance(cmd, ast.Constant) and isinstance(cmd.value, str):
+            if _command_string_starts_with_git(cmd.value):
+                self._report_git_violation(node, enclosing)
+            return
+
+        self._report_dynamic_violation(node, enclosing)
 
 
 def _find_direct_git_subprocess(
@@ -449,9 +558,14 @@ def _find_direct_git_subprocess(
     subprocess_funcs: set[str] = set()
     os_aliases: set[str] = {'os'}
     os_funcs: set[str] = set()
+    os_posix_spawn_funcs: set[str] = set()
+    asyncio_aliases: set[str] = {'asyncio'}
+    asyncio_exec_funcs: set[str] = set()
+    asyncio_shell_funcs: set[str] = set()
+    violations: list[str] = []
 
     # Pass 1: collect all import aliases (module-level and inside functions)
-    # before inspecting any calls.
+    # and reject wildcard imports before inspecting any calls.
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
@@ -459,15 +573,31 @@ def _find_direct_git_subprocess(
                     subprocess_aliases.add(alias.asname or 'subprocess')
                 elif alias.name == 'os':
                     os_aliases.add(alias.asname or 'os')
+                elif alias.name == 'asyncio':
+                    asyncio_aliases.add(alias.asname or 'asyncio')
         elif isinstance(node, ast.ImportFrom) and node.level == 0:
+            if node.module in ('subprocess', 'asyncio') and any(a.name == '*' for a in node.names):
+                violations.append(
+                    f'{rel_path}:{node.lineno}: wildcard import `from {node.module} import *` is forbidden '
+                    f'(use explicit imports instead so external command calls can be statically audited)'
+                )
+                continue
             if node.module == 'subprocess':
                 for alias in node.names:
                     if alias.name in SUBPROCESS_CALL_NAMES:
                         subprocess_funcs.add(alias.asname or alias.name)
             elif node.module == 'os':
                 for alias in node.names:
-                    if _is_os_command_name(alias.name):
+                    if alias.name in OS_POSIX_SPAWN_CALL_NAMES:
+                        os_posix_spawn_funcs.add(alias.asname or alias.name)
+                    elif _is_os_command_name(alias.name):
                         os_funcs.add(alias.asname or alias.name)
+            elif node.module == 'asyncio':
+                for alias in node.names:
+                    if alias.name == ASYNCIO_EXEC_CALL_NAME:
+                        asyncio_exec_funcs.add(alias.asname or alias.name)
+                    elif alias.name == ASYNCIO_SHELL_CALL_NAME:
+                        asyncio_shell_funcs.add(alias.asname or alias.name)
 
     # Pass 2: inspect external command calls with enclosing qualified names.
     visitor = _ExternalCommandVisitor(
@@ -478,9 +608,14 @@ def _find_direct_git_subprocess(
         subprocess_funcs=subprocess_funcs,
         os_aliases=os_aliases,
         os_funcs=os_funcs,
+        os_posix_spawn_funcs=os_posix_spawn_funcs,
+        asyncio_aliases=asyncio_aliases,
+        asyncio_exec_funcs=asyncio_exec_funcs,
+        asyncio_shell_funcs=asyncio_shell_funcs,
     )
     visitor.visit(tree)
-    return visitor.violations
+    violations.extend(visitor.violations)
+    return violations
 
 
 class ArchitectureInvariantsTest(unittest.TestCase):
@@ -733,6 +868,130 @@ class ArchitectureInvariantsTest(unittest.TestCase):
             'subprocess.run(["/usr/bin/github", "status"])\n'
             'os.system("echo /usr/bin/git")\n',
             'src/agent_hub/paths_safe.py',
+        )
+        self.assertEqual(safe, [])
+
+    def test_external_command_detector_handles_posix_spawn(self):
+        hits = _find_direct_git_subprocess(
+            'import os as _os\n'
+            'from os import posix_spawnp as psp\n'
+            'def bad(path, argv):\n'
+            '    _os.posix_spawn("/usr/bin/git", ["git", "status"], {})\n'
+            '    psp("sh", ["git", "diff"], {})\n'
+            '    _os.posix_spawn(path, ["echo", "hi"], {})\n'
+            '    psp("/bin/echo", argv, {})\n',
+            'src/agent_hub/posix_spawn_bad.py',
+            dynamic_allowlist={},
+        )
+        self.assertEqual(len(hits), 4)
+        self.assertIn('src/agent_hub/posix_spawn_bad.py:4', hits[0])
+        self.assertIn('ALLOWED_DIRECT_GIT_SUBPROCESS', hits[0])
+        self.assertIn('src/agent_hub/posix_spawn_bad.py:5', hits[1])
+        self.assertIn('ALLOWED_DIRECT_GIT_SUBPROCESS', hits[1])
+        self.assertIn('src/agent_hub/posix_spawn_bad.py:6', hits[2])
+        self.assertIn('ALLOWED_DYNAMIC_COMMANDS', hits[2])
+        self.assertIn('src/agent_hub/posix_spawn_bad.py:7', hits[3])
+        self.assertIn('ALLOWED_DYNAMIC_COMMANDS', hits[3])
+
+        safe = _find_direct_git_subprocess(
+            'import os\n'
+            'from os import posix_spawnp\n'
+            'def ok(argv):\n'
+            '    os.posix_spawn("/bin/echo", ["echo", "hi"], {})\n'
+            '    posix_spawnp("python3", ("python3", "-V"), {})\n'
+            '    os.posix_spawn("/bin/echo", argv, {})\n',
+            'src/agent_hub/posix_spawn_ok.py',
+            dynamic_allowlist={
+                ('src/agent_hub/posix_spawn_ok.py', 'ok'): 'verified non-git posix_spawn',
+            },
+        )
+        self.assertEqual(safe, [])
+
+    def test_external_command_detector_handles_asyncio_subprocesses(self):
+        hits = _find_direct_git_subprocess(
+            'async def bad(prog, cmd):\n'
+            '    import asyncio as aio\n'
+            '    from asyncio import create_subprocess_exec as cse\n'
+            '    await aio.create_subprocess_exec("git", "status")\n'
+            '    await cse(prog, "status")\n'
+            '    await aio.create_subprocess_shell("  /usr/bin/git diff")\n'
+            '    await css(cmd)\n'
+            'from asyncio import create_subprocess_shell as css\n',
+            'src/agent_hub/asyncio_bad.py',
+            dynamic_allowlist={},
+        )
+        self.assertEqual(len(hits), 4)
+        self.assertIn('src/agent_hub/asyncio_bad.py:4', hits[0])
+        self.assertIn('ALLOWED_DIRECT_GIT_SUBPROCESS', hits[0])
+        self.assertIn('src/agent_hub/asyncio_bad.py:5', hits[1])
+        self.assertIn('ALLOWED_DYNAMIC_COMMANDS', hits[1])
+        self.assertIn('src/agent_hub/asyncio_bad.py:6', hits[2])
+        self.assertIn('ALLOWED_DIRECT_GIT_SUBPROCESS', hits[2])
+        self.assertIn('src/agent_hub/asyncio_bad.py:7', hits[3])
+        self.assertIn('ALLOWED_DYNAMIC_COMMANDS', hits[3])
+
+        safe = _find_direct_git_subprocess(
+            'import asyncio\n'
+            'from asyncio import create_subprocess_exec, create_subprocess_shell\n'
+            'async def ok(prog):\n'
+            '    await asyncio.create_subprocess_exec("echo", "hi")\n'
+            '    await create_subprocess_shell("echo git")\n'
+            '    await create_subprocess_exec(prog, "--version")\n',
+            'src/agent_hub/asyncio_ok.py',
+            dynamic_allowlist={
+                ('src/agent_hub/asyncio_ok.py', 'ok'): 'verified non-git asyncio command',
+            },
+        )
+        self.assertEqual(safe, [])
+
+    def test_external_command_detector_handles_subprocess_executable_kwarg(self):
+        hits = _find_direct_git_subprocess(
+            'import subprocess\n'
+            'def bad(exe):\n'
+            '    subprocess.run(["echo", "hi"], executable="/usr/bin/git")\n'
+            '    subprocess.Popen(["echo", "hi"], executable=exe)\n'
+            '    subprocess.run(["git", "status"], executable="/bin/echo")\n',
+            'src/agent_hub/exe_bad.py',
+            dynamic_allowlist={},
+        )
+        self.assertEqual(len(hits), 3)
+        self.assertIn('src/agent_hub/exe_bad.py:3', hits[0])
+        self.assertIn('ALLOWED_DIRECT_GIT_SUBPROCESS', hits[0])
+        self.assertIn('src/agent_hub/exe_bad.py:4', hits[1])
+        self.assertIn('ALLOWED_DYNAMIC_COMMANDS', hits[1])
+        self.assertIn('src/agent_hub/exe_bad.py:5', hits[2])
+        self.assertIn('ALLOWED_DIRECT_GIT_SUBPROCESS', hits[2])
+
+        safe = _find_direct_git_subprocess(
+            'import subprocess\n'
+            'def ok(exe):\n'
+            '    subprocess.run(["echo", "hi"], executable="/bin/echo")\n'
+            '    subprocess.run(["echo", "hi"], executable=None)\n'
+            '    subprocess.run(["echo", "hi"], executable=exe)\n',
+            'src/agent_hub/exe_ok.py',
+            dynamic_allowlist={
+                ('src/agent_hub/exe_ok.py', 'ok'): 'verified non-git executable override',
+            },
+        )
+        self.assertEqual(safe, [])
+
+    def test_external_command_detector_rejects_wildcard_imports(self):
+        hits = _find_direct_git_subprocess(
+            'from subprocess import *\n'
+            'def inner():\n'
+            '    from asyncio import *\n',
+            'src/agent_hub/wildcard.py',
+        )
+        self.assertEqual(len(hits), 2)
+        self.assertIn('src/agent_hub/wildcard.py:1', hits[0])
+        self.assertIn('explicit imports', hits[0])
+        self.assertIn('src/agent_hub/wildcard.py:3', hits[1])
+        self.assertIn('explicit imports', hits[1])
+
+        safe = _find_direct_git_subprocess(
+            'from subprocess import DEVNULL, PIPE\n'
+            'from asyncio import sleep\n',
+            'src/agent_hub/explicit.py',
         )
         self.assertEqual(safe, [])
 
