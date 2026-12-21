@@ -278,7 +278,8 @@ def _remove_worktree(item, store=None):
     try:
         branch = _git(item['cwd'], 'branch', '-d', branch_name)
     except (HubError, OSError, subprocess.SubprocessError) as error:
-        return '保留分支 ' + branch_name + '：' + (str(error).strip()[:200] or type(error).__name__)
+        # The branch state is unknown: keep the whole group (results, logs, events) for a later run.
+        return '移除分支 ' + branch_name + ' 失败：' + (str(error).strip()[:200] or type(error).__name__)
     return None if not branch.returncode else '保留分支 ' + branch_name + '：' + branch.stderr.strip()[:200]
 
 

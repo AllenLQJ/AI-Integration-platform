@@ -193,6 +193,26 @@ class DashboardChainsTests(unittest.TestCase):
         self.assertEqual(item['latest_task_id'], root['id'])
         self.assertEqual(item['state'], 'succeeded')
 
+    def test_unlinked_review_continuations_preserve_latest_implementation(self):
+        # A review of a commit no Hub task produced has no related task, hence no review edge.
+        from agent_hub.work_items import WorkItems
+        work_items = WorkItems(self.store)
+        wid = work_items.create('wi-unlinked-review', title='总控自写代码的审核')['work_item_id']
+        dev = self.create('implement')
+        self.dates(dev, 1)
+        self.store.finish(dev['id'], 'succeeded', {'answer': 'done'})
+        work_items.attach(wid, dev['id'], 'development', None, 'link-dev-u')
+        review = self.create('review the controller commit', agent='reviewer')
+        self.dates(review, 2)
+        self.store.finish(review['id'], 'succeeded', {'answer': 'FAIL'})
+        work_items.attach(wid, review['id'], 'review', None, 'link-rev-u')
+        follow = self.create('review follow-up', parent_id=review['id'], resume_session='rev-sess', agent='reviewer')
+        self.dates(follow, 3)
+        self.store.update(follow['id'], state='failed')
+        item = next(i for i in self.chains.chains()['items'] if i['latest_task_id'] in {dev['id'], follow['id']})
+        self.assertEqual(item['latest_task_id'], dev['id'])
+        self.assertEqual(item['state'], 'succeeded')
+
     def test_explicit_rework_is_latest_implementation_not_first_round_rework_required(self):
         """Synthetic: develop pass checks / review fail → rework all pass; chain follows rework."""
         from agent_hub.work_items import WorkItems, software_dashboard_acceptance

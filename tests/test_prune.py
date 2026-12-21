@@ -155,6 +155,25 @@ class PruneTests(unittest.TestCase):
         self.assertFalse(good_path.exists())
         self.assertNotIn('hub/' + good, self.branches(repo))
 
+    def test_git_failure_deleting_a_branch_keeps_that_groups_data(self):
+        from unittest.mock import patch
+        bad, repo, bad_path = self.worktree_task('branch-fails', dirty=False)
+        result, log = self.files(bad)
+        real_git = prune._git
+
+        def flaky(cwd, *args, **kwargs):
+            if args[:2] == ('branch', '-d') and args[2] == 'hub/' + bad:
+                raise HubError('INVALID_WORKSPACE', 'Git filter 配置探测失败：timeout')
+            return real_git(cwd, *args, **kwargs)
+
+        with patch.object(prune, '_git', side_effect=flaky):
+            report = self.prune(apply=True)
+        self.assertNotIn(bad, report['pruned'])
+        self.assertTrue(any(bad in w and '移除分支' in w for w in report['warnings']), report['warnings'])
+        self.assertTrue(result.exists() and log.exists())
+        self.assertIn('hub/' + bad, self.branches(repo))
+        self.assertIn('tool', self.kinds(bad))
+
     def test_worktree_with_uncommitted_changes_keeps_the_whole_group(self):
         ident, repo, path = self.worktree_task('dirty', dirty=True)
         result, log = self.files(ident)

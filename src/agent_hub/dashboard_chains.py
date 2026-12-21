@@ -143,6 +143,9 @@ class DashboardChains:
         # latest implementation's acceptance/execution state.
         # Explicit work_item relation=rework is always implementation (even if
         # parent_id points at a review attempt) and must never stay in reviews.
+        # A review may omit related_task_id (it can review a commit no Hub task produced) and then
+        # has no edge above: seed every explicit review member before propagating to continuations.
+        reviews.update(task_id for task_id, member in task_work.items() if member.get('relation') == 'review')
         queue = deque(reviews)
         while queue:
             for child in parent_children[queue.popleft()]:

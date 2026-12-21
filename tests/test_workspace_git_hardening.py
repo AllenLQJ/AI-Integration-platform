@@ -966,6 +966,38 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertEqual(git(self.repo, 'branch', '--list', 'hub/*').strip(), b'')
         self.assertNotIn(task['id'], git(self.repo, 'worktree', 'list').decode('utf-8'))
 
+    def test_prepare_cleanup_never_discards_work_written_meanwhile(self):
+        # Something wrote into the fresh worktree before the snapshot failed: keep what it wrote.
+        for case in ('committed', 'uncommitted'):
+            with self.subTest(case=case):
+                data = self.root / ('data_prepare_kept_' + case)
+                service = Service(data, {'fake': _CallbackAdapter(lambda task: None)})
+                self.addCleanup(service.close)
+
+                def write_then_fail(cwd, case=case, data=data):
+                    target = next((data / 'worktrees').iterdir())
+                    (target / 'late.txt').write_text('late work\n')
+                    if case == 'committed':
+                        git(target, 'add', 'late.txt')
+                        git(target, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'late')
+                    raise HubError('INVALID_WORKSPACE', 'Git filter 配置探测失败：timeout')
+
+                with patch('agent_hub.workspaces.snapshot_refs', side_effect=write_then_fail):
+                    task = service.call('submit_task', with_work_item(service, dict(
+                        request_id='req-prepare-kept-' + case, agent='fake', prompt='x', cwd=str(self.repo),
+                        mode='edit_worktree')))
+                    final = _wait_terminal(service, task['id'])
+                self.assertEqual(final['state'], 'failed')
+                branch = 'hub/' + task['id']
+                self.assertIn(branch.encode(), git(self.repo, 'branch', '--list', branch))
+                if case == 'committed':
+                    self.assertEqual(git(self.repo, 'log', '-1', '--format=%s', branch).strip(), b'late')
+                else:
+                    self.assertTrue((data / 'worktrees' / task['id'] / 'late.txt').exists())
+                if (data / 'worktrees' / task['id']).exists():
+                    git(self.repo, 'worktree', 'remove', '--force', str(data / 'worktrees' / task['id']))
+                git(self.repo, 'branch', '-D', branch)
+
     def test_snapshot_refs_keeps_ref_names_with_unicode_line_separators(self):
         from agent_hub.workspaces import snapshot_refs
 

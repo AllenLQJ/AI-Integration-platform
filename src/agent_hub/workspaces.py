@@ -500,16 +500,24 @@ def worktree_admin_lock(common_dir):
         yield
 
 
-def _discard_fresh_worktree(cwd, target, branch, common_dir):
-    """Best effort: drop a worktree and branch prepare just created, never masking the caller's error."""
+def _discard_fresh_worktree(cwd, target, branch, baseline, common_dir):
+    """Best effort: drop a worktree and branch prepare just created, only while both are untouched.
+
+    Nothing is forced: the pointers are re-verified, `worktree remove` refuses a worktree holding
+    any change, and the branch is deleted only if it still points at the baseline (compare-and-
+    delete) and its worktree is gone, so nothing written meanwhile is lost. Failures are logged
+    and never replace the caller's error.
+    """
     try:
         with worktree_admin_lock(common_dir):
-            removed = run_safe_git(cwd, 'worktree', 'remove', '--force', str(target), timeout=60)
-        # The branch only points at the baseline, which stays reachable from HEAD or base_ref.
-        deleted = run_safe_git(cwd, 'branch', '-D', branch, timeout=30)
-        if removed.returncode or deleted.returncode:
-            _log.warning('prepare 失败后未能清理新建工作区 %s：%s %s', target,
-                         removed.stderr.strip()[:200], deleted.stderr.strip()[:200])
+            verify_worktree_git_pointers(target, expected_commondir=common_dir)
+            removed = run_safe_git(cwd, 'worktree', 'remove', str(target), timeout=60)
+        if removed.returncode:
+            _log.warning('prepare 失败后保留新建工作区 %s：%s', target, removed.stderr.strip()[:200])
+            return
+        deleted = run_safe_git(cwd, 'update-ref', '-d', 'refs/heads/' + branch, baseline, timeout=30)
+        if deleted.returncode:
+            _log.warning('prepare 失败后保留分支 %s：%s', branch, deleted.stderr.strip()[:200])
     except Exception:  # noqa: BLE001 - cleanup must not replace the original failure
         _log.warning('prepare 失败后未能清理新建工作区 %s', target, exc_info=True)
 
@@ -1050,7 +1058,7 @@ class WorktreeBackend(IsolationBackend):
         except Exception:
             # Nothing has run in the fresh, verified worktree yet, and no task record will
             # point at it if prepare fails: remove it and its branch instead of leaving an orphan.
-            _discard_fresh_worktree(cwd, target, branch, expected_commondir)
+            _discard_fresh_worktree(cwd, target, branch, baseline, expected_commondir)
             raise
         return {
             'workspace': str(target),
