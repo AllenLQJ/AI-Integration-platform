@@ -111,6 +111,14 @@ def safe_git_env(base_env=None, ceiling=None):
     env['GIT_CONFIG_NOSYSTEM'] = '1'
     env['GIT_CONFIG_GLOBAL'] = _eol_global_config()
     env['GIT_TERMINAL_PROMPT'] = '0'
+    # Disable replace refs and grafts so an executor with write access to the shared
+    # .git directory cannot forge commit ancestry (e.g. tricking is_fast_forward or
+    # commit_reachable_from_branches). Pointing GIT_GRAFT_FILE under os.devnull yields
+    # a cross-platform path that can never exist (/dev/null/... on POSIX, nul\... on
+    # Windows) without triggering git's deprecated-grafts stderr hint (which os.devnull
+    # itself would emit because fopen succeeds on it).
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    env['GIT_GRAFT_FILE'] = os.path.join(os.devnull, 'no-grafts')
     if ceiling is not None:
         env['GIT_CEILING_DIRECTORIES'] = str(ceiling)
     return env
@@ -126,7 +134,12 @@ def _git_location_args(cwd, git_dir=None, work_tree=None):
 
 
 def _filter_disable_config(cwd, extra_config=(), git_dir=None, work_tree=None, ceiling=None):
-    """Discover configured filter.<name>.* drivers safely and return -c overrides to disable them."""
+    """Discover configured filter.<name>.* drivers safely and return -c overrides to disable them.
+
+    Fails closed (raises HubError('INVALID_WORKSPACE', ...)) on subprocess errors, timeouts,
+    or unexpected git config exit codes so the main git command never runs with unprobed
+    filter drivers. Exit code 1 means no matching filter.* entries and returns ().
+    """
     try:
         result = subprocess.run(
             ['git', *_SAFE_GIT_CONFIG, *extra_config, *_git_location_args(cwd, git_dir, work_tree),
@@ -137,9 +150,14 @@ def _filter_disable_config(cwd, extra_config=(), git_dir=None, work_tree=None, c
             timeout=10,
             env=safe_git_env(ceiling=ceiling),
         )
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError) as error:
+        raise HubError('INVALID_WORKSPACE', f'Git filter 配置探测失败：{error}') from None
+    if result.returncode == 1:
         return ()
-    if result.returncode != 0 or not result.stdout:
+    if result.returncode != 0:
+        detail = (result.stderr or '').strip()[:500] or f'exit={result.returncode}'
+        raise HubError('INVALID_WORKSPACE', f'Git filter 配置探测失败：{detail}')
+    if not result.stdout:
         return ()
     drivers = set()
     for entry in result.stdout.split('\0'):
@@ -478,8 +496,8 @@ def worktree_admin_lock(common_dir):
 
 
 def snapshot_refs(cwd):
-    """Snapshot refs/heads/* (including packed-refs) using a hardened git call."""
-    output = git(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads')
+    """Snapshot refs/heads/* and refs/replace/* (including packed-refs) using a hardened git call."""
+    output = git(cwd, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/replace')
     refs = {}
     for line in output.splitlines():
         if not line.strip():

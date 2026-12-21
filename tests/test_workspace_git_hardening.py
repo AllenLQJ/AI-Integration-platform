@@ -14,6 +14,8 @@ from agent_hub.service import Service
 from agent_hub.store import Store
 from agent_hub.workspaces import (
     Workspaces,
+    _filter_disable_config,
+    is_fast_forward,
     run_safe_git,
     safe_git_command,
     safe_git_env,
@@ -841,6 +843,88 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             self.assertTrue(payload.get('merge_blocked'))
             self.assertEqual(payload.get('ref_integrity', {}).get('status'), 'changed')
             self.assertEqual(payload.get('ref_integrity', {}).get('changed'), ['refs/heads/main'])
+
+    def test_replace_refs_and_grafts_cannot_forge_ancestry(self):
+        env = safe_git_env()
+        self.assertEqual(env['GIT_NO_REPLACE_OBJECTS'], '1')
+        self.assertEqual(env['GIT_GRAFT_FILE'], os.path.join(os.devnull, 'no-grafts'))
+
+        old = git(self.repo, 'rev-parse', 'HEAD').decode('utf-8').strip()
+        orphan = git(self.repo, 'commit-tree', 'HEAD^{tree}', '-m', 'orphan').decode('utf-8').strip()
+        forged = git(self.repo, 'commit-tree', 'HEAD^{tree}', '-p', old, '-m', 'forged').decode('utf-8').strip()
+
+        # 1) Forge ancestry via refs/replace/*
+        git(self.repo, 'update-ref', f'refs/replace/{orphan}', forged)
+        plain_replace = subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', old, orphan],
+            cwd=self.repo, capture_output=True, text=True,
+        )
+        self.assertEqual(plain_replace.returncode, 0, 'unhardened git should follow replace ref')
+        self.assertFalse(is_fast_forward(self.repo, old, orphan))
+        git(self.repo, 'update-ref', '-d', f'refs/replace/{orphan}')
+
+        # 2) Forge ancestry via .git/info/grafts
+        grafts_file = self.repo / '.git' / 'info' / 'grafts'
+        grafts_file.parent.mkdir(parents=True, exist_ok=True)
+        grafts_file.write_text(f'{orphan} {old}\n', encoding='utf-8')
+        plain_graft = subprocess.run(
+            ['git', 'merge-base', '--is-ancestor', old, orphan],
+            cwd=self.repo, capture_output=True, text=True,
+        )
+        self.assertEqual(plain_graft.returncode, 0, 'unhardened git should follow grafts file')
+        self.assertFalse(is_fast_forward(self.repo, old, orphan))
+        res = run_safe_git(self.repo, 'merge-base', '--is-ancestor', old, orphan)
+        self.assertEqual(res.returncode, 1)
+        self.assertEqual(res.stderr, '')
+
+    def test_added_replace_ref_during_task_blocks_merge_without_attribution(self):
+        service = Service(self.root / 'data_replace_ref', {'fake': _CallbackAdapter(lambda task: None)})
+        self.addCleanup(service.close)
+
+        def add_replace_ref(task):
+            target = Path(task['workspace'])
+            git(target, 'update-ref', 'refs/replace/x', 'HEAD')
+
+        task, result, _ = self._run_edit_task(service, 'req-replace-ref', add_replace_ref)
+        info = result['ref_integrity']
+        self.assertEqual(info['status'], 'changed', info)
+        self.assertEqual([(i['ref'], i['change']) for i in info['changed']], [('refs/replace/x', 'added')])
+        self.assertFalse(info.get('attributed'))
+        self.assertIs(info.get('merge_blocked'), True)
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(task.get('workspace_quarantined'))
+
+    def test_filter_probe_fail_closed_on_errors_and_unexpected_exit_codes(self):
+        from agent_hub import workspaces
+
+        for exc in (OSError('exec failed'), subprocess.TimeoutExpired(['git'], 10)):
+            with self.subTest(exc=type(exc).__name__):
+                with patch.object(workspaces.subprocess, 'run', side_effect=exc) as mock_run:
+                    with self.assertRaises(HubError) as ctx:
+                        _filter_disable_config(self.repo)
+                    self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+                    self.assertEqual(mock_run.call_count, 1)
+                with patch.object(workspaces.subprocess, 'run', side_effect=exc) as mock_run:
+                    with self.assertRaises(HubError) as ctx:
+                        run_safe_git(self.repo, 'status')
+                    self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+                    self.assertEqual(mock_run.call_count, 1, 'main git command must not run when probe fails')
+
+        no_match = subprocess.CompletedProcess(['git'], 1, stdout='', stderr='')
+        with patch.object(workspaces.subprocess, 'run', return_value=no_match):
+            self.assertEqual(_filter_disable_config(self.repo), ())
+
+        bad_exit = subprocess.CompletedProcess(['git'], 3, stdout='', stderr='invalid config')
+        with patch.object(workspaces.subprocess, 'run', return_value=bad_exit) as mock_run:
+            with self.assertRaises(HubError) as ctx:
+                _filter_disable_config(self.repo)
+            self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+            self.assertEqual(mock_run.call_count, 1)
+        with patch.object(workspaces.subprocess, 'run', return_value=bad_exit) as mock_run:
+            with self.assertRaises(HubError) as ctx:
+                run_safe_git(self.repo, 'status')
+            self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
+            self.assertEqual(mock_run.call_count, 1, 'main git command must not run on unexpected probe exit code')
 
 
 class EolConfigTests(unittest.TestCase):
