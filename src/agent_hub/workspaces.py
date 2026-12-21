@@ -22,6 +22,19 @@ _SAFE_GIT_CONFIG = (
     '-c', 'core.sshCommand=false',
     '-c', 'core.askPass=',
     '-c', 'credential.helper=',
+    # Neutralize signature verification/signing helpers without trusting PATH or relying on
+    # empty-string semantics: bare names like `false` perform a PATH lookup (and are not
+    # portable to Windows), while empty strings are ambiguous across git keys/versions and
+    # may be treated as "reset to default" (falling back to gpg/gpgsm/ssh-keygen on PATH).
+    # os.devnull (/dev/null on POSIX, nul on Windows) is an unexecutable device path that
+    # bypasses PATH and fails exec immediately; log.showSignature=false additionally avoids
+    # spawning any verifier during normal log/show invocations.
+    '-c', f'gpg.program={os.devnull}',
+    '-c', f'gpg.openpgp.program={os.devnull}',
+    '-c', f'gpg.x509.program={os.devnull}',
+    '-c', f'gpg.ssh.program={os.devnull}',
+    '-c', f'gpg.ssh.defaultKeyCommand={os.devnull}',
+    '-c', 'log.showSignature=false',
     # GIT_GRAFT_FILE points at the empty null device (safe_git_env); opening it would
     # otherwise print git's multi-line "grafts are deprecated" hint on every commit walk.
     '-c', 'advice.graftFileDeprecated=false',

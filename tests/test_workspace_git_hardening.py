@@ -1016,6 +1016,133 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 'INVALID_WORKSPACE')
             self.assertEqual(mock_run.call_count, 1, 'main git command must not run on unexpected probe exit code')
 
+    def _make_marker_script(self, name, marker):
+        script = self.root / name
+        script.write_text(f'#!/bin/sh\ntouch "{marker}"\nexit 0\n', encoding='utf-8')
+        script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return script
+
+    def _make_signed_commit(self, sig_header):
+        tree = git(self.repo, 'rev-parse', 'HEAD^{tree}').decode('utf-8').strip()
+        raw = (
+            f'tree {tree}\n'
+            'author test <test@example.com> 1700000000 +0000\n'
+            'committer test <test@example.com> 1700000000 +0000\n'
+            f'gpgsig {sig_header}\n'
+            ' \n'
+            ' -----END FAKE SIGNATURE-----\n'
+            '\n'
+            'synthetic signed commit\n'
+        )
+        res = subprocess.run(
+            ['git', 'hash-object', '-t', 'commit', '-w', '--stdin'],
+            input=raw, cwd=self.repo, capture_output=True, text=True, check=True,
+        )
+        return res.stdout.strip()
+
+    def _make_decoy_path(self, path_marker):
+        decoy_bin = self.root / 'decoy_gpg_bin'
+        decoy_bin.mkdir(exist_ok=True)
+        for name in ('gpg', 'gpgsm', 'ssh-keygen', 'false'):
+            exe = decoy_bin / name
+            exe.write_text(f'#!/bin/sh\necho {name} >> "{path_marker}"\nexit 1\n', encoding='utf-8')
+            exe.chmod(exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        return str(decoy_bin) + os.pathsep + os.environ.get('PATH', '')
+
+    def test_safe_git_neutralizes_gpg_programs_and_log_show_signature(self):
+        marker = self.root / 'gpg_triggered.txt'
+        path_marker = self.root / 'gpg_path_triggered.txt'
+        script = self._make_marker_script('evil_gpg.sh', marker)
+        decoy_path = self._make_decoy_path(path_marker)
+
+        allowed_signers = self.root / 'allowed_signers'
+        allowed_signers.write_text(
+            'test@example.com ssh-ed25519 '
+            'AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n',
+            encoding='utf-8',
+        )
+
+        # Ordinary unsigned commit: safe git log succeeds cleanly with log.showSignature=true configured.
+        (self.repo / 'tracked.txt').write_text('base\nunsigned\n', encoding='utf-8')
+        git(self.repo, 'commit', '-qam', 'ordinary unsigned commit')
+        git(self.repo, 'config', 'log.showSignature', 'true')
+        git(self.repo, 'config', 'gpg.program', str(script))
+
+        with patch.dict(os.environ, {'PATH': decoy_path}):
+            res_log = run_safe_git(self.repo, 'log', '-1')
+            res_fmt = run_safe_git(self.repo, 'log', '-1', '--format=%G?')
+        self.assertEqual(res_log.returncode, 0)
+        self.assertEqual(res_log.stderr, '')
+        self.assertEqual(res_fmt.returncode, 0)
+        self.assertEqual(res_fmt.stdout.strip(), 'N')
+        self.assertEqual(res_fmt.stderr, '')
+        self.assertFalse(marker.exists())
+        self.assertFalse(path_marker.exists())
+        subprocess.run(['git', 'config', '--unset-all', 'gpg.program'], cwd=self.repo, check=False)
+
+        variants = (
+            ('gpg.program', '-----BEGIN PGP SIGNATURE-----', False),
+            ('gpg.openpgp.program', '-----BEGIN PGP SIGNATURE-----', False),
+            ('gpg.x509.program', '-----BEGIN SIGNED MESSAGE-----', False),
+            ('gpg.ssh.program', '-----BEGIN SSH SIGNATURE-----', True),
+        )
+        for key, header, needs_allowed_signers in variants:
+            with self.subTest(key=key):
+                sha = self._make_signed_commit(header)
+                git(self.repo, 'config', key, str(script))
+                if needs_allowed_signers:
+                    git(self.repo, 'config', 'gpg.ssh.allowedSignersFile', str(allowed_signers))
+                try:
+                    for args in (('log', '-1', sha), ('log', '-1', '--format=%G?', sha)):
+                        # Control: bare git executes the repo-configured signature helper.
+                        if marker.exists():
+                            marker.unlink()
+                        subprocess.run(['git', *args], cwd=self.repo, capture_output=True, text=True)
+                        self.assertTrue(marker.exists(), f'bare git must trigger {key} for {args}')
+
+                        # Hardened: run_safe_git blocks both the configured helper and any PATH fallback.
+                        marker.unlink()
+                        if path_marker.exists():
+                            path_marker.unlink()
+                        with patch.dict(os.environ, {'PATH': decoy_path}):
+                            res = run_safe_git(self.repo, *args)
+                        self.assertFalse(marker.exists(), f'run_safe_git must neutralize {key} for {args}')
+                        self.assertFalse(path_marker.exists(), f'run_safe_git must not fall back to PATH for {key}')
+                        self.assertEqual(res.returncode, 0, res.stderr)
+                        if '--format=%G?' not in args:
+                            self.assertEqual(res.stderr, '')
+                finally:
+                    subprocess.run(['git', 'config', '--unset-all', key], cwd=self.repo, check=False)
+                    if needs_allowed_signers:
+                        subprocess.run(
+                            ['git', 'config', '--unset-all', 'gpg.ssh.allowedSignersFile'],
+                            cwd=self.repo, check=False,
+                        )
+
+    def test_safe_git_neutralizes_gpg_ssh_default_key_command(self):
+        marker = self.root / 'ssh_default_key_triggered.txt'
+        path_marker = self.root / 'ssh_default_key_path_triggered.txt'
+        script = self._make_marker_script('evil_default_key.sh', marker)
+        decoy_path = self._make_decoy_path(path_marker)
+
+        git(self.repo, 'config', 'gpg.format', 'ssh')
+        git(self.repo, 'config', 'gpg.ssh.defaultKeyCommand', str(script))
+
+        # Control: bare git commit -S executes gpg.ssh.defaultKeyCommand.
+        subprocess.run(
+            ['git', 'commit', '--allow-empty', '-S', '-m', 'bare ssh sign'],
+            cwd=self.repo, capture_output=True, text=True,
+        )
+        self.assertTrue(marker.exists(), 'bare git must trigger gpg.ssh.defaultKeyCommand')
+
+        # Hardened: run_safe_git refuses to execute defaultKeyCommand and fails closed.
+        marker.unlink()
+        with patch.dict(os.environ, {'PATH': decoy_path}):
+            res = run_safe_git(self.repo, 'commit', '--allow-empty', '-S', '-m', 'safe ssh sign')
+        self.assertFalse(marker.exists(), 'run_safe_git must neutralize gpg.ssh.defaultKeyCommand')
+        self.assertFalse(path_marker.exists(), 'run_safe_git must not fall back to PATH')
+        self.assertNotEqual(res.returncode, 0)
+
 
 class EolConfigTests(unittest.TestCase):
     def setUp(self):
