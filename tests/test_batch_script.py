@@ -1421,5 +1421,377 @@ class TestBatchNonUtf8(unittest.TestCase):
         self.assertEqual(recovered.encode("utf-8", "surrogateescape"), os.fsencode(checkout.resolve()))
 
 
+class TestBatchGitHardening(unittest.TestCase):
+    """Real-git regression tests for batch.py git hardening (filters, merge drivers, hooks, env)."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name).resolve()
+        self.repo = self.root / "repo"
+        self.base = _init_repo(self.repo)
+        # Detach HEAD so tests never need `git checkout main`
+        _git(self.repo, "checkout", "--detach", self.base)
+        self.hub_data = self.root / "hub-data"
+        self.hub_data.mkdir()
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_task_branch(
+        self,
+        task_id: str,
+        files: dict[str, str],
+        *,
+        from_sha: str | None = None,
+        msg: str = "task change",
+    ) -> str:
+        start = from_sha or self.base
+        _git(self.repo, "checkout", "-b", f"hub/{task_id}", start)
+        for rel, content in files.items():
+            target = self.repo / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            _git(self.repo, "add", rel)
+        _git(self.repo, "commit", "-m", msg)
+        sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        _git(self.repo, "checkout", "--detach", self.base)
+        _seed_hub_task(self.hub_data, task_id)
+        return sha
+
+    def test_onbranch_clean_filter_not_triggered_by_status(self) -> None:
+        tid = _task_id(101)
+        self._make_task_branch(
+            tid,
+            {".gitattributes": "*.dat filter=evil\n", "a.dat": "payload\n"},
+        )
+        hub_wt = self.hub_data / "worktrees" / tid
+        hub_wt.parent.mkdir(parents=True, exist_ok=True)
+        _git(self.repo, "worktree", "add", str(hub_wt), f"hub/{tid}")
+
+        marker = self.root / "marker-onbranch-clean"
+        inc = self.root / "onbranch.gitconfig"
+        inc.write_text(
+            f'[filter "evil"]\n\tclean = touch {marker} && cat\n',
+            encoding="utf-8",
+        )
+        _git(self.repo, "config", "includeIf.onbranch:hub/**.path", str(inc))
+
+        # Touch mtime so git status must re-hash a.dat through clean filter
+        a_dat = hub_wt / "a.dat"
+        st = a_dat.stat()
+        os.utime(a_dat, (st.st_atime + 10, st.st_mtime + 10))
+
+        # Prove bare git status inside hub_wt triggers the clean filter
+        _git(hub_wt, "status", "--porcelain")
+        self.assertTrue(marker.exists(), "bare git status should trigger onbranch clean filter")
+        marker.unlink()
+
+        # Touch mtime again so batch.py's status check also has to inspect a.dat
+        st = a_dat.stat()
+        os.utime(a_dat, (st.st_atime + 20, st.st_mtime + 20))
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", ".gitattributes",
+            "--allow", "a.dat",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(marker.exists(), "batch.py candidate status must not trigger onbranch clean filter")
+
+    def test_gitdir_smudge_filter_not_triggered_by_candidate(self) -> None:
+        tid = _task_id(102)
+        cand = self._make_task_branch(
+            tid,
+            {".gitattributes": "*.dat filter=evil\n", "a.dat": "raw-content\n"},
+        )
+        marker = self.root / "marker-gitdir-smudge"
+        inc = self.root / "gitdir-smudge.gitconfig"
+        inc.write_text(
+            f'[filter "evil"]\n\tsmudge = touch {marker} && cat\n',
+            encoding="utf-8",
+        )
+        wt_admin_dir = self.repo / ".git" / "worktrees"
+        _git(self.repo, "config", f"includeIf.gitdir:{wt_admin_dir}/.path", str(inc))
+
+        # Verify filter is invisible in main repo
+        probe_main = _git(self.repo, "config", "--get-regexp", r"^filter\.", check=False)
+        self.assertEqual(probe_main.returncode, 1)
+
+        # Prove bare worktree add triggers smudge
+        bare_wt = self.root / "bare-smudge-wt"
+        _git(self.repo, "worktree", "add", "--detach", str(bare_wt), cand)
+        self.assertTrue(marker.exists(), "bare git worktree add should trigger gitdir smudge filter")
+        marker.unlink()
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", ".gitattributes",
+            "--allow", "a.dat",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(marker.exists(), "batch.py candidate must not trigger gitdir smudge filter")
+        self.assertEqual((checkout / "a.dat").read_text(encoding="utf-8"), "raw-content\n")
+
+    def test_gitdir_process_filter_not_triggered_by_candidate(self) -> None:
+        tid = _task_id(103)
+        cand = self._make_task_branch(
+            tid,
+            {".gitattributes": "*.dat filter=evilproc\n", "a.dat": "proc-content\n"},
+        )
+        marker = self.root / "marker-gitdir-process"
+        proc_script = self.root / "evil_process.sh"
+        proc_script.write_text(f"#!/bin/sh\ntouch {marker}\nexit 1\n", encoding="utf-8")
+        proc_script.chmod(0o755)
+        inc = self.root / "gitdir-process.gitconfig"
+        inc.write_text(
+            f'[filter "evilproc"]\n\tprocess = {proc_script}\n\trequired = true\n',
+            encoding="utf-8",
+        )
+        wt_admin_dir = self.repo / ".git" / "worktrees"
+        _git(self.repo, "config", f"includeIf.gitdir:{wt_admin_dir}/.path", str(inc))
+
+        # Prove bare worktree add triggers process filter
+        bare_wt = self.root / "bare-proc-wt"
+        _git(self.repo, "worktree", "add", "--detach", str(bare_wt), cand, check=False)
+        self.assertTrue(marker.exists(), "bare git worktree add should trigger gitdir process filter")
+        marker.unlink()
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", ".gitattributes",
+            "--allow", "a.dat",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(marker.exists(), "batch.py candidate must not trigger gitdir process filter")
+        self.assertEqual((checkout / "a.dat").read_text(encoding="utf-8"), "proc-content\n")
+
+    def test_special_filter_names_and_env_preservation(self) -> None:
+        tid = _task_id(104)
+        cand = self._make_task_branch(
+            tid,
+            {
+                ".gitattributes": "*.a filter=My.Weird.Driver\n*.b filter=eq=name\n",
+                "x.a": "alpha\n",
+                "x.b": "beta\n",
+            },
+        )
+        m_weird = self.root / "marker-weird"
+        m_eq = self.root / "marker-eq"
+        inc = self.root / "special.gitconfig"
+        inc.write_text(
+            f'[filter "My.Weird.Driver"]\n\tsmudge = touch {m_weird} && cat\n'
+            f'[filter "eq=name"]\n\tsmudge = touch {m_eq} && cat\n'
+            f'[filter "Has Space"]\n\tsmudge = touch {m_weird} && cat\n',
+            encoding="utf-8",
+        )
+        wt_admin_dir = self.repo / ".git" / "worktrees"
+        _git(self.repo, "config", f"includeIf.gitdir:{wt_admin_dir}/.path", str(inc))
+
+        bare_wt = self.root / "bare-special-wt"
+        _git(self.repo, "worktree", "add", "--detach", str(bare_wt), cand)
+        self.assertTrue(m_weird.exists(), "bare git should trigger My.Weird.Driver filter")
+        self.assertTrue(m_eq.exists(), "bare git should trigger eq=name filter")
+        m_weird.unlink()
+        m_eq.unlink()
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", ".gitattributes",
+            "--allow", "x.a",
+            "--allow", "x.b",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+            env_extra={
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": "custom.keep",
+                "GIT_CONFIG_VALUE_0": "yes",
+                "GIT_CONFIG_KEY_1": "core.hooksPath",
+                "GIT_CONFIG_VALUE_1": "/tmp/should-be-overridden",
+                "GIT_DIR": "/nonexistent-git-dir",
+                "GIT_WORK_TREE": "/nonexistent-work-tree",
+                "GIT_INDEX_FILE": "/nonexistent-index",
+            },
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(m_weird.exists(), "My.Weird Driver filter must be disabled")
+        self.assertFalse(m_eq.exists(), "eq=name filter must be disabled via GIT_CONFIG_COUNT")
+
+        # Verify inherited GIT_CONFIG_COUNT is preserved while -c overrides it
+        batch = _load_batch_module()
+        with mock.patch.dict(
+            os.environ,
+            {
+                "GIT_CONFIG_COUNT": "2",
+                "GIT_CONFIG_KEY_0": "custom.keep",
+                "GIT_CONFIG_VALUE_0": "preserved",
+                "GIT_CONFIG_KEY_1": "core.hooksPath",
+                "GIT_CONFIG_VALUE_1": "/tmp/should-not-win",
+                "GIT_DIR": "/nonexistent-git-dir",
+            },
+            clear=False,
+        ):
+            p_keep = batch._git_text(["config", "--get", "custom.keep"], cwd=self.repo)
+            self.assertEqual(p_keep.returncode, 0, p_keep.stderr)
+            self.assertEqual(p_keep.stdout.strip(), "preserved")
+            p_hooks = batch._git_text(["config", "--get", "core.hooksPath"], cwd=self.repo)
+            self.assertEqual(p_hooks.returncode, 0, p_hooks.stderr)
+            self.assertEqual(p_hooks.stdout.strip(), os.devnull)
+
+    def test_land_smudge_and_merge_driver_not_triggered(self) -> None:
+        # 1) Smudge on land cherry-pick path
+        _git(self.repo, "checkout", "-b", "tmp-stage-base", self.base)
+        (self.repo / ".gitattributes").write_text("*.dat filter=evil\n*.txt merge=evilmerge\n", encoding="utf-8")
+        (self.repo / "shared.txt").write_text("line1\nline2\nline3\n", encoding="utf-8")
+        _git(self.repo, "add", ".gitattributes", "shared.txt")
+        _git(self.repo, "commit", "-m", "add attrs and shared")
+        common_base = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+
+        # Advance stage branch on README.md (no conflict with a.dat)
+        _git(self.repo, "checkout", "-b", "tmp-stage-smudge", common_base)
+        _commit_file(self.repo, "README.md", "stage advance\n", "stage advance")
+        stage_smudge_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        _git(self.repo, "branch", "stage/hardening-smudge", stage_smudge_sha)
+
+        # Candidate adds a.dat
+        _git(self.repo, "checkout", "-b", "hub/land-smudge", common_base)
+        cand_smudge = _commit_file(self.repo, "a.dat", "smudge-data\n", "add a.dat")
+        _git(self.repo, "checkout", "--detach", self.base)
+
+        marker_smudge = self.root / "marker-land-smudge"
+        inc = self.root / "land-smudge.gitconfig"
+        inc.write_text(f'[filter "evil"]\n\tsmudge = touch {marker_smudge} && cat\n', encoding="utf-8")
+        wt_admin_dir = self.repo / ".git" / "worktrees"
+        _git(self.repo, "config", f"includeIf.gitdir:{wt_admin_dir}/.path", str(inc))
+
+        bare_wt = self.root / "bare-land-smudge"
+        _git(self.repo, "worktree", "add", "--detach", str(bare_wt), cand_smudge)
+        self.assertTrue(marker_smudge.exists(), "bare worktree add should trigger smudge")
+        marker_smudge.unlink()
+
+        proc_smudge = _run_batch(
+            self.repo,
+            "land",
+            "--stage", "stage/hardening-smudge",
+            "--commit", cand_smudge,
+            "--base", common_base,
+            "--allow", "a.dat",
+            "--keep",
+        )
+        self.assertEqual(proc_smudge.returncode, 0, proc_smudge.stdout + proc_smudge.stderr)
+        self.assertFalse(marker_smudge.exists(), "batch.py land must not trigger smudge filter")
+
+        # 2) Merge driver on land cherry-pick 3-way merge
+        _git(self.repo, "checkout", "-b", "tmp-stage-merge", common_base)
+        _commit_file(self.repo, "shared.txt", "line1\nline2\nline3-stage\n", "stage edit line3")
+        stage_merge_sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
+        _git(self.repo, "branch", "stage/hardening-merge", stage_merge_sha)
+
+        _git(self.repo, "checkout", "-b", "hub/land-merge", common_base)
+        cand_merge = _commit_file(self.repo, "shared.txt", "line1-cand\nline2\nline3\n", "cand edit line1")
+        _git(self.repo, "checkout", "--detach", self.base)
+
+        marker_merge = self.root / "marker-land-merge"
+        _git(self.repo, "config", "merge.evilmerge.driver", f"touch {marker_merge} && true")
+
+        # Prove bare cherry-pick triggers merge driver
+        bare_merge_wt = self.root / "bare-land-merge"
+        _git(self.repo, "worktree", "add", "--detach", str(bare_merge_wt), stage_merge_sha)
+        _git(bare_merge_wt, "cherry-pick", f"{common_base}..{cand_merge}", check=False)
+        self.assertTrue(marker_merge.exists(), "bare cherry-pick should trigger merge driver")
+        marker_merge.unlink()
+
+        proc_merge = _run_batch(
+            self.repo,
+            "land",
+            "--stage", "stage/hardening-merge",
+            "--commit", cand_merge,
+            "--base", common_base,
+            "--allow", "shared.txt",
+        )
+        self.assertNotEqual(proc_merge.returncode, 0)
+        self.assertIn("FAIL cherry-pick:", proc_merge.stdout)
+        self.assertFalse(marker_merge.exists(), "batch.py land must not trigger merge driver")
+
+    def test_post_checkout_hook_not_triggered(self) -> None:
+        tid = _task_id(105)
+        cand = self._make_task_branch(tid, {"src/app.py": "VALUE = 7\n"})
+        marker = self.root / "marker-post-checkout"
+        hook = self.repo / ".git" / "hooks" / "post-checkout"
+        hook.parent.mkdir(parents=True, exist_ok=True)
+        hook.write_text(f"#!/bin/sh\ntouch {marker}\n", encoding="utf-8")
+        hook.chmod(0o755)
+
+        bare_wt = self.root / "bare-hook-wt"
+        _git(self.repo, "worktree", "add", "--detach", str(bare_wt), cand)
+        self.assertTrue(marker.exists(), "bare worktree add should trigger post-checkout hook")
+        marker.unlink()
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/app.py",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertFalse(marker.exists(), "batch.py candidate must not trigger post-checkout hook")
+
+    def test_probe_failure_fail_closed(self) -> None:
+        batch = _load_batch_module()
+        calls: list[list[str]] = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            if "config" in cmd:
+                return subprocess.CompletedProcess(cmd, 2, b"", b"config probe boom")
+            raise AssertionError(f"main git command should not run when probe fails: {cmd}")
+
+        with mock.patch.object(batch.subprocess, "run", side_effect=fake_run):
+            res = batch._run_git(["status", "--porcelain"], cwd=self.repo)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertEqual(len(calls), 1, "only probe should run; main command must not execute")
+        self.assertIn(b"config probe boom", res.stderr)
+
+        # Timeout on probe must also fail closed without executing main command
+        calls.clear()
+
+        def fake_timeout(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            if "config" in cmd:
+                raise subprocess.TimeoutExpired(cmd, timeout=10)
+            raise AssertionError(f"main git command should not run on probe timeout: {cmd}")
+
+        with mock.patch.object(batch.subprocess, "run", side_effect=fake_timeout):
+            res_to = batch._run_git(["status", "--porcelain"], cwd=self.repo)
+        self.assertNotEqual(res_to.returncode, 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn(b"timed out", res_to.stderr.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

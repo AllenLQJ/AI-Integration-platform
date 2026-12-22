@@ -5,6 +5,18 @@ Usage:
     python scripts/batch.py land --stage <stage/name> --commit <C> --base <base> --allow <path> ... [--test <pattern> ...] [--apply] [--keep]
 
 Standard library only; safe to run from any git repository root.
+
+Git hardening & boundaries:
+- All git subprocesses inject safe `-c` overrides (hooks, fsmonitor, pager, external diff,
+  signing, SSH/credential helpers, submodule recursion) and strip repo-redirecting `GIT_*`
+  variables while preserving inherited `GIT_CONFIG_COUNT` and global user config.
+- Commands that touch working-tree content probe `filter.*` in the same `cwd` context before
+  execution and disable clean/smudge/process filters (fail-closed on probe errors/timeouts);
+  merge commands similarly refuse execution if any `merge.<name>.driver` is active.
+- Because filters are disabled, git-lfs repositories will check out raw pointer files rather
+  than smudged LFS objects.
+- Probing and executing the main git command are separate processes (TOCTOU window remains if
+  repo config is modified concurrently).
 """
 
 from __future__ import annotations
@@ -24,6 +36,83 @@ from pathlib import Path
 _TASK_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _FULL_SHA_RE = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 _STAGE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_PRESERVED_GIT_CONFIG_ITEM_RE = re.compile(r"^GIT_CONFIG_(?:KEY|VALUE)_[0-9]+$")
+
+_GIT_PROBE_TIMEOUT = 10
+
+_SAFE_GIT_CONFIG: tuple[str, ...] = (
+    "--no-pager",
+    "-c", "core.fsmonitor=false",
+    "-c", f"core.hooksPath={os.devnull}",
+    "-c", f"core.attributesFile={os.devnull}",
+    "-c", "core.pager=",
+    "-c", "diff.external=",
+    "-c", "core.askPass=",
+    "-c", "credential.helper=",
+    "-c", f"core.sshCommand={os.devnull}",
+    "-c", "commit.gpgSign=false",
+    "-c", "tag.gpgSign=false",
+    "-c", f"gpg.program={os.devnull}",
+    "-c", f"gpg.openpgp.program={os.devnull}",
+    "-c", f"gpg.x509.program={os.devnull}",
+    "-c", f"gpg.ssh.program={os.devnull}",
+    "-c", f"gpg.ssh.defaultKeyCommand={os.devnull}",
+    "-c", "log.showSignature=false",
+    "-c", "submodule.recurse=false",
+    "-c", "advice.graftFileDeprecated=false",
+)
+
+# Subcommands that only read/write refs, objects, or stdin without converting worktree content.
+_FILTER_FREE_COMMANDS = frozenset({
+    "config",
+    "rev-parse",
+    "for-each-ref",
+    "merge-base",
+    "rev-list",
+    "show-ref",
+    "symbolic-ref",
+    "update-ref",
+    "patch-id",
+})
+
+_PATCH_DIFF_COMMANDS = frozenset({
+    "diff",
+    "diff-files",
+    "diff-index",
+    "diff-tree",
+    "log",
+    "show",
+    "whatchanged",
+})
+
+_MERGE_COMMANDS = frozenset({
+    "am",
+    "cherry-pick",
+    "merge",
+    "rebase",
+    "revert",
+    "stash",
+})
+
+# Keep inherited GIT_CONFIG_COUNT (e.g. from event_intake.py) and user global/identity vars,
+# while stripping repo-redirecting and command-injecting GIT_* variables.
+_PRESERVED_GIT_ENV_EXACT = frozenset({
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_NOSYSTEM",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_AUTHOR_NAME",
+    "GIT_AUTHOR_EMAIL",
+    "GIT_AUTHOR_DATE",
+    "GIT_COMMITTER_NAME",
+    "GIT_COMMITTER_EMAIL",
+    "GIT_COMMITTER_DATE",
+})
+
+
+class _GitSafetyError(RuntimeError):
+    """Fail-closed error raised when git config probing or hardening cannot complete safely."""
 
 # Threat model: test code runs in the same Python process as this unittest wrapper,
 # so malicious test code could still locate and forge the result file. This layer
@@ -49,15 +138,177 @@ sys.exit(0 if result.wasSuccessful() else 1)
 """
 
 
+def _safe_git_env(extra_config_pairs: list[tuple[str, str]] | None = None) -> dict[str, str]:
+    """Build a hardened git environment preserving inherited GIT_CONFIG_COUNT and user config."""
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        upper = key.upper()
+        if not upper.startswith("GIT_"):
+            env[key] = val
+        elif upper in _PRESERVED_GIT_ENV_EXACT or _PRESERVED_GIT_CONFIG_ITEM_RE.fullmatch(upper):
+            env[key] = val
+
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_GRAFT_FILE"] = os.devnull
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = ""
+
+    if extra_config_pairs:
+        raw_count = env.get("GIT_CONFIG_COUNT", "")
+        if not raw_count:
+            base_count = 0
+        else:
+            try:
+                base_count = int(raw_count)
+            except ValueError as exc:
+                raise _GitSafetyError(f"invalid GIT_CONFIG_COUNT={raw_count!r}") from exc
+            if base_count < 0:
+                raise _GitSafetyError(f"invalid negative GIT_CONFIG_COUNT={raw_count!r}")
+        for idx, (cfg_key, cfg_val) in enumerate(extra_config_pairs, start=base_count):
+            env[f"GIT_CONFIG_KEY_{idx}"] = cfg_key
+            env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_val
+        env["GIT_CONFIG_COUNT"] = str(base_count + len(extra_config_pairs))
+    return env
+
+
+def _probe_filter_overrides(cwd: Path, env: dict[str, str]) -> tuple[list[str], list[tuple[str, str]]]:
+    """Probe effective filter.* drivers in cwd and return (-c args, GIT_CONFIG_COUNT pairs) to disable them."""
+    try:
+        proc = subprocess.run(
+            ["git", *_SAFE_GIT_CONFIG, "config", "--name-only", "--null", "--get-regexp", r"^filter\."],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            timeout=_GIT_PROBE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise _GitSafetyError(f"git filter config probe timed out after {_GIT_PROBE_TIMEOUT}s") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _GitSafetyError(f"git filter config probe failed: {exc}") from exc
+
+    if proc.returncode == 1:
+        return [], []
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit={proc.returncode}"
+        raise _GitSafetyError(f"git filter config probe failed: {detail}")
+    if not proc.stdout:
+        return [], []
+
+    drivers: set[str] = set()
+    for raw_entry in proc.stdout.split(b"\x00"):
+        if not raw_entry:
+            continue
+        entry = os.fsdecode(raw_entry)
+        if not entry.startswith("filter."):
+            continue
+        rest = entry[len("filter."):]
+        if "." not in rest:
+            continue
+        driver, _ = rest.rsplit(".", 1)
+        if not driver:
+            continue
+        if "\x00" in driver or "\n" in driver or "\r" in driver:
+            raise _GitSafetyError(f"refusing unsafe git filter name containing control characters: {driver!r}")
+        drivers.add(driver)
+
+    cli_overrides: list[str] = []
+    env_overrides: list[tuple[str, str]] = []
+    for driver in sorted(drivers):
+        pairs = (
+            (f"filter.{driver}.clean", ""),
+            (f"filter.{driver}.smudge", ""),
+            (f"filter.{driver}.process", ""),
+            (f"filter.{driver}.required", "false"),
+        )
+        if "=" in driver:
+            env_overrides.extend(pairs)
+        else:
+            for k, v in pairs:
+                cli_overrides.extend(("-c", f"{k}={v}"))
+    return cli_overrides, env_overrides
+
+
+def _check_no_merge_drivers(cwd: Path, env: dict[str, str], subcmd: str) -> None:
+    """Fail-closed check refusing merge-capable git commands when any merge.<name>.driver is active."""
+    try:
+        proc = subprocess.run(
+            ["git", *_SAFE_GIT_CONFIG, "config", "--null", "--get-regexp", r"^merge\..+\.driver$"],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            timeout=_GIT_PROBE_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise _GitSafetyError(f"git merge driver probe timed out after {_GIT_PROBE_TIMEOUT}s") from exc
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _GitSafetyError(f"git merge driver probe failed: {exc}") from exc
+
+    if proc.returncode == 1:
+        return
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", errors="replace").strip() or f"exit={proc.returncode}"
+        raise _GitSafetyError(f"git merge driver probe failed: {detail}")
+    if not proc.stdout:
+        return
+
+    effective: dict[str, str] = {}
+    for raw_item in proc.stdout.split(b"\x00"):
+        if not raw_item:
+            continue
+        if b"\n" in raw_item:
+            raw_key, raw_val = raw_item.split(b"\n", 1)
+            key = os.fsdecode(raw_key)
+            val = os.fsdecode(raw_val)
+        else:
+            key = os.fsdecode(raw_item)
+            val = ""
+        effective[key] = val
+
+    active = sorted(k for k, v in effective.items() if v != "")
+    if active:
+        sample = ", ".join(active[:5])
+        raise _GitSafetyError(f"refusing to run git {subcmd}: unsafe merge driver configured ({sample})")
+
+
 def _run_git(
     args: list[str],
     *,
     cwd: Path,
     input_bytes: bytes | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    normalized = list(args)
+    subcmd = normalized[0] if normalized else ""
+    if subcmd in _PATCH_DIFF_COMMANDS:
+        extra_diff: list[str] = []
+        if "--no-ext-diff" not in normalized:
+            extra_diff.append("--no-ext-diff")
+        if "--no-textconv" not in normalized:
+            extra_diff.append("--no-textconv")
+        if extra_diff:
+            normalized = [normalized[0], *extra_diff, *normalized[1:]]
+
+    try:
+        env = _safe_git_env()
+        cli_overrides: list[str] = []
+        if subcmd not in _FILTER_FREE_COMMANDS:
+            cli_overrides, env_overrides = _probe_filter_overrides(cwd, env)
+            if env_overrides:
+                env = _safe_git_env(extra_config_pairs=env_overrides)
+        if subcmd in _MERGE_COMMANDS and "--abort" not in normalized[1:]:
+            _check_no_merge_drivers(cwd, env, subcmd)
+    except _GitSafetyError as exc:
+        return subprocess.CompletedProcess(
+            args=["git", *normalized],
+            returncode=128,
+            stdout=b"",
+            stderr=(str(exc) + "\n").encode("utf-8", errors="replace"),
+        )
+
     return subprocess.run(
-        ["git", *args],
+        ["git", *_SAFE_GIT_CONFIG, *cli_overrides, *normalized],
         cwd=cwd,
+        env=env,
         input=input_bytes,
         capture_output=True,
     )
@@ -275,6 +526,22 @@ def _worktree_is_registered(repo_root: Path, worktree: Path) -> tuple[bool | Non
     return False, ""
 
 
+def _add_detached_worktree(repo_root: Path, worktree: Path, commit_sha: str) -> tuple[bool, str]:
+    """Create a detached worktree in two steps so includeIf.gitdir filters are probed before checkout."""
+    add_proc = _git_text(
+        ["worktree", "add", "--detach", "--no-checkout", "--", str(worktree), commit_sha],
+        cwd=repo_root,
+    )
+    if add_proc.returncode != 0:
+        return False, add_proc.stderr.strip() or "git worktree add failed"
+
+    co_proc = _git_text(["checkout", "--force", "--detach", commit_sha], cwd=worktree)
+    if co_proc.returncode != 0:
+        return False, co_proc.stderr.strip() or "git checkout --force --detach failed"
+
+    return True, ""
+
+
 def _remove_worktree(repo_root: Path, worktree: Path, tmpdir: Path | None = None) -> tuple[bool, str]:
     errors: list[str] = []
     reg, reg_err = _worktree_is_registered(repo_root, worktree)
@@ -443,10 +710,10 @@ def cmd_candidate(args: argparse.Namespace) -> int:
             _print_check(False, "checkout-mkdir", str(exc))
             return 1
 
-        # Create detached worktree into the empty directory and verify HEAD == C
-        add_proc = _git_text(["worktree", "add", "--detach", "--", str(checkout_path), cand_sha], cwd=repo_root)
-        if add_proc.returncode != 0:
-            _print_check(False, "worktree-add", add_proc.stderr.strip() or "git worktree add failed")
+        # Create detached worktree in two steps (probe includeIf.gitdir filters before writing files)
+        wt_ok, wt_err = _add_detached_worktree(repo_root, checkout_path, cand_sha)
+        if not wt_ok:
+            _print_check(False, "worktree-add", wt_err)
             return 1
 
         head_sha = _resolve_commit("HEAD", cwd=checkout_path)
@@ -597,9 +864,9 @@ def cmd_land(args: argparse.Namespace) -> int:
 
         if _is_ancestor(stage_sha, cand_sha, cwd=repo_root):
             c_prime = cand_sha
-            add_proc = _git_text(["worktree", "add", "--detach", "--", str(worktree), c_prime], cwd=repo_root)
-            if add_proc.returncode != 0:
-                _print_check(False, "worktree-add", add_proc.stderr.strip() or "git worktree add failed")
+            wt_ok, wt_err = _add_detached_worktree(repo_root, worktree, c_prime)
+            if not wt_ok:
+                _print_check(False, "worktree-add", wt_err)
                 keep_worktree = False
                 return 1
             actual = _resolve_commit("HEAD", cwd=worktree)
@@ -613,9 +880,9 @@ def cmd_land(args: argparse.Namespace) -> int:
                 _print_check(False, "cherry-pick", f"--base {orig_base_sha[:12]} is not an ancestor of {cand_sha[:12]}")
                 keep_worktree = False
                 return 1
-            add_proc = _git_text(["worktree", "add", "--detach", "--", str(worktree), stage_sha], cwd=repo_root)
-            if add_proc.returncode != 0:
-                _print_check(False, "worktree-add", add_proc.stderr.strip() or "git worktree add failed")
+            wt_ok, wt_err = _add_detached_worktree(repo_root, worktree, stage_sha)
+            if not wt_ok:
+                _print_check(False, "worktree-add", wt_err)
                 keep_worktree = False
                 return 1
             cp_proc = _git_text(["cherry-pick", f"{orig_base_sha}..{cand_sha}"], cwd=worktree)
