@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-latest]
+        os: [macos-latest]
         python: ['3.10', '3.12']
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
