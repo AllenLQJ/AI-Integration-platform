@@ -41,11 +41,12 @@ class FakeHub:
         self.refuse = 0
         self.answers = ['VERDICT: PASS {commit}']
         self.stale = False
+        self.review_model = 'gpt-6'
 
     def add_task(self, task_id, repo, workspace, **extra):
         self.tasks[task_id] = {'task': {
             'id': task_id, 'state': 'succeeded', 'mode': 'edit_worktree', 'agent': 'antigravity',
-            'workspace': str(workspace), 'workspace_branch': 'hub/' + task_id,
+            'model': AGENTS['antigravity']['model'], 'workspace': str(workspace), 'workspace_branch': 'hub/' + task_id,
             'workspace_commondir': str(Path(repo) / '.git'), **extra}, 'result': {'state': 'succeeded'}}
 
     def call(self, tool, arguments, timeout=None):
@@ -68,7 +69,8 @@ class FakeHub:
             answer = self.answers[min(self.dispatches, len(self.answers)) - 1]
             result = answer if isinstance(answer, dict) else {'state': 'succeeded',
                                                               'answer': answer.format(commit=commit)}
-            self.tasks[task_id] = {'task': {'id': task_id, 'state': result['state']}, 'result': result}
+            self.tasks[task_id] = {'task': {'id': task_id, 'state': result['state'], 'agent': arguments['agent'],
+                                            'model': self.review_model}, 'result': result}
             self.submitted[arguments['request_id']] = (request, task_id)
             return {'id': task_id}
         entry = self.tasks[arguments['task_id']]
@@ -192,6 +194,24 @@ class DeliverTest(unittest.TestCase):
         self.assertEqual(self.run_item(commit=commit)['checks'][1]['command'], 'true')
         self.assertEqual(self.stage(), commit)
 
+    def test_manifest_cannot_be_replaced_between_the_last_check_and_the_ref_update(self):
+        self.init()
+        _, commit = self.task('a', {'greet.sh': 'echo hi\n'})
+        real, blocked = deliver.run_safe_git, []
+
+        def racing(repo, *args, **kwargs):
+            if args[:3] == ('update-ref', '--no-deref', 'refs/heads/stage/b'):
+                thread = threading.Thread(target=lambda: self.init(replace=True, checks=['false']))
+                thread.start()
+                thread.join(0.3)
+                blocked.append(thread)
+                self.assertTrue(thread.is_alive())
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(deliver, 'run_safe_git', racing):
+            self.assertTrue(self.run_item(commit=commit)['landed'])
+        blocked[0].join(10)
+
     def test_moved_stage_gives_a_new_commit_that_is_accepted_and_reviewed_again(self):
         other = {'id': 'j', 'base': self.base, 'allow': ['other.sh'], 'checks': ['test -f other.sh']}
         self.init(other, core=True, reviewers=['codex'], checks=['sh check.sh hi && pwd'])
@@ -266,9 +286,9 @@ class DeliverTest(unittest.TestCase):
         self.hub.refuse = 9
         third, _ = self.task('d', {'greet.sh': 'echo hi\n', 'extra.sh': 'true\n'}, base=self.stage())
         self.init(replace=True, core=True, reviewers=['codex'], base=self.stage(), allow=['extra.sh'])
-        for outcome, expected in (('timeout', 'timeout'), ('unreadable', 'needs_controller')):
-            with mock.patch.object(deliver, 'wait_for_quota', return_value=(outcome, {})):
-                self.assertEqual(self.run_item(task_id=third)['outcome'], expected)
+        with mock.patch.object(deliver, 'wait_for_quota', side_effect=[('unreadable', {})] * 3 + [('timeout', {})]):
+            self.assertEqual(self.run_item(task_id=third)['outcome'], 'timeout')
+        self.assertEqual(self.hub.refuse, 5)
 
     def test_review_verdicts(self):
         self.init(core=True, reviewers=['codex'])
@@ -296,12 +316,22 @@ class DeliverTest(unittest.TestCase):
                 self.init(replace=True, core=True, reviewers=reviewers, authors=authors)
                 report = self.run_item(**source)
                 self.assertEqual((report['outcome'], self.hub.dispatches), ('needs_controller', 0))
+        # What counts is the model that ran, not what the executor is configured to today.
+        self.hub.review_model = 'claude-opus'
+        self.init(replace=True, core=True, reviewers=['antigravity'])
+        for name, model in (('m1', 'claude-opus'), ('m2', None)):
+            fresh, _ = self.task(name, {'greet.sh': 'echo hi\n'})
+            self.hub.tasks[fresh]['task'].update(model=model)
+            report = self.run_item(task_id=fresh, land=False)
+            self.assertEqual((report['outcome'], self.hub.dispatches), ('needs_controller', 1))  # the second never leaves
+        dispatched = self.hub.dispatches
         # A rework task inherits the families of the tasks it builds on.
-        self.hub.tasks[task_id]['task'].update(agent='codex')
+        self.hub.tasks[task_id]['task'].update(agent='codex', model=None)
         child, _ = self.task('b', {'greet.sh': 'echo hi\n'})
         self.hub.tasks[child]['task'].update(work_related_task_id=task_id, work_relation='rework')
         self.init(replace=True, core=True, reviewers=['codex'])
         self.assertEqual(self.run_item(task_id=child)['outcome'], 'needs_controller')
+        self.assertEqual(self.hub.dispatches, dispatched)
 
     def test_candidate_and_range_checks(self):
         self.init(allow=['greet.sh', 'src/'], protect=['src/locked.sh'])
@@ -364,10 +394,13 @@ class DeliverTest(unittest.TestCase):
             'network': '/usr/bin/nc -z -G 2 1.1.1.1 443',
             'loopback': '/usr/bin/nc -z -G 2 127.0.0.1 22 || python3 -c "import socket; socket.socket().bind((\'127.0.0.1\', 0))"',
             'kill': f'kill {listener.pid}',
+            'shared home': 'ls /Users/Shared',
+            'moved credentials': f'cat {self.root}/codex-home/auth.json',
             'environment': 'env | grep LEAKED_TOKEN',
             'launch': '/usr/bin/open -a Calculator',
         }
-        with mock.patch.dict(os.environ, {'LEAKED_TOKEN': 'x'}):
+        self.write(self.root, 'codex-home/auth.json', 'TOPSECRET')
+        with mock.patch.dict(os.environ, {'LEAKED_TOKEN': 'x', 'CODEX_HOME': f'{self.root}/codex-home'}):
             for name, command in probes.items():
                 with self.subTest(probe=name):
                     self.init(replace=True, checks=[command], env={'REAL_HOME': str(Path.home())})
@@ -397,7 +430,9 @@ class DeliverTest(unittest.TestCase):
 
     def test_checkout_must_stay_clean_and_links_provide_dependencies(self):
         _, commit = self.task('a', {'greet.sh': 'echo hi\n'})
-        self.init(checks=['echo junk > junk.txt'])
+        # Tools such as node abort when they may not stat their own output.
+        self.init(checks=['/usr/bin/stat <&1', 'echo junk > junk.txt'])
+        self.assertEqual(self.run_item(commit=commit)['checks'][0]['exit_code'], 0)
         self.assertIn('改动了检出', self.run_item(commit=commit)['reason'])
         deps = self.root / 'deps'
         self.write(deps, 'lib.sh', 'echo lib\n')
@@ -461,7 +496,8 @@ class ManifestTest(unittest.TestCase):
                     {'allow': []}, {'allow': ['/etc/']}, {'allow': ['a/../b']}, {'typo': 1}, {'core': True},
                     {'core': True, 'reviewers': ['codex']}, {'network': 'all'}, {'check_timeout': 0},
                     {'read': [str(home)]}, {'read': ['/']}, {'read': ['relative']}, {'authors': ['me']},
-                    {'links': {'../x': str(self.dir)}}):
+                    {'links': {'../x': str(self.dir)}},
+                    {'top': {'items': [dict(self.manifest()['items'][0], id=i) for i in ('x', 'X')]}}):
             with self.subTest(bad=bad), self.assertRaises(HubError):
                 parse_manifest(self.manifest(bad.pop('top', None), **bad))
 
@@ -473,6 +509,11 @@ class ManifestTest(unittest.TestCase):
             self.assertTrue(sensitive_read_conflict(path), path)
         self.assertIsNone(sensitive_read_conflict(home / '.cargo'))
         self.assertIsNone(sensitive_read_conflict(self.dir))
+
+    def test_paths_moved_by_the_environment_are_sensitive_too(self):
+        with mock.patch.dict(os.environ, {'CODEX_HOME': str(self.dir / 'codex')}):
+            self.assertTrue(sensitive_read_conflict(self.dir / 'codex' / 'auth.json'))
+            self.assertTrue(sensitive_read_conflict(self.dir))
 
     def test_frozen_manifest_only_changes_on_request(self):
         root = self.dir / 'hub'

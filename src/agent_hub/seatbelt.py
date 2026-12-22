@@ -628,26 +628,39 @@ SENSITIVE_HOME_PATHS = (
 )
 
 
-def sensitive_read_conflict(path):
-    """Name of the sensitive home path that *path* is inside of or would expose, or None."""
+# Variables that move a CLI's credentials and transcripts, or Hub's own data, somewhere else.
+SENSITIVE_PATH_VARIABLES = ('CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'GEMINI_CLI_HOME', 'AGENT_HUB_DATA_DIR', 'XDG_CONFIG_HOME',
+                            'GNUPGHOME', 'AWS_SHARED_CREDENTIALS_FILE', 'KUBECONFIG', 'DOCKER_CONFIG')
+
+# Toolchains and system files acceptance commands may read without being told so by a manifest.
+ACCEPTANCE_READ_ROOTS = ('/System', '/usr', '/bin', '/sbin', '/opt', '/nix', '/Library', '/Applications', '/dev',
+                         '/private/etc', '/private/var/db', '/private/var/select')
+
+
+def _sensitive_paths():
     home = os.path.realpath(Path.home())
-    for name in SENSITIVE_HOME_PATHS:
+    moved = [os.environ.get(name) or '' for name in SENSITIVE_PATH_VARIABLES]
+    return [os.path.join(home, name) for name in SENSITIVE_HOME_PATHS] + [p for p in moved if os.path.isabs(p)]
+
+
+def sensitive_read_conflict(path):
+    """The sensitive path that *path* is inside of or would expose, or None."""
+    for target in _sensitive_paths():
         for candidate in _path_variants(path):
-            for target in _path_variants(os.path.join(home, name)):
-                if os.path.commonpath([candidate.lower(), target.lower()]) in {candidate.lower(), target.lower()}:
-                    return name
+            for variant in _path_variants(target):
+                if os.path.commonpath([candidate.lower(), variant.lower()]) in {candidate.lower(), variant.lower()}:
+                    return target
     return None
 
 
 def build_acceptance_profile(*, writable, readable=(), loopback=False):
     """Deny-by-default profile for running a repository's own commands without trusting them.
 
-    Reads: the system and toolchains outside the home directory, plus *writable* and *readable*.
-    Other people's temp files, volumes and the home directory stay hidden, and the sensitive
-    home paths are denied last so no allowance can reopen them. Writes: *writable* only.
+    Reads: ACCEPTANCE_READ_ROOTS plus *writable* and *readable*. /Users, volumes and other temp
+    files stay hidden, and the sensitive paths are denied last so no allowance can reopen them.
+    Writes: *writable* only.
     No network unless *loopback*, no other processes, no keychain, LaunchServices or Apple events.
     """
-    home = _path_variants(Path.home())
     allowed = _unique_variants([*writable, *readable])
     parents = {str(parent) for path in allowed for parent in Path(path).parents}
 
@@ -665,9 +678,9 @@ def build_acceptance_profile(*, writable, readable=(), loopback=False):
         '(allow ipc-posix-sem ipc-posix-shm*)',
         '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")'
         ' (global-name "com.apple.system.logger") (global-name "com.apple.system.notification_center"))',
-        '(allow file-read* file-test-existence)',
-        '(deny file-read* ' + rules('subpath', [
-            *home, *_unique_variants(['/tmp', '/var/tmp', '/var/folders', '/Volumes', '/Library/Keychains'])]) + ')',
+        '(allow file-read* file-test-existence (literal "/") ' + rules('subpath', ACCEPTANCE_READ_ROOTS) + ')',
+        '(deny file-read* ' + rules('subpath', ['/Library/Keychains', '/opt/homebrew/var', '/usr/local/var']) + ')',
+        '(allow file-read-metadata (literal "/tmp") (literal "/var") (literal "/etc") (literal "/private"))',
         '(allow file-read-metadata ' + rules('literal', sorted(parents)) + ')',
         '(allow file-read* ' + rules('subpath', allowed) + ')',
         '(allow file-write* ' + rules('subpath', _unique_variants(writable)) + ' (literal "/dev/zero") '
@@ -680,8 +693,7 @@ def build_acceptance_profile(*, writable, readable=(), loopback=False):
         sockets = rules('subpath', _unique_variants(writable))
         lines += [f'(allow network-outbound (remote ip "localhost:*") (remote unix-socket {sockets}))',
                   f'(allow network-bind network-inbound (local ip "localhost:*") (local unix-socket {sockets}))']
-    lines.append('(deny file-read* file-write* ' + rules('subpath', _unique_variants(
-        os.path.join(h, name) for h in home for name in SENSITIVE_HOME_PATHS)) + ')')
+    lines.append('(deny file-read* file-write* ' + rules('subpath', _unique_variants(_sensitive_paths())) + ')')
     return '\n'.join(lines) + '\n'
 
 

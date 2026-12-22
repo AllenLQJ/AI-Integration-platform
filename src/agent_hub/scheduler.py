@@ -253,7 +253,9 @@ class SchedulerMixin:
                 else:
                     exclusive.add(workspace_id)
                 try:
-                    self.store.update(task['id'], state='running')
+                    # The model that actually runs it: cross-family review depends on this, not on later config.
+                    self.store.update(task['id'], state='running',
+                                      model=getattr(self.adapters[task['agent']], 'model', None))
                     worker.start()
                 except Exception:
                     if worker.ident is None:

@@ -35,7 +35,7 @@ _NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}')
 _SHA = re.compile(r'[0-9a-f]{40}')
 _VERDICT = re.compile(r'^[\s*`]*VERDICT:\s*(PASS|FAIL)\s+([0-9a-f]{40})[\s*`]*$', re.M)
 _FAMILIES = (('gemini', 'gemini'), ('claude', 'claude'), ('gpt', 'gpt'))
-_POOL_FAMILY = {'codex': 'gpt', 'claude': 'claude', 'antigravity_gemini': 'gemini'}
+_POOL_FAMILY = {'codex': 'gpt', 'claude': 'claude'}  # CLIs that only ever run their own vendor's models
 _ITEM_DEFAULTS = {'goal': '', 'protect': [], 'check_timeout': 1800, 'network': 'none', 'read': [], 'links': {},
                   'env': {}, 'core': False, 'authors': [], 'reviewers': [], 'review_focus': ''}
 
@@ -119,7 +119,7 @@ def parse_manifest(raw):
     if not isinstance(raw.get('items'), list) or not raw['items']:
         _bad('items 不能为空')
     items = [_check_item(item) for item in raw['items']]
-    if len({item['id'] for item in items}) != len(items):
+    if len({item['id'].lower() for item in items}) != len(items):  # they name files on a case-insensitive disk
         _bad('条目 id 重复')
     if any(item['core'] for item in items) and not isinstance(raw.get('work_item_id'), str):
         _bad('有核心条目时必须填 work_item_id')
@@ -136,15 +136,30 @@ def _write_json(path, value):
     os.replace(temporary, path)
 
 
+@contextmanager
+def _locked(path, wait=time.sleep):
+    import fcntl
+    with open(path, 'a') as handle:
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                wait(1)
+        yield
+
+
 def init_batch(raw, root, replace=False):
     """Freeze the manifest before dispatch; later runs only read this copy."""
     manifest = parse_manifest(raw)
     directory = Path(root) / 'deliveries' / manifest['batch']
     private_dir(directory)
     path = directory / 'manifest.json'
-    if path.exists() and not replace and json.loads(path.read_text(encoding='utf-8')) != manifest:
-        raise HubError('REQUEST_CONFLICT', '批次清单已冻结且内容不同；确认要换新版时加 --replace（旧的验收和审核记录随之失效）')
-    _write_json(path, manifest)
+    with _locked(directory / '.manifest.lock'):  # shared with land: a replaced manifest never lands old evidence
+        if path.exists() and not replace and json.loads(path.read_text(encoding='utf-8')) != manifest:
+            raise HubError('REQUEST_CONFLICT',
+                           '批次清单已冻结且内容不同；确认要换新版时加 --replace（旧的验收和审核记录随之失效）')
+        _write_json(path, manifest)
     return {'batch': manifest['batch'], 'items': [item['id'] for item in manifest['items']], 'manifest': str(path)}
 
 
@@ -275,12 +290,14 @@ def run_acceptance(repo, commit, item, log_path, deadline):
         objects = materialize(repo, commit, tree, git_dir)
         _make_links(tree, item['links'])
         before = _tree_state(tree, git_dir)
+        # Kept where the sandbox may stat it: node, for one, aborts when fstat on its stdout is denied.
+        output_path = root / 'output.log'
         profile = build_acceptance_profile(
-            writable=[tree, home], readable=[git_dir, objects, *item['read'], *item['links'].values()],
+            writable=[tree, home], readable=[git_dir, objects, output_path, *item['read'], *item['links'].values()],
             loopback=item['network'] == 'loopback')
         env = {'PATH': os.environ.get('PATH', os.defpath), 'LANG': 'en_US.UTF-8', **item['env'],
                'HOME': str(home), 'TMPDIR': str(home / 'tmp')}
-        with open(os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as log:
+        with open(output_path, 'wb') as log:
             # Proves the policy is enforced, not only that sandbox-exec starts.
             probe = ['/bin/sh', '-c', '! /bin/ls "$0" && ! /usr/bin/touch "$1" && ! /usr/bin/nc -z -G 1 1.1.1.1 443',
                      str(Path.home()), str(git_dir / 'probe')]
@@ -296,7 +313,7 @@ def run_acceptance(repo, commit, item, log_path, deadline):
                 if code is None and limit < item['check_timeout']:
                     raise Stop('timeout', '时限已到，验收没跑完')
                 size = log.seek(0, os.SEEK_END)
-                with open(log_path, 'rb') as output:
+                with open(output_path, 'rb') as output:
                     output.seek(max(start, size - 8000))
                     tail = redact(output.read().decode('utf-8', 'replace')).splitlines()[-15:]
                 record['checks'].append(dict(command=command, exit_code=code, tail=tail,
@@ -307,14 +324,16 @@ def run_acceptance(repo, commit, item, log_path, deadline):
             return dict(record, reason='验收命令改动了检出里的文件')
         return dict(record, passed=True, finished=time.time())
     finally:
+        if (managed.path / 'output.log').exists():
+            shutil.copyfile(managed.path / 'output.log', log_path)
         cleanup_task_tmpdir(managed)
 
 
 # ---- one item ---------------------------------------------------------------
 
-def model_family(info):
-    """Family of an executor from the model the Hub reports, else from an unambiguous quota pool."""
-    text = str(info.get('model') or '').lower()
+def model_family(model, info):
+    """Family of a model name; without one, only what the executor's own CLI implies."""
+    text = str(model or '').lower()
     return (next((family for key, family in _FAMILIES if key in text), None)
             or _POOL_FAMILY.get((info.get('quota') or {}).get('pool')))
 
@@ -340,7 +359,7 @@ class Delivery:
             raise HubError('INVALID_ARGUMENT', '批次或条目名称无效')
         self.client, self.lease = client, lease or {}
         self.directory = Path(root) / 'deliveries' / batch
-        self.state_path = self.directory / f'{item_id}.json'
+        self.state_path = self.directory / f'item-{item_id}.json'
         self.item_id = item_id
         self.deadline = time.monotonic() + timeout
         self.load()
@@ -376,15 +395,8 @@ class Delivery:
     @contextmanager
     def lock(self, *scope):
         """Held for a whole run per item, and per stage between reading its head and moving it."""
-        import fcntl
         name = hashlib.sha256('\0'.join(scope).encode()).hexdigest()[:16]
-        with open(self.directory.parent / f'.{name}.lock', 'a') as handle:
-            while True:
-                try:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    self.pause(2)
+        with _locked(self.directory.parent / f'.{name}.lock', self.pause):
             self.load()
             yield
 
@@ -420,13 +432,18 @@ class Delivery:
         seen = set()
         while task and task['id'] not in seen:
             seen.add(task['id'])
-            families.add(model_family(agents.get(task['agent']) or {}) or f'unknown:{task["agent"]}')
+            families.add(self.task_family(task, agents) or f'unknown:{task["agent"]}')
             previous = task.get('parent_id') or (task.get('work_related_task_id')
                                                  if task.get('work_relation') != 'review' else None)
             task = self.client.call('get_task', {'task_id': previous}) if previous else None
         self.state['candidates'][task_id] = dict(commit=commit, authors=sorted(families), task_id=task_id)
         self.save()
         return self.state['candidates'][task_id]
+
+    @staticmethod
+    def task_family(task, agents):
+        """From the model recorded when the task ran: the executor may be configured differently by now."""
+        return model_family(task.get('model'), agents.get(task.get('agent')) or {})
 
     def proven(self, record):
         """Landing evidence for exactly this commit under the current manifest entry."""
@@ -476,7 +493,8 @@ class Delivery:
         agents = self.client.call('list_agents', {'verbose': True})
         authors = set(record['authors']) | set(self.item['authors'])
         for name in self.item['reviewers']:
-            family = model_family(agents.get(name) or {})
+            info = agents.get(name) or {}
+            family = model_family(info.get('model'), info)
             if not authors or family is None or family in authors or any(a.startswith('unknown:') for a in authors):
                 raise Stop('needs_controller', f'无法确认审核方 {name}（{family or "家族未知"}）与作者'
                                                f'（{", ".join(sorted(authors)) or "未填"}）不同家族')
@@ -550,7 +568,10 @@ class Delivery:
         tree = Path(review['request']['cwd'])
         untouched = (not result.get('workspace_modified') and _resolve(tree, 'HEAD') == commit
                      and not _tree_state(tree, tree.parent / f'{commit}.git'))
-        valid = len(verdicts) == 1 and next(iter(verdicts))[1] == commit and untouched
+        ran_as = self.task_family(self.client.call('get_task', {'task_id': review['task_id']}),
+                                  self.client.call('list_agents', {'verbose': True}))
+        independent = ran_as and ran_as not in {*record['authors'], *self.item['authors']}
+        valid = len(verdicts) == 1 and next(iter(verdicts))[1] == commit and untouched and independent
         review.update(verdict=next(iter(verdicts))[0] if valid else 'INCONCLUSIVE', answer=redact(answer)[-6000:])
         self.save()
         self.drop_review_checkout(tree)
@@ -561,15 +582,16 @@ class Delivery:
         if review['verdict'] == 'PASS':
             return True
         raise Stop('failed' if review['verdict'] == 'FAIL' else 'needs_controller',
-                   '审核不通过' if review['verdict'] == 'FAIL' else '审核结论缺失、与提交号不符，或审核检出被改动')
+                   '审核不通过' if review['verdict'] == 'FAIL' else '审核结论缺失、与提交号不符、审核检出被改动，或实际审核模型与作者同家族')
 
     # -- flow
 
     def land(self, head, commit):
-        self.load()  # judge by what is on disk now, including a manifest replaced meanwhile
-        if commit not in self.state['records'] or not self.proven(self.state['records'][commit]):
-            raise Stop('needs_controller', f'{commit[:12]} 没有通过的验收（或审核）记录，拒绝合入')
-        moved = run_safe_git(self.repo, 'update-ref', '--no-deref', self.stage, commit, head)
+        with _locked(self.directory / '.manifest.lock', self.pause):
+            self.load()  # judge by what is on disk now
+            if commit not in self.state['records'] or not self.proven(self.state['records'][commit]):
+                raise Stop('needs_controller', f'{commit[:12]} 没有通过的验收（或审核）记录，拒绝合入')
+            moved = run_safe_git(self.repo, 'update-ref', '--no-deref', self.stage, commit, head)
         if moved.returncode:
             raise Stop('needs_controller', 'stage 已被改动，合入失败')
 
@@ -589,7 +611,6 @@ class Delivery:
                 candidate = dict(commit=commit, authors=[], task_id=None)
             else:
                 raise Stop('needs_controller', '--commit 须为仓库里存在的 40 位完整 SHA')
-            blind = False  # the last wait could not read the quota
             while True:
                 with self.lock('stage', self.repo, self.stage):
                     head, target, landed = self.prepare(candidate)
@@ -606,14 +627,11 @@ class Delivery:
                         if land:
                             self.land(head, target)
                         return self.report('done', '已合入' if land else '可以合入', target, landed=land)
-                # Out of quota: wait without the lock so items that need no review can go on.
-                if blind:
-                    raise Stop('needs_controller', '审核方没有额度，且读不到恢复时间')
+                # Out of quota: wait without the lock so items that need no review can go on. An unreadable
+                # quota (reported after about 15 minutes) just means trying the dispatch again.
                 self.pause(60)
-                outcome, _ = wait_for_quota(self.client, self.item['reviewers'], self.remaining())
-                if outcome == 'timeout':
+                if wait_for_quota(self.client, self.item['reviewers'], self.remaining())[0] == 'timeout':
                     raise Stop('timeout', '审核方额度还没恢复')
-                blind = outcome == 'unreadable'
         except Stop as stop:
             source = candidate and candidate['commit']
             target = next((sha for sha, record in reversed(self.state['records'].items())
