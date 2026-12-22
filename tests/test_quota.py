@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from agent_hub import mcp_server
+from agent_hub import mcp_server, quota as quota_module
 from agent_hub.adapters.antigravity import Antigravity
 from agent_hub.adapters.claude import Claude
 from agent_hub.adapters.codex import Codex
@@ -1603,6 +1603,80 @@ class QuotaReworkRegressionTest(unittest.TestCase):
         self.assertIs(sw_events[0]['data'].get('verified'), False)
         self.assertIn('未能复核', sw_events[0]['data']['message'])
         self._wait_terminal(svc, t['id'])
+
+    def _fetching_payload(self, **kwargs):
+        # Right after a switch Orca drops the active reading for a few seconds; the account
+        # entry still carries its previous (possibly outdated) reading.
+        payload = _orca_payload(self.now[0], **kwargs)
+        payload['result']['rateLimits']['antigravity'] = {
+            'provider': 'antigravity', 'status': 'fetching', 'updatedAt': 0,
+            'session': None, 'weekly': None, 'error': None}
+        return payload
+
+    def test_post_switch_verify_waits_for_the_source_to_finish_fetching(self):
+        for fresh_gemini, expected_selects, expected_ok in (
+                (12, [FAKE_ACCOUNT_ID_2], True),
+                (99, [FAKE_ACCOUNT_ID_2, FAKE_ACCOUNT_ID_1], False)):
+            with self.subTest(fresh=fresh_gemini):
+                active, reads_after_switch = [1], [0]
+
+                def make_payload(_call):
+                    if active[0] == 1:
+                        return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1)
+                    reads_after_switch[0] += 1
+                    if reads_after_switch[0] <= 2:
+                        return self._fetching_payload(acc1_gemini=98, acc2_gemini=10, active_account=2)
+                    return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=fresh_gemini, active_account=2)
+
+                def sel(aid):
+                    active[0] = 2 if aid == FAKE_ACCOUNT_ID_2 else 1
+                    return True, None
+
+                src = FakeQuotaSource(make_payload, clock=lambda: self.now[0], select_fn=sel)
+                qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+                qm.refresh_for_pool('antigravity_gemini')
+                plan, _ = qm.plan_switch('antigravity_gemini', {'antigravity_gemini'})
+                with mock.patch.object(quota_module, 'REFRESHING_RECHECK_SECONDS', 0.01):
+                    res = qm.execute_switch(plan)
+                self.assertEqual(src.select_calls, expected_selects)
+                self.assertIs(res['ok'], expected_ok)
+                if expected_ok:
+                    self.assertIs(res['verified'], True)
+                else:
+                    self.assertEqual(res['reason'], 'still_exhausted')
+
+    def test_post_switch_verify_gives_up_when_fetching_never_ends(self):
+        active = [1]
+
+        def make_payload(_call):
+            if active[0] == 1:
+                return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1)
+            return self._fetching_payload(acc1_gemini=98, acc2_gemini=10, active_account=2)
+
+        def sel(aid):
+            active[0] = 2
+            return True, None
+
+        src = FakeQuotaSource(make_payload, clock=lambda: self.now[0], select_fn=sel)
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        qm.refresh_for_pool('antigravity_gemini')
+        plan, _ = qm.plan_switch('antigravity_gemini', {'antigravity_gemini'})
+        with mock.patch.object(quota_module, 'REFRESHING_RECHECK_SECONDS', 0.01), \
+                mock.patch.object(quota_module, 'SWITCH_SETTLE_SECONDS', 0.1):
+            started = time.monotonic()
+            res = qm.execute_switch(plan)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIs(res['ok'], True)
+        self.assertIs(res['verified'], False)
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2])
+
+    def test_fetching_reading_is_not_cached_for_the_full_ttl(self):
+        src = FakeQuotaSource([self._fetching_payload(), _orca_payload(self.now[0], acc1_gemini=99)],
+                              clock=lambda: self.now[0])
+        qm = QuotaManager(src, clock=lambda: self.now[0])
+        self.assertEqual(qm.refresh_for_pool('antigravity_gemini')['state'], 'unknown')
+        self.now[0] += 2
+        self.assertEqual(qm.refresh_for_pool('antigravity_gemini')['state'], 'exhausted')
 
     def test_rollback_failure_logs_account_uncertain_and_invalidates_cache(self):
         active = [1]

@@ -79,6 +79,12 @@ _QUOTA_ERROR_PATTERNS = (
 )
 
 
+# The source reports this for a few seconds after an account change, before the new reading arrives.
+REFRESHING_STATUS = 'fetching'
+REFRESHING_RECHECK_SECONDS = 1.0
+SWITCH_SETTLE_SECONDS = 15.0
+
+
 def pool_provider(pool: str | None) -> str | None:
     if not isinstance(pool, str):
         return None
@@ -491,6 +497,8 @@ class QuotaManager:
             return False
         age = now - self._good_fetched_at
         reading = self._good_snapshot.pools.get(pool)
+        if reading is not None and reading.status == REFRESHING_STATUS:
+            return age >= REFRESHING_RECHECK_SECONDS
         if reading is not None and not reading.malformed and reading.status == 'ok':
             for w in reading.windows:
                 resets_s = w.resets_at_ms / 1000.0
@@ -896,6 +904,27 @@ class QuotaManager:
         return {'ok': False, 'reason': verify_fail_reason, 'rolled_back': True,
                 'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
 
+    def _read_settled(self, pool: str, deadline: float | None) -> tuple[Snapshot | None, str | None]:
+        """Force a read after a switch, waiting briefly while the source is still fetching."""
+        settle_until = time.monotonic() + SWITCH_SETTLE_SECONDS
+        if deadline is not None:
+            settle_until = min(settle_until, deadline)
+        while True:
+            snap, wait_reason = self._refresh(force=True, pool=pool, deadline=settle_until)
+            if wait_reason is not None or snap is None or snap.reason is not None:
+                return snap, wait_reason
+            reading = snap.pools.get(pool)
+            if reading is None or reading.status != REFRESHING_STATUS:
+                return snap, None
+            pause_until = time.monotonic() + REFRESHING_RECHECK_SECONDS
+            if pause_until >= settle_until:
+                return snap, None
+            with self._cond:
+                while not self._closed and (remaining := pause_until - time.monotonic()) > 0:
+                    self._cond.wait(timeout=remaining)
+                if self._closed:
+                    return None, 'source_unavailable'
+
     def execute_switch(self, plan: SwitchPlan, *, deadline: float | None = None) -> dict:
         """Execute account switch outside Service.lock, then immediately re-read and verify."""
         with self._cond:
@@ -923,7 +952,7 @@ class QuotaManager:
             return {'ok': False, 'reason': reason or 'switch_failed',
                     'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
 
-        snap, wait_reason = self._refresh(force=True, pool=plan.pool, deadline=deadline)
+        snap, wait_reason = self._read_settled(plan.pool, deadline)
         if wait_reason is not None or snap is None or snap.reason is not None:
             # Query failed after switch succeeded: keep new account and allow dispatch, marking unverified.
             return {'ok': True, 'reason': None, 'verified': False,
