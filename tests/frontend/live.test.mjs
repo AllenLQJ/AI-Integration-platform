@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {duration, relationLabel, shortId, stepText, counts, isStalled, resolutionLabel, runningCard, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
+import {duration, relationLabel, shortId, stepText, counts, isStalled, quotaLabel, resolutionLabel, runningCard, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
 
 test('duration formats elapsed time compactly', () => {
   assert.equal(duration(0), '0:00');
@@ -58,4 +58,19 @@ test('running cards show a branch line only for tasks that have a branch', t => 
   const card = {agent: 'codex', mode: 'read_only', relation: 'review', title: '审核', elapsed: 5, timeout_seconds: 60, created: 100};
   assert.doesNotMatch(runningCard(card, new Map(), 101).textContent, /null|undefined/);
   assert.match(runningCard({...card, mode: 'edit_worktree', branch: {name: 'hub/x'}}, new Map(), 101).textContent, /⎇ hub\/x/);
+});
+
+test('quota label shows usage, reset time, account and reading age by state', () => {
+  const now = new Date('2026-12-22T00:10:00').getTime();
+  const base = {used_percent: 33.4, resets_at: '2026-12-27T07:53:47', updated_at: '2026-12-22T00:08:00'};
+  assert.deepEqual(quotaLabel({...base, state: 'normal', account: '账号 1'}, now),
+    {text: '额度已用 33% · 12-27 07:53 恢复 · 账号 1', level: 'normal'});
+  assert.deepEqual(quotaLabel({...base, state: 'tight', used_percent: 93, updated_at: '2026-12-22T00:00:00'}, now),
+    {text: '紧张 · 额度已用 93% · 12-27 07:53 恢复 · 10 分钟前的读数', level: 'tight'});
+  assert.equal(quotaLabel({...base, state: 'exhausted', used_percent: 100}, now).text, '已拦截 · 额度已用 100% · 12-27 07:53 恢复');
+  assert.deepEqual(quotaLabel({state: 'unknown', reason: 'timeout', used_percent: null}, now), {text: '额度未知', level: 'unknown'});
+  assert.deepEqual(quotaLabel({state: 'unknown', reason: 'stale', used_percent: null}, now), {text: '额度更新中', level: 'unknown'});
+  assert.equal(quotaLabel({state: 'normal'}, now).text, '额度未知');
+  assert.equal(quotaLabel({state: 'normal', used_percent: 5}, now).text, '额度已用 5%');
+  assert.equal(quotaLabel(undefined, now), null);
 });

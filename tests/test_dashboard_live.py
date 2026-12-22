@@ -61,6 +61,37 @@ class LiveEndpointTests(unittest.TestCase):
         status, _, body = self.request('/dashboard/api/v1/live' + query, headers={'Cookie': self.cookie(), 'Origin': self.origin})
         return status, (json.loads(body) if status == 200 else body)
 
+    def test_capacity_shows_cached_quota_without_waiting_for_the_source(self):
+        status, data = self.live()
+        self.assertNotIn('quota', data['capacity']['agents'][0], 'disabled quota adds no field')
+        calls = []
+
+        class Quota:
+            def refresh_async(self):
+                calls.append('refresh_async')
+
+            def peek(self, pool):
+                calls.append(pool)
+                return {'pool': pool, 'state': 'tight', 'used_percent': 90}
+
+            def close(self):
+                pass
+
+            def __getattr__(self, name):
+                raise AssertionError(f'the dashboard must not call {name}')
+
+        service = self.service
+        service.quota_manager = Quota()
+        try:
+            _, data = self.live()
+            self.assertNotIn('quota', data['capacity']['agents'][0], 'an adapter without a pool shows no quota')
+            service.adapters['fake'].quota_pool = 'codex'
+            _, data = self.live()
+        finally:
+            service.quota_manager = None
+        self.assertEqual(data['capacity']['agents'][0]['quota'], {'pool': 'codex', 'state': 'tight', 'used_percent': 90})
+        self.assertEqual(calls, ['refresh_async', 'refresh_async', 'codex'])
+
     def test_live_groups_filters_by_controller_and_reports_capacity(self):
         dev = self.submit('dev', 'first task line\nmore detail', 'mini-03')
         self.wait_state(dev['id'], {'succeeded'})

@@ -31,6 +31,8 @@ body {
 .lv-cap-head b { color: var(--lv-text); }
 .lv-cap-row { display: grid; grid-template-columns: minmax(120px, 1.2fr) minmax(90px, 1fr) 70px minmax(0, 1.6fr); gap: 10px; align-items: center;
   padding: 4px 0; border-top: 1px solid var(--lv-line); }
+.lv-quota { grid-column: 1 / -1; font-size: 12px; color: var(--lv-dim); }
+.lv-quota.tight { color: var(--lv-warn); } .lv-quota.exhausted { color: var(--lv-bad); } .lv-quota.unknown { color: var(--lv-faint); }
 .lv-meter { height: 6px; border-radius: 3px; background: var(--lv-line); overflow: hidden; }
 .lv-meter i { display: block; height: 100%; background: var(--lv-run); }
 .lv-meter.full i { background: var(--lv-warn); }

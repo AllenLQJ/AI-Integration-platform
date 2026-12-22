@@ -34,6 +34,25 @@ export function resolutionLabel(resolution) {
   return null;
 }
 
+// Subscription quota of the pool an executor draws from. The reading belongs to the account, not to this Hub.
+export function quotaLabel(quota, now = Date.now()) {
+  if (!quota || typeof quota !== 'object') return null;
+  if (!['normal', 'tight', 'exhausted'].includes(quota.state) || !Number.isFinite(quota.used_percent)) {
+    return {text: quota.reason === 'stale' ? '额度更新中' : '额度未知', level: 'unknown'};
+  }
+  const parts = [`额度已用 ${Math.round(quota.used_percent)}%`];
+  const resets = new Date(quota.resets_at || NaN);
+  if (!Number.isNaN(resets.getTime())) {
+    const two = n => String(n).padStart(2, '0');
+    parts.push(`${two(resets.getMonth() + 1)}-${two(resets.getDate())} ${two(resets.getHours())}:${two(resets.getMinutes())} 恢复`);
+  }
+  if (quota.account) parts.push(quota.account);
+  const age = Math.floor((now - new Date(quota.updated_at || NaN).getTime()) / 60000);
+  if (age >= 5) parts.push(`${age} 分钟前的读数`);
+  const prefix = {tight: '紧张 · ', exhausted: '已拦截 · '}[quota.state] || '';
+  return {text: prefix + parts.join(' · '), level: quota.state};
+}
+
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
   for (const [key, value] of Object.entries(attrs)) {
@@ -127,13 +146,15 @@ function capacityPanel(capacity) {
     h('span', {}, '排队 ', h('b', {}, capacity.global.queued)));
   const rows = capacity.agents.map(agent => {
     const meter = h('div', {class: `lv-meter${agent.used >= agent.limit ? ' full' : ''}`}, h('i'));
+    const quota = quotaLabel(agent.quota);
     meter.firstChild.style.width = `${agent.limit ? Math.min(100, (agent.used / agent.limit) * 100) : 0}%`;
     return h('div', {class: 'lv-cap-row'},
       h('div', {}, h('b', {}, agent.name), agent.model ? h('div', {class: 'lv-faint mono'}, agent.model) : null),
       meter,
       h('span', {class: 'mono'}, `${agent.used}/${agent.limit}${agent.queued ? ` +${agent.queued}` : ''}`),
       h('span', {class: 'lv-dim'}, agent.modes.map(m => MODES[m] || m).join(' · '),
-        typeof agent.os_sandbox === 'boolean' ? ` · ${agent.os_sandbox ? '沙箱开' : '无沙箱'}` : ''));
+        typeof agent.os_sandbox === 'boolean' ? ` · ${agent.os_sandbox ? '沙箱开' : '无沙箱'}` : ''),
+      quota ? h('div', {class: `lv-quota ${quota.level}`}, quota.text) : null);
   });
   return [head, ...rows];
 }

@@ -80,6 +80,9 @@ class LiveView:
         with self.store.connection() as db:
             queued = Counter(row['agent'] for row in db.execute(
                 "SELECT json_extract(data, '$.agent') AS agent FROM tasks WHERE state='queued'"))
+        quota = getattr(service, 'quota_manager', None)
+        if quota is not None:
+            quota.refresh_async()  # Background only: a dashboard poll never waits for the quota source.
         agents = []
         for name, adapter in adapters:
             item = dict(name=_text(name), used=used.get(name, 0), queued=queued.get(name, 0),
@@ -98,6 +101,9 @@ class LiveView:
                     break
             if isinstance(policy, dict) and isinstance(policy.get('os_sandbox'), bool):
                 item['os_sandbox'] = policy['os_sandbox']
+            pool = service._local_adapter_pool(name) if quota is not None else None
+            if pool:
+                item['quota'] = quota.peek(pool)
             agents.append(item)
         return {'global': {'limit': service.concurrency, 'used': len(active), 'queued': sum(queued.values())},
                 'agents': agents, 'active_workspaces': [a['workspace'] for a in active if a['workspace']]}
