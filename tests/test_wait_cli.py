@@ -561,10 +561,9 @@ class WaitForTasksTests(unittest.TestCase):
                 't0 = time.monotonic()\n'
                 'outcome, tasks = wait_for_tasks(client, ["t1", "t2"], 0.2)\n'
                 'elapsed = time.monotonic() - t0\n'
-                'print(json.dumps({"outcome": outcome, "tasks": tasks, "elapsed": elapsed}))\n'
+                'print(json.dumps({"outcome": outcome, "tasks": tasks, "elapsed": elapsed, "finished": time.time()}))\n'
                 'raise SystemExit({"done": 0, "needs_user": 3, "timeout": 2}[outcome])\n'
             )
-            started = time.monotonic()
             proc = subprocess.run(
                 [sys.executable, '-c', script, tmp],
                 env=env,
@@ -572,14 +571,15 @@ class WaitForTasksTests(unittest.TestCase):
                 text=True,
                 timeout=5,
             )
-            wall_elapsed = time.monotonic() - started
+            exited = time.time()
 
         self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
         payload = json.loads(proc.stdout)
         self.assertEqual(payload['outcome'], 'timeout')
         self.assertEqual([t['task_id'] for t in payload['tasks']], ['t1', 't2'])
         self.assertLess(payload['elapsed'], 0.2 + 0.5 + 0.2)
-        self.assertLess(wall_elapsed, 0.2 + 0.5 + 0.5)
+        # Exit must not wait for the 2 s server call. Interpreter start-up is excluded: it varies on busy hosts.
+        self.assertLess(exited - payload['finished'], 1.0)
 
 
 class WaitCliTests(unittest.TestCase):
