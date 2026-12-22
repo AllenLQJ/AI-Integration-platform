@@ -5,8 +5,10 @@ from __future__ import annotations
 import contextlib
 import importlib.util
 import io
+import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -27,6 +29,46 @@ def _load_batch_module():
 
 def _task_id(n: int) -> str:
     return f"{n:032x}"
+
+
+def _seed_hub_task(
+    hub_data: Path,
+    task_id: str,
+    *,
+    state: str = "succeeded",
+    col_quarantined: int = 0,
+    json_quarantined: bool = False,
+) -> Path:
+    hub_data.mkdir(parents=True, exist_ok=True)
+    db_path = hub_data / "tasks.db"
+    data: dict[str, object] = {"id": task_id, "state": state}
+    if json_quarantined:
+        data["workspace_quarantined"] = True
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                id TEXT PRIMARY KEY,
+                request_id TEXT UNIQUE NOT NULL,
+                digest TEXT NOT NULL,
+                state TEXT NOT NULL,
+                data TEXT NOT NULL,
+                created REAL NOT NULL,
+                updated REAL NOT NULL,
+                workspace_quarantined INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO tasks (id, request_id, digest, state, data, created, updated, workspace_quarantined) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (task_id, f"req-{task_id}", "digest", state, json.dumps(data), 1.0, 1.0, col_quarantined),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return db_path
 
 
 def _git(repo: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -107,6 +149,7 @@ class TestBatchCandidate(unittest.TestCase):
         _git(self.repo, "commit", "--allow-empty", "-m", msg)
         sha = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
         _git(self.repo, "checkout", "main")
+        _seed_hub_task(self.hub_data, task_id)
         return sha
 
     def test_candidate_passes_and_creates_checkout(self) -> None:
@@ -388,6 +431,7 @@ class TestBatchCandidate(unittest.TestCase):
         _git(self.repo, "mv", "README.md", "docs/README.md")
         _git(self.repo, "commit", "-m", "rename readme")
         _git(self.repo, "checkout", "main")
+        _seed_hub_task(self.hub_data, tid)
 
         checkout = self.root / "checkouts" / tid
         proc = _run_batch(
@@ -546,6 +590,112 @@ class TestBatchCandidate(unittest.TestCase):
         self.assertIn("FAIL unexpected:", proc.stdout)
         self.assertTrue(proc.stdout.splitlines()[-1].startswith("RESULT candidate "))
         self.assertTrue(proc.stdout.splitlines()[-1].endswith("cleanup=none"))
+
+    def test_candidate_hub_task_state_succeeded_passes(self) -> None:
+        tid = _task_id(19)
+        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        _seed_hub_task(self.hub_data, tid, state="succeeded", col_quarantined=0, json_quarantined=False)
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/app.py",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("OK   hub-task-state:", proc.stdout)
+
+    def test_candidate_hub_task_state_interrupted_fails(self) -> None:
+        tid = _task_id(20)
+        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        _seed_hub_task(self.hub_data, tid, state="interrupted")
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/app.py",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL hub-task-state:", proc.stdout)
+        self.assertIn("interrupted", proc.stdout)
+        self.assertFalse(checkout.exists())
+
+    def test_candidate_hub_task_state_quarantined_fails(self) -> None:
+        for idx, (col_q, json_q) in enumerate(((1, False), (0, True))):
+            tid = _task_id(21 + idx)
+            self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+            _seed_hub_task(
+                self.hub_data,
+                tid,
+                state="succeeded",
+                col_quarantined=col_q,
+                json_quarantined=json_q,
+            )
+            checkout = self.root / "checkouts" / tid
+            proc = _run_batch(
+                self.repo,
+                "candidate",
+                "--task", tid,
+                "--base", self.base,
+                "--allow", "src/app.py",
+                "--checkout", str(checkout),
+                "--hub-data", str(self.hub_data),
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("FAIL hub-task-state:", proc.stdout)
+            self.assertIn("workspace_quarantined=True", proc.stdout)
+            self.assertFalse(checkout.exists())
+
+    def test_candidate_hub_task_state_missing_task_fails(self) -> None:
+        tid = _task_id(23)
+        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        db_path = self.hub_data / "tasks.db"
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute("DELETE FROM tasks WHERE id = ?", (tid,))
+            conn.commit()
+        finally:
+            conn.close()
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/app.py",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL hub-task-state:", proc.stdout)
+        self.assertIn("not found", proc.stdout)
+        self.assertFalse(checkout.exists())
+
+    def test_candidate_hub_task_state_missing_db_fails(self) -> None:
+        tid = _task_id(24)
+        self._make_task_branch(tid, {"src/app.py": "VALUE = 2\n"})
+        (self.hub_data / "tasks.db").unlink()
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/app.py",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn("FAIL hub-task-state:", proc.stdout)
+        self.assertIn("not found", proc.stdout)
+        self.assertFalse(checkout.exists())
 
 
 class TestBatchLand(unittest.TestCase):
@@ -1155,6 +1305,7 @@ class TestBatchNonUtf8(unittest.TestCase):
         _git(self.repo, "commit", "-F", str(msg_file))
         cand = _git(self.repo, "rev-parse", "HEAD").stdout.strip()
         _git(self.repo, "checkout", "main")
+        _seed_hub_task(self.hub_data, tid)
 
         checkout = self.root / "checkouts" / tid
         cand_proc = _run_batch(
@@ -1222,6 +1373,7 @@ class TestBatchNonUtf8(unittest.TestCase):
         if fs_supports_raw_bytes:
             tid = _task_id(43)
             _git(self.repo, "branch", f"hub/{tid}", cand)
+            _seed_hub_task(self.hub_data, tid)
             checkout = self.root / "checkouts" / tid
             cand_proc = _run_batch(
                 self.repo,

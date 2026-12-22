@@ -15,6 +15,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -200,6 +201,59 @@ def _status_clean(worktree: Path) -> tuple[bool, str]:
     return True, "clean"
 
 
+def _check_hub_task_state(hub_data: Path, task_id: str) -> tuple[bool, str]:
+    tasks_db = hub_data / "tasks.db"
+    if not tasks_db.is_file():
+        return False, f"{tasks_db} not found"
+    try:
+        db_uri = f"{tasks_db.resolve().as_uri()}?mode=ro"
+    except OSError as exc:
+        return False, f"cannot resolve {tasks_db}: {exc}"
+
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(db_uri, uri=True)
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(tasks)")}
+        if not cols:
+            return False, f"tasks table not found in {tasks_db}"
+        if "state" not in cols or "data" not in cols:
+            return False, f"tasks table missing required columns in {tasks_db}"
+        has_quarantined_col = "workspace_quarantined" in cols
+        if has_quarantined_col:
+            row = conn.execute(
+                "SELECT state, data, workspace_quarantined FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT state, data FROM tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+    except (sqlite3.Error, OSError) as exc:
+        return False, f"cannot read {tasks_db}: {exc}"
+    finally:
+        if conn is not None:
+            conn.close()
+
+    if row is None:
+        return False, f"task {task_id} not found in {tasks_db}"
+
+    state = row[0]
+    raw_data = row[1]
+    col_quarantined = bool(row[2]) if has_quarantined_col else False
+    try:
+        parsed_data = json.loads(raw_data) if raw_data else {}
+    except (ValueError, TypeError) as exc:
+        return False, f"invalid task data JSON for {task_id}: {exc}"
+    if not isinstance(parsed_data, dict):
+        return False, f"invalid task data JSON for {task_id}: expected object"
+
+    quarantined = col_quarantined or bool(parsed_data.get("workspace_quarantined"))
+    if state == "succeeded" and not quarantined:
+        return True, f"state={state} workspace_quarantined={quarantined}"
+    return False, f"state={state!r} workspace_quarantined={quarantined}"
+
+
 def _print_check(ok: bool, name: str, detail: str = "") -> bool:
     tag = "OK  " if ok else "FAIL"
     suffix = f": {detail}" if detail else ""
@@ -359,7 +413,11 @@ def cmd_candidate(args: argparse.Namespace) -> int:
         else:
             all_ok &= _print_check(True, "hub-worktree-clean", f"{hub_wt} not present")
 
-        # 7. Checkout directory must not already exist
+        # 7. Hub task state must be succeeded and not quarantined
+        task_ok, task_detail = _check_hub_task_state(hub_data, args.task)
+        all_ok &= _print_check(task_ok, "hub-task-state", task_detail)
+
+        # 8. Checkout directory must not already exist
         if checkout_path.exists():
             all_ok &= _print_check(False, "checkout-absent", f"{checkout_path} already exists")
         else:
