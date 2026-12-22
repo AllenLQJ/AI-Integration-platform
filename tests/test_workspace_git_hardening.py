@@ -433,6 +433,21 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
         self.assertEqual(result['ref_integrity']['status'], 'attributed', result['ref_integrity'])
         self.assertIsNot(result.get('merge_blocked'), True)
 
+    def test_a_branch_named_after_a_continuation_is_not_its_working_branch(self):
+        store = Store(self.root / 'branches.db')
+        spec = dict(agent='fake', prompt='x', cwd=str(self.repo), mode='edit_worktree', timeout_seconds=10)
+        child = store.create('child', dict(spec, workspace_branch='hub/' + 'a' * 32))['id']
+        legacy = store.create('legacy', spec)['id']
+        for task_id in (child, legacy):
+            self.assertFalse(store.branch_active_since('hub/' + task_id, 0))  # queued: nobody writes yet
+            store.update(task_id, state='running')
+        later = time.time() + 60
+        self.assertTrue(store.branch_active_since('hub/' + 'a' * 32, later))
+        self.assertFalse(store.branch_active_since('hub/' + child, later))
+        self.assertTrue(store.branch_active_since('hub/' + legacy, later))
+        store.update(legacy, state='cancelled')
+        self.assertFalse(store.branch_active_since('hub/' + legacy, later))
+
     def test_moving_a_finished_tasks_branch_with_nobody_working_on_it_still_blocks(self):
         def trespass(service, parent, work, task):
             # A continuation that ended before this task started does not explain the move.

@@ -304,15 +304,15 @@ class Store:
         """Whether an edit task working on *branch* was running at some point after *since*.
 
         continue_task works on the branch of the task it continues, so the writer of hub/<id>
-        is not necessarily the task named in it.
+        is not necessarily the task named in it; the name only counts for old rows without a branch.
         """
         ended = tuple(TERMINAL)
         with self.connection() as db:
             return db.execute(
-                "SELECT 1 FROM tasks WHERE (json_extract(data, '$.workspace_branch') = ? OR 'hub/' || id = ?)"
+                "SELECT 1 FROM tasks WHERE COALESCE(NULLIF(json_extract(data, '$.workspace_branch'), ''), 'hub/' || id) = ?"
                 " AND json_extract(data, '$.mode') = 'edit_worktree' AND state != 'queued'"
                 f" AND (updated >= ? OR state NOT IN ({','.join('?' * len(ended))})) LIMIT 1",
-                (branch, branch, since, *ended)).fetchone() is not None
+                (branch, since, *ended)).fetchone() is not None
 
     def list_with_acceptance(self, states):
         """Tasks in states that carry acceptance criteria, filtered in SQL instead of decoding all rows."""
