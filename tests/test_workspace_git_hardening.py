@@ -1282,7 +1282,9 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
                 self.assertIn('--no-ext-diff', argv)
                 self.assertIn('--no-textconv', argv)
                 res = run_safe_git(self.repo, *args)
-                self.assertEqual(res.returncode, 0, res.stderr)
+                # Newer git refuses the deprecated `whatchanged`; that refusal runs no helper either.
+                if not (args[0] == 'whatchanged' and '--i-still-use-this' in res.stderr):
+                    self.assertEqual(res.returncode, 0, res.stderr)
                 self.assertFalse(tc_marker.exists())
                 self.assertFalse(ext_marker.exists())
 
