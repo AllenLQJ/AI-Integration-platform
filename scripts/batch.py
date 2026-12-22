@@ -95,7 +95,7 @@ _MERGE_COMMANDS = frozenset({
     "stash",
 })
 
-# Keep inherited GIT_CONFIG_COUNT (e.g. from event_intake.py) and user global/identity vars,
+# Keep inherited GIT_CONFIG_COUNT and user global/identity vars,
 # while stripping repo-redirecting and command-injecting GIT_* variables.
 _PRESERVED_GIT_ENV_EXACT = frozenset({
     "GIT_CONFIG_COUNT",

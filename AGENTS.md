@@ -37,9 +37,6 @@
 - 完整 CI 等价验证：`python scripts/check.py <SHA>`（在仓库外建 detached worktree 核对 SHA，依次执行 `scripts/sync_skills.py --check`、`ruff check`、`unittest` 全量、`node --test tests/frontend/*.mjs` 并检查检出干净）
 - Skill 同步：`python scripts/sync_skills.py`（修改 `skills/` 后必须运行；`python scripts/sync_skills.py --check` 仅校验）
 - 批次推进助手：`python scripts/batch.py`（提供 `candidate` 候选验收与 `land` CAS 快进 `stage` 分支，标准库实现）
-- 代码导航与影响面：`python scripts/codemap.py defs|refs|deps|impact|outline`（`impact --git <BASE>` 给出相关测试命令）
-- 只读度量与复盘：`scripts/route_metrics.py`（路由效果）、`scripts/retro.py`（批次复盘建议）、`scripts/inspect_repo.py`（工程巡检）
-- 默认关闭的工具：`scripts/overnight.py`（前台过夜队列）、`scripts/event_intake.py`（模拟外部事件闭环，见 `docs/event-intake.md` 已知限制）
 - 实测探针（不在 CI）：`scripts/probe_codex_sandbox.py --sandbox-only`、`scripts/probe_exec_guard.py --run`；可选 hook：`scripts/install_hooks.py`
 
 ## 4. 文档入口
@@ -48,7 +45,7 @@
 - `docs/architecture/`：核心架构索引（`docs/architecture/README.md`、`docs/architecture/task-state-machine.md`、`docs/architecture/controller-lease.md`、`docs/architecture/batch-flow.md`）
 - `docs/runtime-hardening.md`：运行时环境变量、SQLite 并发、插件白名单、进程/Git 加固
 - `docs/dashboard.md`：本机只读看板使用、Orca 自动打开与实时/任务链视图说明
-- `docs/container-isolation.md`、`docs/overnight.md`、`docs/event-intake.md`、`docs/retro.md`、`docs/quota.md`：容器隔离、过夜队列、事件接入、复盘与订阅额度预检
+- `docs/container-isolation.md`、`docs/quota.md`：容器隔离与订阅额度预检
 - `skills/plan-code-review-workflow/`：多模型协作流程（含 `skills/plan-code-review-workflow/SKILL.md`、`skills/plan-code-review-workflow/references/executors.md`、`skills/plan-code-review-workflow/references/batch-mode.md`）
 
 ## 5. 核心模块的审核要求
