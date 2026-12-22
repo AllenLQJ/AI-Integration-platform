@@ -1650,6 +1650,149 @@ def _run_batch_candidate(
         raise
 
 
+_KNOWN_DRAFT_TOP_LEVEL = frozenset({"pr_title.txt", "pr_body.md", "metadata.json", "patches"})
+
+
+def _normalize_output_dir(output_dir: Path) -> Path:
+    """Expand user and resolve parent symlinks while preserving the final component for symlink checks."""
+    raw = Path(os.path.abspath(output_dir.expanduser()))
+    if raw.is_symlink():
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"输出目录不能是符号链接: {output_dir}，请更换 --output-dir",
+        )
+    if not raw.name:
+        return raw
+    return raw.parent.resolve() / raw.name
+
+
+def _validate_output_dir(output_dir: Path, event_id: str) -> str:
+    """Check whether output_dir is safe to publish into ('missing', 'empty', or 'same_event')."""
+    if output_dir.is_symlink():
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"输出目录不能是符号链接: {output_dir}，请更换 --output-dir",
+        )
+    if not output_dir.exists():
+        return "missing"
+    if not output_dir.is_dir():
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"输出路径已存在且不是目录: {output_dir}，请更换 --output-dir",
+        )
+    try:
+        entries = list(output_dir.iterdir())
+    except OSError as exc:
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"无法检查输出目录 {output_dir}: {exc}，请更换 --output-dir",
+        ) from exc
+    if not entries:
+        return "empty"
+
+    for entry in entries:
+        if entry.is_symlink():
+            raise IntakeError(
+                "OUTPUT_DIR_NOT_EMPTY",
+                f"输出目录 {output_dir} 包含符号链接 {entry.name!r}，拒绝覆盖，请更换 --output-dir",
+            )
+        if entry.name not in _KNOWN_DRAFT_TOP_LEVEL:
+            raise IntakeError(
+                "OUTPUT_DIR_NOT_EMPTY",
+                f"输出目录 {output_dir} 包含非本工具产物 {entry.name!r}，拒绝覆盖，请更换 --output-dir",
+            )
+        if entry.name == "patches":
+            if not entry.is_dir():
+                raise IntakeError(
+                    "OUTPUT_DIR_NOT_EMPTY",
+                    f"输出目录 {output_dir} 中的 patches 不是目录，拒绝覆盖，请更换 --output-dir",
+                )
+            try:
+                patch_entries = list(entry.iterdir())
+            except OSError as exc:
+                raise IntakeError(
+                    "OUTPUT_DIR_NOT_EMPTY",
+                    f"无法检查输出目录 {entry}: {exc}，请更换 --output-dir",
+                ) from exc
+            for p_entry in patch_entries:
+                if p_entry.is_symlink() or not p_entry.is_file() or not p_entry.name.endswith(".patch"):
+                    raise IntakeError(
+                        "OUTPUT_DIR_NOT_EMPTY",
+                        f"输出目录 {output_dir} 的 patches/ 包含非本工具文件 {p_entry.name!r}，拒绝覆盖，请更换 --output-dir",
+                    )
+        elif not entry.is_file():
+            raise IntakeError(
+                "OUTPUT_DIR_NOT_EMPTY",
+                f"输出目录 {output_dir} 中的 {entry.name!r} 不是普通文件，拒绝覆盖，请更换 --output-dir",
+            )
+
+    meta_path = output_dir / "metadata.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"输出目录 {output_dir} 非空且缺少合法 metadata.json，无法确认为同一事件产物，请更换 --output-dir",
+        )
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"输出目录 {output_dir} 的 metadata.json 无法解析: {exc}，拒绝覆盖，请更换 --output-dir",
+        ) from exc
+    if not isinstance(meta, dict) or meta.get("event_id") != event_id:
+        existing_id = meta.get("event_id") if isinstance(meta, dict) else None
+        raise IntakeError(
+            "OUTPUT_DIR_NOT_EMPTY",
+            f"输出目录 {output_dir} 包含其他事件或未知产物 (event_id={existing_id!r}, 当前={event_id!r})，拒绝覆盖，请更换 --output-dir",
+        )
+    return "same_event"
+
+
+def _publish_draft_dir(staging_dir: Path, output_dir: Path, event_id: str) -> None:
+    """Publish staging_dir to output_dir on the same filesystem, preserving/restoring same-event output on failure."""
+    state = _validate_output_dir(output_dir, event_id)
+    if state == "missing":
+        try:
+            os.rename(staging_dir, output_dir)
+        except OSError as exc:
+            raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败: {exc}") from exc
+        return
+
+    if state == "empty":
+        try:
+            output_dir.rmdir()
+        except OSError as exc:
+            raise IntakeError(
+                "OUTPUT_DIR_NOT_EMPTY",
+                f"输出目录 {output_dir} 发布前不再为空或无法替换: {exc}，请更换 --output-dir",
+            ) from exc
+        try:
+            os.rename(staging_dir, output_dir)
+        except BaseException as exc:
+            try:
+                output_dir.mkdir(exist_ok=True)
+            except OSError:
+                pass
+            raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败: {exc}") from exc
+        return
+
+    backup_dir = output_dir.parent / f".draft-backup-{event_id}-{uuid.uuid4().hex[:8]}"
+    try:
+        os.rename(output_dir, backup_dir)
+    except OSError as exc:
+        raise IntakeError("DRAFT_GENERATION_FAILED", f"备份旧 Draft PR 目录失败: {exc}") from exc
+    try:
+        os.rename(staging_dir, output_dir)
+    except BaseException as exc:
+        if backup_dir.exists() and not output_dir.exists():
+            try:
+                os.rename(backup_dir, output_dir)
+            except OSError:
+                pass
+        raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败（已恢复旧目录）: {exc}") from exc
+    shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _generate_draft_pr_materials(
     *,
     event: dict[str, Any],
@@ -1685,105 +1828,169 @@ def _generate_draft_pr_materials(
             f"生成 Draft PR 前断言失败：补丁候选 {head_sha} 与审核绑定候选 {review_candidate_sha} 不一致",
         )
 
-    output_dir.mkdir(parents=True, exist_ok=True)
-    patches_dir = output_dir / "patches"
-    patches_dir.mkdir(parents=True, exist_ok=True)
+    final_output_dir = _normalize_output_dir(output_dir)
+    _validate_output_dir(final_output_dir, event["id"])
 
-    branch_name = f"fix/{event['id']}-{_slugify(event['title'])}"
-    pr_title = f"[{event['priority']}][{event['event_type']}] {event['title']}"
+    try:
+        final_output_dir.parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(
+            tempfile.mkdtemp(prefix=f".draft-staging-{event['id']}-", dir=final_output_dir.parent)
+        )
+    except OSError as exc:
+        raise IntakeError("DRAFT_GENERATION_FAILED", f"创建 Draft PR 临时目录失败: {exc}") from exc
 
-    log_proc = _run_git(["log", "--oneline", f"{base_sha}..{head_sha}"], cwd=repo_path)
-    stat_proc = _run_git(["diff", "--stat", f"{base_sha}..{head_sha}"], cwd=repo_path)
-    patch_proc = _run_git(
-        [
+    published = False
+    try:
+        staging_patches_dir = staging_dir / "patches"
+        staging_patches_dir.mkdir(parents=True, exist_ok=True)
+
+        def _run_draft_git(args: list[str], step: str) -> subprocess.CompletedProcess[str]:
+            try:
+                proc = _run_git(args, cwd=repo_path)
+            except IntakeError as exc:
+                raise IntakeError(
+                    "DRAFT_GENERATION_FAILED",
+                    f"生成 Draft PR 时 git {step} 调用失败: {exc.message}",
+                ) from exc
+            if proc.returncode != 0:
+                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                raise IntakeError(
+                    "DRAFT_GENERATION_FAILED",
+                    f"生成 Draft PR 时 git {step} 失败 (exit={proc.returncode}): {detail}",
+                )
+            return proc
+
+        rev_range = f"{base_sha}..{head_sha}"
+        count_proc = _run_draft_git(["rev-list", "--count", rev_range], "rev-list")
+        try:
+            expected_patch_count = int(count_proc.stdout.strip())
+        except ValueError as exc:
+            raise IntakeError(
+                "DRAFT_GENERATION_FAILED",
+                f"git rev-list --count 输出无法解析为整数: {count_proc.stdout.strip()!r}",
+            ) from exc
+        if expected_patch_count <= 0:
+            raise IntakeError(
+                "DRAFT_GENERATION_FAILED",
+                f"补丁范围 {base_sha[:12]}..{head_sha[:12]} 提交数为 {expected_patch_count}，必须大于 0",
+            )
+
+        log_proc = _run_draft_git(["log", "--oneline", rev_range], "log")
+        stat_proc = _run_draft_git(["diff", "--stat", rev_range], "diff")
+        _run_draft_git(
+            [
+                "format-patch",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--output-directory",
+                str(staging_patches_dir),
+                rev_range,
+            ],
             "format-patch",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--output-directory",
-            str(patches_dir),
-            f"{base_sha}..{head_sha}",
-        ],
-        cwd=repo_path,
-    )
-    patch_files = sorted(p.name for p in patches_dir.glob("*.patch"))
+        )
 
-    reasons_md = "\n".join(f"- {r}" for r in event["classification_reasons"])
-    refs_md = ", ".join(event["merged_refs"])
-    candidate_status = (
-        "跳过（未找到 scripts/batch.py）"
-        if not candidate_result.get("ran")
-        else ("通过" if candidate_result.get("ok") else f"未通过 (exit={candidate_result.get('returncode')})")
-    )
-    risks = [
-        f"优先级 {event['priority']} / 类型 {event['event_type']}，需人工复核后方可合并。",
-        f"允许修改路径范围：{', '.join(allowed_paths)}。",
-        "本工具仅生成本地 Draft PR 材料，未执行 git push 或外部 PR 创建。",
-    ]
-    if any("核心模块" in r for r in event["classification_reasons"]):
-        risks.insert(0, "涉及核心模块改动，合并前必须按 AGENTS.md 执行完整检查与跨家族终审。")
+        patch_names = sorted(
+            p.name for p in staging_patches_dir.glob("*.patch") if p.is_file() and not p.is_symlink()
+        )
+        if len(patch_names) <= 0 or len(patch_names) != expected_patch_count:
+            raise IntakeError(
+                "DRAFT_GENERATION_FAILED",
+                f"生成的补丁文件数量 ({len(patch_names)}) 与提交数 ({expected_patch_count}) 不符",
+            )
 
-    pr_body = (
-        f"# {pr_title}\n\n"
-        f"## 问题摘要\n"
-        f"- **Event ID**: `{event['id']}`\n"
-        f"- **来源**: `{event['source']}`（引用: `{refs_md}`，出现次数: {event['occurrence_count']}）\n"
-        f"- **类型 / 优先级**: `{event['event_type']}` / `{event['priority']}`\n"
-        f"- **分类依据**:\n{reasons_md}\n\n"
-        f"{event['body'] or '(无正文)'}\n\n"
-        f"## 改动\n"
-        f"- **建议分支名**: `{branch_name}`（Hub 任务分支: `hub/{dev_task_id}`）\n"
-        f"- **提交范围**: `{base_sha[:12]}..{head_sha[:12]}`\n\n"
-        f"```text\n{(log_proc.stdout or '(无提交记录)').strip()}\n```\n\n"
-        f"```text\n{(stat_proc.stdout or '(无文件变更统计)').strip()}\n```\n\n"
-        f"## 测试证据\n"
-        f"- **batch.py candidate 核对**: {candidate_status}\n"
-        f"- **开发任务 (`{dev_task_id}`) 摘要**:\n\n"
-        f"{dev_summary or '(无)'}\n\n"
-        f"## 审核结论\n"
-        f"- **审核执行器**: `{review_agent}`（任务 `{review_task_id}`）\n"
-        f"- **说明**: 审核执行器原文，需人工判断（任务 `succeeded` 仅表示执行完成，不代表审核通过）。\n\n"
-        f"{review_summary}\n\n"
-        f"## 风险\n"
-        + "\n".join(f"- {item}" for item in risks)
-        + "\n"
-    )
+        branch_name = f"fix/{event['id']}-{_slugify(event['title'])}"
+        pr_title = f"[{event['priority']}][{event['event_type']}] {event['title']}"
 
-    title_path = output_dir / "pr_title.txt"
-    body_path = output_dir / "pr_body.md"
-    meta_path = output_dir / "metadata.json"
+        reasons_md = "\n".join(f"- {r}" for r in event["classification_reasons"])
+        refs_md = ", ".join(event["merged_refs"])
+        candidate_status = (
+            "跳过（未找到 scripts/batch.py）"
+            if not candidate_result.get("ran")
+            else ("通过" if candidate_result.get("ok") else f"未通过 (exit={candidate_result.get('returncode')})")
+        )
+        risks = [
+            f"优先级 {event['priority']} / 类型 {event['event_type']}，需人工复核后方可合并。",
+            f"允许修改路径范围：{', '.join(allowed_paths)}。",
+            "本工具仅生成本地 Draft PR 材料，未执行 git push 或外部 PR 创建。",
+        ]
+        if any("核心模块" in r for r in event["classification_reasons"]):
+            risks.insert(0, "涉及核心模块改动，合并前必须按 AGENTS.md 执行完整检查与跨家族终审。")
 
-    title_path.write_text(pr_title + "\n", encoding="utf-8")
-    body_path.write_text(pr_body, encoding="utf-8")
-    metadata = {
-        "event_id": event["id"],
-        "source": event["source"],
-        "branch_name": branch_name,
-        "hub_branch": f"hub/{dev_task_id}",
-        "base_sha": base_sha,
-        "head_sha": head_sha,
-        "review_base_sha": review_base_sha,
-        "review_candidate_sha": review_candidate_sha,
-        "work_item_id": work_item_id,
-        "dev_task_id": dev_task_id,
-        "review_task_id": review_task_id,
-        "review_agent": review_agent,
-        "review_summary_note": "审核执行器原文，需人工判断",
-        "review_summary": review_summary,
-        "pr_title": pr_title,
-        "candidate_check": candidate_result,
-        "patch_files": patch_files,
-        "format_patch_ok": patch_proc.returncode == 0,
-        "generated_at": _now_iso(),
-    }
-    meta_path.write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    return {
-        "output_dir": str(output_dir),
-        "branch_name": branch_name,
-        "pr_title_file": str(title_path),
-        "pr_body_file": str(body_path),
-        "metadata_file": str(meta_path),
-        "patch_files": [str(patches_dir / name) for name in patch_files],
-    }
+        pr_body = (
+            f"# {pr_title}\n\n"
+            f"## 问题摘要\n"
+            f"- **Event ID**: `{event['id']}`\n"
+            f"- **来源**: `{event['source']}`（引用: `{refs_md}`，出现次数: {event['occurrence_count']}）\n"
+            f"- **类型 / 优先级**: `{event['event_type']}` / `{event['priority']}`\n"
+            f"- **分类依据**:\n{reasons_md}\n\n"
+            f"{event['body'] or '(无正文)'}\n\n"
+            f"## 改动\n"
+            f"- **建议分支名**: `{branch_name}`（Hub 任务分支: `hub/{dev_task_id}`）\n"
+            f"- **提交范围**: `{base_sha[:12]}..{head_sha[:12]}`\n\n"
+            f"```text\n{(log_proc.stdout or '(无提交记录)').strip()}\n```\n\n"
+            f"```text\n{(stat_proc.stdout or '(无文件变更统计)').strip()}\n```\n\n"
+            f"## 测试证据\n"
+            f"- **batch.py candidate 核对**: {candidate_status}\n"
+            f"- **开发任务 (`{dev_task_id}`) 摘要**:\n\n"
+            f"{dev_summary or '(无)'}\n\n"
+            f"## 审核结论\n"
+            f"- **审核执行器**: `{review_agent}`（任务 `{review_task_id}`）\n"
+            f"- **说明**: 审核执行器原文，需人工判断（任务 `succeeded` 仅表示执行完成，不代表审核通过）。\n\n"
+            f"{review_summary}\n\n"
+            f"## 风险\n"
+            + "\n".join(f"- {item}" for item in risks)
+            + "\n"
+        )
+
+        final_patches_dir = final_output_dir / "patches"
+        final_patch_paths = [str(final_patches_dir / name) for name in patch_names]
+
+        (staging_dir / "pr_title.txt").write_text(pr_title + "\n", encoding="utf-8")
+        (staging_dir / "pr_body.md").write_text(pr_body, encoding="utf-8")
+        metadata = {
+            "event_id": event["id"],
+            "source": event["source"],
+            "branch_name": branch_name,
+            "hub_branch": f"hub/{dev_task_id}",
+            "base_sha": base_sha,
+            "head_sha": head_sha,
+            "review_base_sha": review_base_sha,
+            "review_candidate_sha": review_candidate_sha,
+            "work_item_id": work_item_id,
+            "dev_task_id": dev_task_id,
+            "review_task_id": review_task_id,
+            "review_agent": review_agent,
+            "review_summary_note": "审核执行器原文，需人工判断",
+            "review_summary": review_summary,
+            "pr_title": pr_title,
+            "candidate_check": candidate_result,
+            "patch_files": final_patch_paths,
+            "format_patch_ok": True,
+            "generated_at": _now_iso(),
+        }
+        (staging_dir / "metadata.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        _publish_draft_dir(staging_dir, final_output_dir, event["id"])
+        published = True
+
+        return {
+            "output_dir": str(final_output_dir),
+            "branch_name": branch_name,
+            "pr_title_file": str(final_output_dir / "pr_title.txt"),
+            "pr_body_file": str(final_output_dir / "pr_body.md"),
+            "metadata_file": str(final_output_dir / "metadata.json"),
+            "patch_files": final_patch_paths,
+        }
+    except IntakeError:
+        raise
+    except OSError as exc:
+        raise IntakeError("DRAFT_GENERATION_FAILED", f"写入 Draft PR 材料失败: {exc}") from exc
+    finally:
+        if not published and staging_dir.exists():
+            shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _default_client_factory(hub_data_dir: Path) -> Any:
@@ -1969,10 +2176,11 @@ def run_event(
     chosen_hub_data = Path(
         hub_data_dir if hub_data_dir is not None else exec_cfg.get("hub_data_dir", "~/.agent-hub")
     ).expanduser()
+    raw_output_dir = output_dir if output_dir is not None else (store.state_dir / "drafts" / event_id)
     chosen_output_dir = (
-        output_dir.expanduser().resolve()
-        if output_dir is not None
-        else (store.state_dir / "drafts" / event_id)
+        Path(os.path.abspath(raw_output_dir.expanduser()))
+        if raw_output_dir.expanduser().is_symlink()
+        else _normalize_output_dir(raw_output_dir)
     )
 
     if base_ref is not None:
@@ -2089,6 +2297,19 @@ def run_event(
         }
 
     # Live Hub execution
+    # Pre-flight: validate output_dir before contacting Hub or claiming running ownership
+    try:
+        chosen_output_dir = _normalize_output_dir(raw_output_dir)
+        _validate_output_dir(chosen_output_dir, event_id)
+    except IntakeError as exc:
+        if exc.code == "OUTPUT_DIR_NOT_EMPTY":
+            store.record_audit(
+                "run_blocked_output_dir",
+                event_id=event_id,
+                details={"output_dir": str(raw_output_dir), "error": exc.message},
+            )
+        raise
+
     factory = client_factory or _default_client_factory
     waiter = wait_fn or _default_wait_fn
     client = factory(chosen_hub_data)
@@ -2662,23 +2883,31 @@ def run_event(
                 f"生成 Draft PR 前校验失败：补丁候选 {candidate_sha} 与审核绑定候选 {bound_review_candidate} 不一致，已标记为 needs_manual",
             )
 
-        draft = _generate_draft_pr_materials(
-            event=event,
-            repo_path=repo_path,
-            output_dir=chosen_output_dir,
-            base_sha=base_sha,
-            head_ref=candidate_sha,
-            review_base_sha=bound_review_base,
-            review_candidate_sha=bound_review_candidate,
-            work_item_id=work_item_id,
-            dev_task_id=dev_task_id,
-            dev_summary=dev_summary,
-            candidate_result=candidate_result,
-            review_agent=chosen_review_agent,
-            review_task_id=review_task_id,
-            review_summary=rev_summary,
-            allowed_paths=allowed_paths,
-        )
+        try:
+            draft = _generate_draft_pr_materials(
+                event=event,
+                repo_path=repo_path,
+                output_dir=chosen_output_dir,
+                base_sha=base_sha,
+                head_ref=candidate_sha,
+                review_base_sha=bound_review_base,
+                review_candidate_sha=bound_review_candidate,
+                work_item_id=work_item_id,
+                dev_task_id=dev_task_id,
+                dev_summary=dev_summary,
+                candidate_result=candidate_result,
+                review_agent=chosen_review_agent,
+                review_task_id=review_task_id,
+                review_summary=rev_summary,
+                allowed_paths=allowed_paths,
+            )
+        except IntakeError as exc:
+            store.record_audit(
+                "run_failed",
+                event_id=event_id,
+                details={"stage": "draft_pr", "error_code": exc.code, "error": exc.message},
+            )
+            raise
         status_finalized = True
         store.update_run_result(
             event_id,

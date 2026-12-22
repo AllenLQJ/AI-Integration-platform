@@ -2657,6 +2657,365 @@ class TestEventIntake(unittest.TestCase):
         finally:
             service.close()
 
+    def test_draft_pr_stale_patches_not_included_and_same_event_replaced(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Replace same event draft"},
+            self.config,
+            now_ts=7000.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        out_dir = self.tmp_dir / "draft-same-event"
+        (out_dir / "patches").mkdir(parents=True)
+        (out_dir / "pr_title.txt").write_text("OLD TITLE\n", encoding="utf-8")
+        (out_dir / "pr_body.md").write_text("OLD BODY\n", encoding="utf-8")
+        (out_dir / "metadata.json").write_text(json.dumps({"event_id": event_id}), encoding="utf-8")
+        (out_dir / "patches" / "9999-stale.patch").write_text("stale patch content\n", encoding="utf-8")
+
+        fake_client = _FakeHubClient(self.repo_path, "e1" * 16, "f1" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        result = ei.run_event(
+            self.store,
+            self.config,
+            event_id,
+            enable_flag=True,
+            dry_run=False,
+            output_dir=out_dir,
+            hub_data_dir=self.tmp_dir / "fake-hub",
+            client_factory=lambda _p: fake_client,
+            wait_fn=fake_wait,
+        )
+
+        self.assertEqual(self.store.get_event(event_id)["status"], "completed")
+        self.assertFalse((out_dir / "patches" / "9999-stale.patch").exists())
+        actual_patches = sorted(out_dir.joinpath("patches").glob("*.patch"))
+        self.assertEqual(len(actual_patches), 1)
+        expected_patch_paths = [str(p.resolve()) for p in actual_patches]
+
+        meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["event_id"], event_id)
+        self.assertEqual(meta["patch_files"], expected_patch_paths)
+        self.assertEqual(result["draft"]["patch_files"], expected_patch_paths)
+        self.assertNotIn("OLD TITLE", (out_dir / "pr_title.txt").read_text(encoding="utf-8"))
+        # No staging or backup leftovers
+        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+        self.assertEqual(leftovers, [])
+
+    def test_draft_pr_format_patch_failure_marks_failed_and_retry_succeeds(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Format patch failure retry"},
+            self.config,
+            now_ts=7100.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+        out_dir = self.tmp_dir / "draft-fp-fail"
+        fake_client = _FakeHubClient(self.repo_path, "e2" * 16, "f2" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_run_git = ei._run_git
+        failed_once = False
+
+        def flaky_run_git(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+            nonlocal failed_once
+            if args and args[0] == "format-patch" and not failed_once:
+                failed_once = True
+                return subprocess.CompletedProcess(args=["git", *args], returncode=128, stdout="", stderr="simulated format-patch error")
+            return real_run_git(args, cwd=cwd)
+
+        with mock.patch.object(ei, "_run_git", side_effect=flaky_run_git):
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        self.assertEqual(ctx.exception.code, "DRAFT_GENERATION_FAILED")
+        ev_failed = self.store.get_event(event_id)
+        self.assertEqual(ev_failed["status"], "failed")
+        self.assertEqual(ev_failed["last_error_code"], "DRAFT_GENERATION_FAILED")
+        self.assertFalse(out_dir.exists())
+        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+        self.assertEqual(leftovers, [])
+
+        # Retry succeeds with real git format-patch
+        with mock.patch.object(
+            ei,
+            "_run_batch_candidate",
+            return_value=(
+                {
+                    "ran": True,
+                    "ok": True,
+                    "returncode": 0,
+                    "candidate_sha": ev_failed["review_candidate_sha"],
+                    "checkout_dir": ev_failed["review_checkout_dir"],
+                    "stdout": "",
+                    "stderr": "",
+                },
+                Path(ev_failed["review_checkout_dir"]),
+                None,
+            ),
+        ):
+            result = ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=out_dir,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+
+        self.assertEqual(self.store.get_event(event_id)["status"], "completed")
+        self.assertEqual(len(result["draft"]["patch_files"]), 1)
+        patch_path = Path(result["draft"]["patch_files"][0])
+        self.assertTrue(patch_path.is_file())
+        self.assertEqual(patch_path.parent, (out_dir / "patches").resolve())
+        meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["patch_files"], result["draft"]["patch_files"])
+
+    def test_draft_pr_patch_count_mismatch_fails(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Patch count mismatch"},
+            self.config,
+            now_ts=7200.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+        out_dir = self.tmp_dir / "draft-count-mismatch"
+        fake_client = _FakeHubClient(self.repo_path, "e3" * 16, "f3" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_run_git = ei._run_git
+
+        def empty_format_patch(args: list[str], *, cwd: Path) -> subprocess.CompletedProcess[str]:
+            if args and args[0] == "format-patch":
+                # Exits 0 but produces 0 patch files while rev-list --count is 1
+                return subprocess.CompletedProcess(args=["git", *args], returncode=0, stdout="", stderr="")
+            return real_run_git(args, cwd=cwd)
+
+        with mock.patch.object(ei, "_run_git", side_effect=empty_format_patch):
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        self.assertEqual(ctx.exception.code, "DRAFT_GENERATION_FAILED")
+        ev_after = self.store.get_event(event_id)
+        self.assertEqual(ev_after["status"], "failed")
+        self.assertEqual(ev_after["last_error_code"], "DRAFT_GENERATION_FAILED")
+        self.assertFalse(out_dir.exists())
+        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+        self.assertEqual(leftovers, [])
+
+        # Zero-commit range (base_sha == head_sha) must also fail with DRAFT_GENERATION_FAILED
+        zero_out = self.tmp_dir / "draft-zero-commits"
+        with self.assertRaises(ei.IntakeError) as ctx_zero:
+            ei._generate_draft_pr_materials(
+                event=self.store.get_event(event_id),
+                repo_path=self.repo_path,
+                output_dir=zero_out,
+                base_sha=self.base_sha,
+                head_ref=self.base_sha,
+                review_base_sha=self.base_sha,
+                review_candidate_sha=self.base_sha,
+                work_item_id="wi-" + "a" * 16,
+                dev_task_id="e3" * 16,
+                dev_summary="done",
+                candidate_result={"ran": True, "ok": True, "returncode": 0},
+                review_agent="codex",
+                review_task_id="f3" * 16,
+                review_summary="ok",
+                allowed_paths=["src/"],
+            )
+        self.assertEqual(ctx_zero.exception.code, "DRAFT_GENERATION_FAILED")
+        self.assertFalse(zero_out.exists())
+
+    def test_draft_pr_output_dir_rejects_unrelated_files_other_event_and_symlink(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Output dir safety checks"},
+            self.config,
+            now_ts=7300.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        # 1. Directory with unrelated file -> rejected at preflight before any Hub dispatch, file untouched
+        unrelated_dir = self.tmp_dir / "draft-unrelated"
+        unrelated_dir.mkdir()
+        keep_file = unrelated_dir / "notes.txt"
+        keep_file.write_text("important user file\n", encoding="utf-8")
+
+        hub_called = False
+
+        def fail_factory(_p: Path) -> Any:
+            nonlocal hub_called
+            hub_called = True
+            raise AssertionError("Hub client must not be called when output_dir preflight fails")
+
+        with self.assertRaises(ei.IntakeError) as ctx1:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=unrelated_dir,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=fail_factory,
+            )
+        self.assertEqual(ctx1.exception.code, "OUTPUT_DIR_NOT_EMPTY")
+        self.assertFalse(hub_called)
+        self.assertEqual(keep_file.read_text(encoding="utf-8"), "important user file\n")
+
+        # 2. Directory belonging to a different event_id -> rejected, untouched
+        other_event_dir = self.tmp_dir / "draft-other-event"
+        (other_event_dir / "patches").mkdir(parents=True)
+        (other_event_dir / "metadata.json").write_text(json.dumps({"event_id": "evt-different"}), encoding="utf-8")
+        (other_event_dir / "pr_title.txt").write_text("OTHER\n", encoding="utf-8")
+        with self.assertRaises(ei.IntakeError) as ctx2:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=other_event_dir,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=fail_factory,
+            )
+        self.assertEqual(ctx2.exception.code, "OUTPUT_DIR_NOT_EMPTY")
+        self.assertEqual((other_event_dir / "pr_title.txt").read_text(encoding="utf-8"), "OTHER\n")
+
+        # 3. Symlink directory -> rejected
+        real_target = self.tmp_dir / "symlink-target"
+        real_target.mkdir()
+        symlink_dir = self.tmp_dir / "draft-symlink"
+        symlink_dir.symlink_to(real_target)
+        with self.assertRaises(ei.IntakeError) as ctx3:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=symlink_dir,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=fail_factory,
+            )
+        self.assertEqual(ctx3.exception.code, "OUTPUT_DIR_NOT_EMPTY")
+        self.assertTrue(symlink_dir.is_symlink())
+
+        # 4. Directory becomes non-empty with an unrelated file after preflight -> publish-time check rejects
+        late_dir = self.tmp_dir / "draft-late-unrelated"
+        late_dir.mkdir()
+        late_file = late_dir / "unexpected.txt"
+        fake_client = _FakeHubClient(self.repo_path, "e5" * 16, "f5" * 16)
+
+        def inject_file_on_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            if task_ids == ["f5" * 16]:
+                late_file.write_text("added during run\n", encoding="utf-8")
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        with self.assertRaises(ei.IntakeError) as ctx4:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=late_dir,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=inject_file_on_wait,
+            )
+        self.assertEqual(ctx4.exception.code, "OUTPUT_DIR_NOT_EMPTY")
+        self.assertEqual(self.store.get_event(event_id)["status"], "failed")
+        self.assertEqual(self.store.get_event(event_id)["last_error_code"], "OUTPUT_DIR_NOT_EMPTY")
+        self.assertEqual(late_file.read_text(encoding="utf-8"), "added during run\n")
+        leftovers = [p.name for p in late_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+        self.assertEqual(leftovers, [])
+
+    def test_draft_pr_publish_failure_restores_previous_dir(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Publish failure rollback"},
+            self.config,
+            now_ts=7400.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        out_dir = self.tmp_dir / "draft-rollback"
+        (out_dir / "patches").mkdir(parents=True)
+        (out_dir / "pr_title.txt").write_text("PREVIOUS TITLE\n", encoding="utf-8")
+        (out_dir / "pr_body.md").write_text("PREVIOUS BODY\n", encoding="utf-8")
+        (out_dir / "metadata.json").write_text(json.dumps({"event_id": event_id}), encoding="utf-8")
+        (out_dir / "patches" / "0001-prev.patch").write_text("previous patch\n", encoding="utf-8")
+
+        fake_client = _FakeHubClient(self.repo_path, "e4" * 16, "f4" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_rename = os.rename
+        rename_calls = 0
+
+        def fail_second_rename(src: Any, dst: Any) -> None:
+            nonlocal rename_calls
+            rename_calls += 1
+            if rename_calls == 2:
+                raise OSError("simulated publish rename failure")
+            real_rename(src, dst)
+
+        with mock.patch.object(ei.os, "rename", side_effect=fail_second_rename):
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        self.assertEqual(ctx.exception.code, "DRAFT_GENERATION_FAILED")
+        ev_after = self.store.get_event(event_id)
+        self.assertEqual(ev_after["status"], "failed")
+        self.assertEqual(ev_after["last_error_code"], "DRAFT_GENERATION_FAILED")
+        # Previous directory must be fully restored
+        self.assertEqual((out_dir / "pr_title.txt").read_text(encoding="utf-8"), "PREVIOUS TITLE\n")
+        self.assertEqual((out_dir / "patches" / "0001-prev.patch").read_text(encoding="utf-8"), "previous patch\n")
+        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+        self.assertEqual(leftovers, [])
+
 
 if __name__ == "__main__":
     unittest.main()

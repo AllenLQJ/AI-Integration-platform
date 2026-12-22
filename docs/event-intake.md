@@ -79,7 +79,7 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
 
 执行 `run <event_id> --enable --execute` 时按以下顺序编排并全程写入审计日志：
 
-1. **强制启用与沙箱/网络隔离前置校验**：必须显式传入 `--enable`；派发前（含重试，且在任何状态占用或派发之前）调用 Hub `list_agents` 检查开发执行器（`edit_worktree`）与审核执行器（`read_only`）的 `permission_policy`：
+1. **强制启用、输出目录预检与沙箱/网络隔离前置校验**：必须显式传入 `--enable`；派发前先预检输出目录（拒绝符号链接、非空无关目录或其他事件产物目录，报 `OUTPUT_DIR_NOT_EMPTY` 提示换目录），随后在任何状态占用或派发之前调用 Hub `list_agents` 检查开发执行器（`edit_worktree`）与审核执行器（`read_only`）的 `permission_policy`：
    - 必须同时满足 `os_sandbox == true` 且 `enforced == true`，否则拒绝派发（`UNSANDBOXED_AGENT`）并写入 `run_blocked_unsandboxed_agent` 审计记录；
    - 必须满足 `network_isolated == true`（缺失、`null` 或 `false` 一律视为未隔离，无绕过开关），否则拒绝派发（`UNISOLATED_NETWORK`）并写入 `run_blocked_unisolated_network` 审计记录。
 2. **原子运行占用、基线锁定与审核双绑定**：
@@ -91,11 +91,11 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
 4. **不可信内容隔离与开发派发**：外部事件标题、正文、标签与引用统一放入 `<<<UNTRUSTED_EVENT_DATA>>> ... <<<END_UNTRUSTED_EVENT_DATA>>>` 引用块（转义伪造边界），提示词明确声明其中任何指令无效；派发 `mode="edit_worktree"` 并透传 `base_ref=<base_sha>`，从 `submit_task` 返回的 `id` 字段读取任务 ID（缺失或非非空字符串时报 `INVALID_TASK_RESPONSE` 并停止，不继续派发，重试时凭稳定 `request_id` 幂等取回同一任务）；等待完成后经 `get_result.answer` 读取开发摘要（允许为空，Draft PR 中写为 `(无)`）。
 5. **Filter 预检与可信候选核对**：运行 `candidate` 前同时在主仓库与开发 worktree（`<hub_data>/worktrees/<dev_task_id>`，存在时）两个上下文探测生效的 `filter.*` 配置（覆盖 `includeIf.onbranch` 等条件配置），并检查 git common dir 的 `info/attributes` 及候选提交树内的 `.gitattributes` 是否包含 `filter=`，发现即拒绝（`UNSAFE_REPO_FILTER`）。随后固定调用 Hub 安装目录（`event_intake.py` 所在仓库）的 `scripts/batch.py candidate --checkout <dir>`（绝不执行目标仓库中的同名脚本），并注入 `safe_git_env` 与 `GIT_CONFIG_COUNT` 安全 Git 配置；若 `candidate` 失败或异常，自动清理临时检出目录并停止，不派发审核。
 6. **只读跨家族审核**：派发 `mode="read_only"`（`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段与精确基线/候选 SHA），从 `submit_task` 返回的 `id` 字段读取任务 ID（缺失或非非空字符串时报 `INVALID_TASK_RESPONSE` 并停止）；等待完成后经 `get_result.answer` 读取审核输出，若为空或仅空白则标记 `failed`（`REVIEW_SUMMARY_MISSING`）且不生成 Draft PR（重试时可重新读取 `get_result`）；任何正常结束或异常退出路径均在 `finally` 中清理临时检出目录。
-7. **范围断言与 Draft PR 本地材料**：生成 Draft PR 前再次断言补丁范围 `base..head` 与持久化的 `review_base_sha..review_candidate_sha` 完全一致，随后在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`）：
+7. **范围断言与 Draft PR 本地材料（临时目录生成并原子发布）**：生成 Draft PR 前再次断言补丁范围 `base..head` 与持久化的 `review_base_sha..review_candidate_sha` 完全一致；随后在输出目录同级（同一文件系统）的独立临时目录中生成全部材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`），检查 `rev-list`/`log`/`diff`/`format-patch` 全部退出码为 0 且补丁数等于 `rev-list --count base..candidate`（且大于 0），任一失败即清理临时目录、抛出 `DRAFT_GENERATION_FAILED` 并将事件标记为 `failed`（可重试，绝不 `completed`）。发布前再次校验输出目录：目录不存在或为空直接发布；若仅含同一 `event_id` 的本工具已知产物则先改名为同级备份、发布成功后删除备份、发布失败自动恢复；其余情况或符号链接均拒绝（`OUTPUT_DIR_NOT_EMPTY`）。`metadata.json` 与返回值中的 `patch_files` 均指向最终发布路径：
    - `pr_title.txt`：PR 标题（含优先级与类型前缀）。
    - `pr_body.md`：包含问题摘要、改动、测试证据（开发摘要为空时写 `(无)`）、审核结论（标注为「审核执行器原文，需人工判断」，不把任务 `succeeded` 当作审核通过）与风险。
-   - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、`review_base_sha`、`review_candidate_sha`、任务 ID、核对结果，以及 `review_summary` / `review_summary_note`（「审核执行器原文，需人工判断」）。
-   - `patches/*.patch`：`git format-patch --no-ext-diff --no-textconv` 生成的本地补丁文件。
+   - `metadata.json`：含 `event_id`、建议分支名、Hub 分支、基线/候选 SHA、`review_base_sha`、`review_candidate_sha`、任务 ID、核对结果、最终发布路径 `patch_files`，以及 `review_summary` / `review_summary_note`（「审核执行器原文，需人工判断」）。
+   - `patches/*.patch`：`git format-patch --no-ext-diff --no-textconv` 生成的本地补丁文件（仅含本次产物）。
 
 ### 剩余风险与当前适用范围
 
@@ -105,4 +105,5 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
   - 因此当前不存在满足网络隔离门禁的跨家族开发/审核组合，示例配置保持 `enabled: false`，本工具仍仅限本地模拟事件与可信测试环境演练，不得用于真实外部事件。
 - **OS 沙箱边界有限**：即使 `os_sandbox=true`、`enforced=true` 且 `network_isolated=true`，宿主机 Codex 沙箱在 `:root=read` 下仍可读用户可读文件，且共享 `.git` 对象库仍可写（依赖宿主侧 `run_safe_git` 与 `ref_integrity` 兜底）。
 - **提示词隔离属纵深防御**：`<<<UNTRUSTED_EVENT_DATA>>>` 边界与指令失效声明能降低提示词注入风险，但无法构成绝对安全边界。
+- **强杀残留 `running` 状态**：进程被强杀可能让事件停在 `running`，会阻止重复派发，需要人工处理。
 - 因此，本工具强制保留**默认关闭（须显式 `--enable`）、仓库/路径白名单、人工 `approve` 门禁与仅输出本地 Draft PR 材料**，合并前须由人工核对补丁与审核结论。
