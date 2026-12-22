@@ -17,7 +17,11 @@
 2. **派发**：先写意图 checkpoint（含完整请求参数），再 `submit_task(mode="edit_worktree", base_ref="stage/<batch>", request_id="<batch>:<item>:dev:<round>", ...)`。验收命令写进提示词，让执行器先自测。不传 Hub `acceptance`（批次不用服务自动返工），不预排后续任务。
 3. **推进**：紧接着后台运行 `deliver run <batch> <item> --task <task_id> --land --timeout <秒> --controller-id … --controller-epoch …`。它等任务结束，核对候选，在沙箱里验收，核心条目派跨家族审核并等结论（没额度会自己等），最后快进 stage。总控只读它输出的一页结论。
 4. **按退出码处理**：0 写结果 checkpoint，做下一项；1 返工；2 重跑同一条命令；3 看原因：越界或碰受保护路径停下问用户，冲突则从新 stage 头返工，审核结论无效就重看审核任务后再决定。
-5. **返工**：把核实成立的阻塞意见汇总一次。小的由总控直接改（见「总控自己写代码时」），大的 `submit_task(..., base_ref=<候选 SHA>, relation="rework", related_task_id=...)`，再对新任务跑第 3 步。清单的 `base` 不变。次数用完仍不过，按预授权撤下。
+5. **返工**：把核实成立的阻塞意见汇总一次。小的由总控直接改（见「总控自己写代码时」），大的交回执行器：
+   - **默认续用原会话**：`continue_task(task_id=<上一次任务>, prompt=<意见>, request_id="<batch>:<item>:dev:<round>", ...)`。它接着原来的上下文，在原任务分支上提交，不用重读代码。
+   - **以下情况才新开会话**：换执行器；原会话方向错了；原会话已失效（`SESSION_UNAVAILABLE` 等）；与 stage 冲突，要从新 stage 头重做。用 `submit_task(..., base_ref=<候选 SHA 或新 stage 头>, relation="rework", related_task_id=...)`。
+
+   然后对新任务 ID 跑第 3 步，清单不用改。次数用完仍不过，按预授权撤下。
 
 审核意见由总控判断：`deliver` 不做自动返工。认为 FAIL 不成立时，把理由写进 checkpoint，改清单的 `review_focus` 说明后 `init --replace` 重审，不手工合入。
 

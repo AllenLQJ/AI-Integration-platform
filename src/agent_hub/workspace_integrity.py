@@ -217,7 +217,8 @@ class WorkspaceIntegrityMixin:
 
         Only changes that cannot lose commits are attributed: an added branch, a
         deleted branch whose tip is still on another branch, a fast-forward of
-        another active Hub task's branch, and a fast-forward of a branch in the
+        a Hub branch some other task was working on meanwhile (its own, or one it
+        continues), and a fast-forward of a branch in the
         controller namespaces (``controller_ref_prefixes``, e.g. review/ and
         stage/). Any other move (rewind, jump to an unrelated commit), and any
         git error, stays unexplained so it still blocks the merge.
@@ -233,15 +234,14 @@ class WorkspaceIntegrityMixin:
                 if not re.fullmatch(r'[0-9a-f]{32}', other_id) or other_id == task['id']:
                     return None
                 try:
-                    other = self.store.get(other_id)
+                    self.store.get(other_id)
                 except HubError:
                     return None
                 if change == 'added':
                     return 'hub_task_lifecycle'
                 if change == 'deleted' and commit_reachable_from_branches(cwd, item.get('before')):
                     return 'hub_task_lifecycle'
-                if (change == 'moved' and other.get('mode') == 'edit_worktree'
-                        and other.get('updated', 0) >= task.get('created', 0)
+                if (change == 'moved' and self.store.branch_active_since(name, task.get('created', 0))
                         and is_fast_forward(cwd, item.get('before'), item.get('after'))):
                     return 'hub_task_commits'
                 return None

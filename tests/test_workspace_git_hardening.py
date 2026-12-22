@@ -2,6 +2,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -356,6 +357,99 @@ class WorkspaceGitHardeningTests(unittest.TestCase):
                          [('refs/heads/review/merged', 'controller_namespace')])
         self.assertTrue(result.get('merge_blocked'))
         self.assertTrue(task.get('workspace_quarantined'))
+
+    def _parent_then_observer(self, request_id, during_observer, before_observer=lambda service, parent: None):
+        """A finished parent task, then an unrelated task during which *during_observer* runs."""
+        work = {}
+
+        def run(task):
+            work.get(task['prompt'], lambda task: None)(task)
+
+        service = Service(self.root / 'data', {'fake': _CallbackAdapter(run)})
+        self.addCleanup(service.close)
+        submit = dict(agent='fake', cwd=str(self.repo), mode='edit_worktree')
+        work['parent'] = lambda task: self._commit(task, 'parent')
+        parent = service.call('submit_task', with_work_item(service, dict(
+            submit, request_id=request_id + '-parent', prompt='parent')))
+        parent = _wait_terminal(service, parent['id'])
+        self.assertEqual(parent['workspace_branch'], 'hub/' + parent['id'])
+        work.update(before_observer(service, parent) or {})
+        work['observer'] = lambda task: during_observer(service, parent, work, task)
+        observer = service.call('submit_task', with_work_item(service, dict(
+            submit, request_id=request_id, prompt='observer')))
+        observer = _wait_terminal(service, observer['id'])
+        return parent, observer, service.call('get_result', {'task_id': observer['id']}), service
+
+    @staticmethod
+    def _commit(task, text):
+        target = Path(task['workspace'])
+        (target / (text + '.txt')).write_text(text, encoding='utf-8')
+        git(target, 'add', '-A')
+        git(target, 'commit', '-qm', text)
+
+    def test_continued_task_committing_on_its_parents_branch_does_not_block_others(self):
+        def rework(service, parent, work, _task):
+            work['rework'] = lambda task: self._commit(task, 'rework')
+            child = service.call('continue_task', dict(request_id='rework', task_id=parent['id'], prompt='rework'))
+            child = _wait_terminal(service, child['id'])
+            self.assertEqual((child['state'], child['workspace_branch']), ('succeeded', parent['workspace_branch']))
+            self.assertIsNot(service.call('get_result', {'task_id': child['id']}).get('merge_blocked'), True)
+
+        parent, observer, result, _ = self._parent_then_observer('req-observer', rework)
+        self.assertEqual([(i['ref'], i['attributed_to']) for i in result['ref_integrity']['attributed']],
+                         [('refs/heads/' + parent['workspace_branch'], 'hub_task_commits')])
+        self.assertIsNot(result.get('merge_blocked'), True)
+        self.assertFalse(observer.get('workspace_quarantined'))
+
+    def test_continued_task_that_started_earlier_and_is_still_running_does_not_block_others(self):
+        started, go, committed, stop = (threading.Event() for _ in range(4))
+        children = []
+
+        def start_rework(service, parent):
+            def rework(task):
+                started.set()
+                go.wait(20)
+                self._commit(task, 'rework')
+                committed.set()
+                stop.wait(20)
+
+            service.adapters['fake'].callback = lambda task, previous=service.adapters['fake'].callback: (
+                rework(task) if task['prompt'] == 'rework' else previous(task))
+            children.append(service.call('continue_task', dict(
+                request_id='rework', task_id=parent['id'], prompt='rework'))['id'])
+            self.assertTrue(started.wait(20))
+
+        def observe(_service, _parent, _work, _task):
+            go.set()
+            self.assertTrue(committed.wait(20))
+
+        try:
+            _, _, result, service = self._parent_then_observer('req-observer', observe, start_rework)
+            self.assertEqual(service.store.get(children[0])['state'], 'running')
+        finally:
+            go.set()
+            stop.set()
+        _wait_terminal(service, children[0])
+        self.assertEqual(result['ref_integrity']['status'], 'attributed', result['ref_integrity'])
+        self.assertIsNot(result.get('merge_blocked'), True)
+
+    def test_moving_a_finished_tasks_branch_with_nobody_working_on_it_still_blocks(self):
+        def trespass(service, parent, work, task):
+            # A continuation that ended before this task started does not explain the move.
+            self._commit(task, 'own')
+            target = Path(task['workspace'])
+            merged = git(target, 'commit-tree', 'HEAD^{tree}', '-p', parent['workspace_branch'], '-m', 'x').decode().strip()
+            git(target, 'update-ref', 'refs/heads/' + parent['workspace_branch'], merged)
+
+        def finished_rework(service, parent):
+            child = service.call('continue_task', dict(request_id='rework', task_id=parent['id'], prompt='rework'))
+            _wait_terminal(service, child['id'])
+
+        parent, observer, result, _ = self._parent_then_observer('req-trespass', trespass, finished_rework)
+        self.assertEqual([i['ref'] for i in result['ref_integrity']['changed']],
+                         ['refs/heads/' + parent['workspace_branch']])
+        self.assertTrue(result.get('merge_blocked'))
+        self.assertTrue(observer.get('workspace_quarantined'))
 
     def _controller_move(self, branch, request_id, choose_target):
         """Create `branch` at main, then during the task move it to choose_target(workspace, before)."""

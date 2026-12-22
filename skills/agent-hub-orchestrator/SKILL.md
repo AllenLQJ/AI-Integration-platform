@@ -39,8 +39,8 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 - **Review**: `submit_task` with `mode="read_only"`, `relation="review"`, `related_task_id=<target_task_id>` and `cwd` set to a detached checkout of the SHA. Omit `related_task_id` when the commit has no Hub task, such as code the controller wrote. `related_task_id` does not mount the implementation worktree, so put the materials in the prompt.
 
 ### 6. Follow up
-- **Rework, same executor and session**: `continue_task`. It commits on the parent's `hub/<parent>` branch.
-- **Rework, new session**: `submit_task` with `relation="rework"`, `related_task_id` and `base_ref=<candidate SHA>`.
+- **Rework, same executor**: `continue_task` by default; it keeps the session and commits on the branch of the task it continues.
+- **Rework, new session** (other executor, wrong direction, session gone, conflict with the target branch): `submit_task` with `relation="rework"`, `related_task_id` and `base_ref=<candidate SHA>`.
 - **Change executor**: `switch_executor` on a terminal task (`cancel_task` first and wait for `cancelled`). The child gets a handoff summary, so the prompt only needs the new instruction. Never pass one agent's `session_id` to another.
 - **Configured acceptance checks**: `verify_task`; read the evidence before presenting the result.
 - **Unknown state**: on `REMOTE_STATE_UNKNOWN`, call `reconcile_task` before any retry.
@@ -55,5 +55,5 @@ Read `ref_integrity.status` and `merge_blocked` from `get_result` before landing
 ## Gotchas
 - `get_task` is for snapshots; do not loop on it.
 - After `cancel_task`, confirm `cancelled` before starting a replacement in the same directory.
-- Concurrent branch moves and `continue_task` on a parent branch can raise a false `merge_blocked`.
+- The controller moving `main` or rewriting other branches while a task runs raises a false `merge_blocked` on it. Commits by other Hub tasks, including `continue_task`, do not.
 - Worktrees under `~/.agent-hub/worktrees` are full checkouts and take disk space; clean up as you go.
