@@ -7,6 +7,7 @@ from ..models import HubError
 class Claude(CLI):
     capabilities = ['text_only', 'read_only', 'edit_worktree', 'continue']
     quota_pool = 'claude'
+    quota_provider = 'claude'
 
     def permission_policy(self, mode):
         return {'enforced_by': 'claude_code_tools', 'enforced': True,

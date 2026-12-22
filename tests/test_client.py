@@ -108,6 +108,25 @@ class ClientErrorTests(unittest.TestCase):
 
         self._with_fake_server(responder, check)
 
+    def test_dispatch_tools_use_60s_http_timeout(self):
+        seen = {}
+        with tempfile.TemporaryDirectory() as td:
+            client = Client(td)
+            client.ensure = lambda timeout=None: None
+
+            def fake_request(path, body=None, timeout=15):
+                seen[body['tool']] = timeout
+                return {'result': {'ok': True}}
+
+            client.request = fake_request
+            for tool in ('submit_task', 'continue_task', 'switch_executor', 'reconcile_task', 'get_task'):
+                client.call(tool, {})
+        self.assertEqual(seen['submit_task'], 60)
+        self.assertEqual(seen['continue_task'], 60)
+        self.assertEqual(seen['switch_executor'], 60)
+        self.assertEqual(seen['reconcile_task'], 45)
+        self.assertEqual(seen['get_task'], 15)
+
 
 if __name__ == '__main__':
     unittest.main()

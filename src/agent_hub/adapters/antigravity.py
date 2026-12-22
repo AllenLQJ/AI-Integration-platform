@@ -118,6 +118,7 @@ class Antigravity(CLI):
 
     remote_cancel = False
     cancel_scope = 'remote_session'
+    quota_provider = 'antigravity'
     # read_only runs in a disposable worktree/copy and never writes the original directory.
     readonly_workspace_copy = True
     # Codex exposes read_only + edit_worktree (+ continue). Keep delegate for

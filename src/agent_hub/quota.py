@@ -11,6 +11,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -47,14 +48,19 @@ _ANTIGRAVITY_GROUPS = {
 }
 
 STALE_SECONDS = 1800
+CANDIDATE_STALE_SECONDS = 6 * 3600
 FAIL_CACHE_SECONDS = 60
+QUOTA_FLOW_MAX_SECONDS = 55.0
 MAX_ORCA_STDOUT_BYTES = 2 * 1024 * 1024
+
+LOGGER = logging.getLogger(__name__)
 
 DEFAULT_QUOTA_OPTIONS = {
     'enabled': False,
     'warn_percent': 80,
     'block_percent': 95,
-    'cache_seconds': 300,
+    'cache_seconds': 120,
+    'near_limit_cache_seconds': 15,
     'timeout_seconds': 10,
     'orca_cli': None,
     'auto_switch': False,
@@ -86,6 +92,15 @@ def adapter_quota_pool(adapter) -> str | None:
     if pool in QUOTA_POOLS:
         return pool
     return None
+
+
+def adapter_quota_provider(adapter) -> str | None:
+    if adapter is None:
+        return None
+    provider = getattr(adapter, 'quota_provider', None)
+    if isinstance(provider, str) and provider:
+        return provider
+    return pool_provider(adapter_quota_pool(adapter))
 
 
 def is_quota_error_text(text: str | None) -> bool:
@@ -147,6 +162,7 @@ class SwitchPlan:
     from_account_id: str | None = field(repr=False)
     from_label: str
     to_label: str
+    protected_other_pools: tuple[str, ...] = ()
 
 
 class QuotaSource:
@@ -285,8 +301,21 @@ class OrcaQuotaSource(QuotaSource):
         self.orca_cli = orca_cli
         self.timeout_seconds = timeout_seconds
         self.clock = clock
+        self._call_deadline = threading.local()
+
+    def _effective_timeout(self) -> float | None:
+        dl = getattr(self._call_deadline, 'value', None)
+        if dl is None:
+            return self.timeout_seconds
+        remaining = dl - time.monotonic()
+        if remaining <= 0:
+            return None
+        return min(self.timeout_seconds, remaining)
 
     def _run_orca(self, args: list[str]) -> tuple[dict | None, str | None]:
+        timeout = self._effective_timeout()
+        if timeout is None:
+            return None, 'timeout'
         cli = resolve_orca_cli(self.orca_cli)
         if not cli:
             return None, 'source_unavailable'
@@ -302,7 +331,7 @@ class OrcaQuotaSource(QuotaSource):
         try:
             if isinstance(process, subprocess.Popen):
                 try:
-                    stdout_bytes, _ = process.communicate(timeout=self.timeout_seconds)
+                    stdout_bytes, _ = process.communicate(timeout=timeout)
                     rc = process.returncode
                 except subprocess.TimeoutExpired:
                     timed_out = True
@@ -334,7 +363,7 @@ class OrcaQuotaSource(QuotaSource):
                 out_t.start()
                 err_t.start()
                 try:
-                    rc = process.wait(self.timeout_seconds)
+                    rc = process.wait(timeout)
                 except subprocess.TimeoutExpired:
                     timed_out = True
                     try:
@@ -406,6 +435,7 @@ class QuotaManager:
         self.warn_percent = cfg['warn_percent']
         self.block_percent = cfg['block_percent']
         self.cache_seconds = cfg['cache_seconds']
+        self.near_limit_cache_seconds = min(cfg['near_limit_cache_seconds'], self.cache_seconds)
         self.fail_cache_seconds = min(FAIL_CACHE_SECONDS, cfg['cache_seconds'])
         self.timeout_seconds = cfg['timeout_seconds']
         self.auto_switch = bool(cfg['auto_switch'])
@@ -413,10 +443,18 @@ class QuotaManager:
         self.switch_cooldown_seconds = cfg['switch_cooldown_seconds']
 
         self._cond = threading.Condition()
-        self._snapshot: Snapshot | None = None
-        self._cache_expires_at: float = 0.0
+        self._good_snapshot: Snapshot | None = None
+        self._good_fetched_at: float = 0.0
+        self._good_expires_at: float = 0.0
+        self._good_epoch: int = -1
+        self._last_fail_snap: Snapshot | None = None
+        self._fail_backoff_until: float = 0.0
         self._inflight: bool = False
+        self._inflight_epoch: int = -1
         self._generation: int = 0
+        self._epoch: int = 0
+        self._last_completed_epoch: int = -1
+        self._last_completed_snap: Snapshot | None = None
         self._invalidated_pools: set[str] = set()
         self._closed: bool = False
         self._last_switch_at: float | None = None
@@ -428,58 +466,130 @@ class QuotaManager:
 
     def invalidate(self, pool: str | None = None) -> None:
         with self._cond:
+            self._epoch += 1
+            self._fail_backoff_until = 0.0
             if pool is None:
-                self._snapshot = None
-                self._cache_expires_at = 0.0
+                self._good_snapshot = None
+                self._good_fetched_at = 0.0
+                self._good_expires_at = 0.0
+                self._good_epoch = -1
+                self._last_fail_snap = None
                 self._invalidated_pools.clear()
             elif pool in QUOTA_POOLS:
                 self._invalidated_pools.add(pool)
+            self._cond.notify_all()
 
-    def _is_cache_valid_locked(self, now: float, pool: str | None = None) -> bool:
-        if self._snapshot is None:
-            return False
-        if now >= self._cache_expires_at:
+    def _is_good_valid_locked(self, now: float, pool: str | None = None) -> bool:
+        if self._good_snapshot is None or now >= self._good_expires_at:
             return False
         if pool is not None and pool in self._invalidated_pools:
             return False
         return True
 
-    @staticmethod
-    def _has_expired_window(snapshot: Snapshot | None, pool: str, now: float) -> bool:
-        if snapshot is None or snapshot.reason is not None:
+    def _needs_early_refresh_locked(self, pool: str | None, now: float) -> bool:
+        if pool is None or self._good_snapshot is None:
             return False
-        reading = snapshot.pools.get(pool)
-        if reading is None or reading.malformed or reading.status != 'ok':
-            return False
-        return any((w.resets_at_ms / 1000.0) <= now for w in reading.windows)
+        age = now - self._good_fetched_at
+        reading = self._good_snapshot.pools.get(pool)
+        if reading is not None and not reading.malformed and reading.status == 'ok':
+            for w in reading.windows:
+                resets_s = w.resets_at_ms / 1000.0
+                if resets_s <= now:
+                    if self._good_fetched_at < resets_s:
+                        return True
+                    if age >= self.near_limit_cache_seconds:
+                        return True
+        status = self._evaluate_snapshot(self._good_snapshot, pool, now)
+        if status['state'] in {'tight', 'exhausted'} and age >= self.near_limit_cache_seconds:
+            return True
+        return False
 
-    def _refresh(self, *, force: bool = False, pool: str | None = None) -> tuple[Snapshot | None, str | None]:
-        """Single-flight refresh. Never raises; total wait bounded by timeout_seconds."""
-        deadline = time.monotonic() + self.timeout_seconds
+    def _fallback_or_fail_locked(self, now: float, pool: str | None, fail_snap: Snapshot | None) -> Snapshot | None:
+        if self._is_good_valid_locked(now, pool):
+            return self._good_snapshot
+        return fail_snap
+
+    def _call_source_read(self, deadline: float | None) -> Snapshot:
+        local = getattr(self.source, '_call_deadline', None)
+        if local is not None:
+            prev = getattr(local, 'value', None)
+            local.value = deadline
+            try:
+                return self.source.read()
+            finally:
+                local.value = prev
+        return self.source.read()
+
+    def _call_source_select(self, account_id: str, deadline: float | None) -> tuple[bool, str | None]:
+        local = getattr(self.source, '_call_deadline', None)
+        if local is not None:
+            prev = getattr(local, 'value', None)
+            local.value = deadline
+            try:
+                return self.source.select_account(account_id)
+            finally:
+                local.value = prev
+        return self.source.select_account(account_id)
+
+    def _refresh(self, *, force: bool = False, pool: str | None = None,
+                 deadline: float | None = None) -> tuple[Snapshot | None, str | None]:
+        """Single-flight refresh with epoch fencing. Never raises; total wait bounded."""
+        max_wait = time.monotonic() + self.timeout_seconds
+        effective_deadline = max_wait if deadline is None else min(max_wait, deadline)
         with self._cond:
-            now = self.clock()
-            if not force and self._is_cache_valid_locked(now, pool):
-                if pool is None or not self._has_expired_window(self._snapshot, pool, now):
-                    return self._snapshot, None
-            if self._inflight:
-                start_gen = self._generation
-                while self._inflight and self._generation == start_gen and not self._closed:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        return None, 'timeout'
-                    self._cond.wait(timeout=remaining)
+            target_epoch = self._epoch
+            while True:
                 if self._closed:
                     return None, 'source_unavailable'
-                if self._generation == start_gen:
+                now = self.clock()
+                if not force:
+                    if self._is_good_valid_locked(now, pool) and self._good_epoch >= target_epoch:
+                        if now < self._fail_backoff_until:
+                            return self._good_snapshot, None
+                        if not self._needs_early_refresh_locked(pool, now):
+                            return self._good_snapshot, None
+                    elif now < self._fail_backoff_until and self._last_fail_snap is not None:
+                        return self._fallback_or_fail_locked(now, pool, self._last_fail_snap), None
+                if self._inflight:
+                    start_gen = self._generation
+                    inflight_epoch = self._inflight_epoch
+                    while self._inflight and self._generation == start_gen and not self._closed:
+                        remaining = effective_deadline - time.monotonic()
+                        if remaining <= 0:
+                            if not force and self._is_good_valid_locked(self.clock(), pool) and self._good_epoch >= target_epoch:
+                                return self._good_snapshot, None
+                            return None, 'timeout'
+                        self._cond.wait(timeout=remaining)
+                    if self._closed:
+                        return None, 'source_unavailable'
+                    if self._inflight:
+                        if not force and self._is_good_valid_locked(self.clock(), pool) and self._good_epoch >= target_epoch:
+                            return self._good_snapshot, None
+                        return None, 'timeout'
+                    if (inflight_epoch >= target_epoch
+                            and self._last_completed_epoch == inflight_epoch
+                            and self._epoch == inflight_epoch):
+                        completed_snap = self._last_completed_snap
+                        if completed_snap is not None and completed_snap.reason is None:
+                            return completed_snap, None
+                        if not force:
+                            return self._fallback_or_fail_locked(self.clock(), pool, completed_snap), None
+                        return completed_snap, None
+                    # The in-flight read started before our target epoch or was superseded; loop to re-check/start fresh.
+                    target_epoch = max(target_epoch, self._epoch)
+                    continue
+                if effective_deadline - time.monotonic() <= 0:
+                    if not force and self._is_good_valid_locked(self.clock(), pool) and self._good_epoch >= target_epoch:
+                        return self._good_snapshot, None
                     return None, 'timeout'
-                return self._snapshot, None
-            if self._closed:
-                return None, 'source_unavailable'
-            self._inflight = True
+                read_epoch = self._epoch
+                self._inflight = True
+                self._inflight_epoch = read_epoch
+                break
 
         # Execute external read outside the condition lock.
         try:
-            snap = self.source.read()
+            snap = self._call_source_read(effective_deadline)
             if not isinstance(snap, Snapshot):
                 snap = Snapshot(checked_at=self.clock(), reason='bad_data')
         except Exception:
@@ -487,20 +597,38 @@ class QuotaManager:
 
         with self._cond:
             now = self.clock()
-            ttl = self.cache_seconds if snap.reason is None else self.fail_cache_seconds
-            self._snapshot = snap
-            self._cache_expires_at = now + ttl
-            self._invalidated_pools.clear()
-            self._generation += 1
             self._inflight = False
+            self._inflight_epoch = -1
+            self._generation += 1
+            if self._epoch == read_epoch:
+                self._last_completed_epoch = read_epoch
+                self._last_completed_snap = snap
+                if snap.reason is None:
+                    self._good_snapshot = snap
+                    self._good_fetched_at = now
+                    self._good_expires_at = now + self.cache_seconds
+                    self._good_epoch = read_epoch
+                    self._last_fail_snap = None
+                    self._fail_backoff_until = 0.0
+                    self._invalidated_pools.clear()
+                    result_snap = snap
+                else:
+                    self._last_fail_snap = snap
+                    self._fail_backoff_until = now + self.fail_cache_seconds
+                    result_snap = snap if force else self._fallback_or_fail_locked(now, pool, snap)
+            else:
+                # Epoch changed while read was in flight: do not cache or clear invalidation.
+                self._last_completed_epoch = -1
+                self._last_completed_snap = None
+                result_snap = snap
             self._cond.notify_all()
-            return snap, None
+            return result_snap, None
 
-    def refresh_for_pool(self, pool: str) -> dict:
-        """Refresh cache if needed (expired, invalidated, or expired resetsAt window), then evaluate."""
+    def refresh_for_pool(self, pool: str, *, deadline: float | None = None) -> dict:
+        """Refresh cache if needed (expired, invalidated, near-limit, or expired resetsAt), then evaluate."""
         if pool not in QUOTA_POOLS:
             return self._unknown_result(pool, 'bad_data', self.clock())
-        snap, wait_reason = self._refresh(force=False, pool=pool)
+        snap, wait_reason = self._refresh(force=False, pool=pool, deadline=deadline)
         now = self.clock()
         if wait_reason is not None:
             return self._unknown_result(pool, wait_reason, now)
@@ -512,7 +640,9 @@ class QuotaManager:
             if self._closed or self._inflight:
                 return False
             now = self.clock()
-            if self._snapshot is not None and now < self._cache_expires_at and not self._invalidated_pools:
+            if self._is_good_valid_locked(now) and not self._invalidated_pools:
+                return False
+            if now < self._fail_backoff_until:
                 return False
 
         def worker():
@@ -530,11 +660,14 @@ class QuotaManager:
         if pool not in QUOTA_POOLS:
             return self._unknown_result(pool, 'bad_data', now)
         with self._cond:
-            snap = self._snapshot
-            if snap is None:
+            if self._is_good_valid_locked(now, pool):
+                snap = self._good_snapshot
+            elif self._last_fail_snap is not None and now < self._fail_backoff_until:
+                snap = self._last_fail_snap
+            elif self._good_snapshot is not None:
+                return self._unknown_result(pool, 'stale', self._good_snapshot.checked_at)
+            else:
                 return self._unknown_result(pool, 'source_unavailable', now)
-            if pool in self._invalidated_pools or now >= self._cache_expires_at:
-                return self._unknown_result(pool, 'stale', snap.checked_at)
         return self._evaluate_snapshot(snap, pool, now)
 
     def _active_account(self, snapshot: Snapshot | None) -> AccountReading | None:
@@ -542,7 +675,8 @@ class QuotaManager:
             return None
         return next((acc for acc in snapshot.antigravity_accounts if acc.active), None)
 
-    def _unknown_result(self, pool: str, reason: str, checked_at: float, account: str | None = None) -> dict:
+    def _unknown_result(self, pool: str, reason: str, checked_at: float,
+                        account: str | None = None, updated_at: float | None = None) -> dict:
         result = {
             'pool': pool,
             'state': 'unknown',
@@ -550,6 +684,7 @@ class QuotaManager:
             'window_minutes': None,
             'resets_at': None,
             'checked_at': _local_iso(checked_at),
+            'updated_at': _local_iso(updated_at),
             'reason': reason,
         }
         if pool in ANTIGRAVITY_POOLS:
@@ -560,27 +695,27 @@ class QuotaManager:
                           checked_at: float, account_label: str | None) -> dict:
         if reading is None:
             return self._unknown_result(pool, 'source_unavailable', checked_at, account_label)
+        updated_s = (reading.updated_at_ms / 1000.0) if _valid_nonneg_number(reading.updated_at_ms) else None
         if reading.malformed:
-            return self._unknown_result(pool, 'bad_data', checked_at, account_label)
+            return self._unknown_result(pool, 'bad_data', checked_at, account_label, updated_at=updated_s)
         if reading.status != 'ok':
             reason = 'source_unavailable' if reading.status == 'unavailable' else 'bad_data'
-            return self._unknown_result(pool, reason, checked_at, account_label)
-        if not _valid_nonneg_number(reading.updated_at_ms):
+            return self._unknown_result(pool, reason, checked_at, account_label, updated_at=updated_s)
+        if updated_s is None:
             return self._unknown_result(pool, 'bad_data', checked_at, account_label)
-        updated_s = reading.updated_at_ms / 1000.0
         if now - updated_s > STALE_SECONDS:
-            return self._unknown_result(pool, 'stale', checked_at, account_label)
+            return self._unknown_result(pool, 'stale', checked_at, account_label, updated_at=updated_s)
 
         active_windows = []
         for w in reading.windows:
             if not (_valid_nonneg_number(w.used_percent)
                     and _valid_nonneg_number(w.window_minutes)
                     and _valid_nonneg_number(w.resets_at_ms)):
-                return self._unknown_result(pool, 'bad_data', checked_at, account_label)
+                return self._unknown_result(pool, 'bad_data', checked_at, account_label, updated_at=updated_s)
             if (w.resets_at_ms / 1000.0) > now:
                 active_windows.append(w)
         if not active_windows:
-            return self._unknown_result(pool, 'stale', checked_at, account_label)
+            return self._unknown_result(pool, 'stale', checked_at, account_label, updated_at=updated_s)
 
         tightest = max(active_windows, key=lambda w: w.used_percent)
         if tightest.used_percent >= self.block_percent:
@@ -597,6 +732,55 @@ class QuotaManager:
             'window_minutes': tightest.window_minutes,
             'resets_at': _local_iso(tightest.resets_at_ms / 1000.0),
             'checked_at': _local_iso(checked_at),
+            'updated_at': _local_iso(updated_s),
+        }
+        if pool in ANTIGRAVITY_POOLS:
+            result['account'] = account_label
+        return result
+
+    def _evaluate_candidate_reading(self, pool: str, reading: PoolReading | None, now: float,
+                                    checked_at: float, account_label: str | None) -> dict:
+        """Preliminary candidate evaluation: allows up to 6h staleness; expired windows count as 0%."""
+        if reading is None:
+            return self._unknown_result(pool, 'source_unavailable', checked_at, account_label)
+        updated_s = (reading.updated_at_ms / 1000.0) if _valid_nonneg_number(reading.updated_at_ms) else None
+        if reading.malformed:
+            return self._unknown_result(pool, 'bad_data', checked_at, account_label, updated_at=updated_s)
+        if reading.status != 'ok':
+            reason = 'source_unavailable' if reading.status == 'unavailable' else 'bad_data'
+            return self._unknown_result(pool, reason, checked_at, account_label, updated_at=updated_s)
+        if updated_s is None:
+            return self._unknown_result(pool, 'bad_data', checked_at, account_label)
+        if now - updated_s > CANDIDATE_STALE_SECONDS:
+            return self._unknown_result(pool, 'stale', checked_at, account_label, updated_at=updated_s)
+        if not reading.windows:
+            return self._unknown_result(pool, 'stale', checked_at, account_label, updated_at=updated_s)
+
+        effective = []
+        for w in reading.windows:
+            if not (_valid_nonneg_number(w.used_percent)
+                    and _valid_nonneg_number(w.window_minutes)
+                    and _valid_nonneg_number(w.resets_at_ms)):
+                return self._unknown_result(pool, 'bad_data', checked_at, account_label, updated_at=updated_s)
+            used = 0 if (w.resets_at_ms / 1000.0) <= now else w.used_percent
+            effective.append((used, w))
+
+        max_used, tightest = max(effective, key=lambda pair: pair[0])
+        if max_used >= self.block_percent:
+            state = 'exhausted'
+        elif max_used >= self.warn_percent:
+            state = 'tight'
+        else:
+            state = 'normal'
+
+        result = {
+            'pool': pool,
+            'state': state,
+            'used_percent': max_used,
+            'window_minutes': tightest.window_minutes,
+            'resets_at': _local_iso(tightest.resets_at_ms / 1000.0),
+            'checked_at': _local_iso(checked_at),
+            'updated_at': _local_iso(updated_s),
         }
         if pool in ANTIGRAVITY_POOLS:
             result['account'] = account_label
@@ -623,9 +807,9 @@ class QuotaManager:
         with self._cond:
             if self._closed:
                 return None, None
-            snap = self._snapshot
-            if snap is None or snap.reason is not None or now >= self._cache_expires_at or pool in self._invalidated_pools:
+            if not self._is_good_valid_locked(now, pool):
                 return None, None
+            snap = self._good_snapshot
             if self._last_switch_at is not None and (now - self._last_switch_at) < self.switch_cooldown_seconds:
                 return None, 'cooldown'
 
@@ -641,27 +825,27 @@ class QuotaManager:
             op: self._evaluate_snapshot(snap, op, now)['state']
             for op in other_used_pools
         }
+        protected_other_pools = tuple(op for op in other_used_pools if current_other_states[op] != 'exhausted')
 
         best_candidate: tuple[float, AccountReading] | None = None
         for candidate in snap.antigravity_accounts:
             if candidate.active or (from_id is not None and candidate.account_id == from_id):
                 continue
-            cand_status = self._evaluate_reading(
+            cand_status = self._evaluate_candidate_reading(
                 pool, candidate.pools.get(pool), now, snap.checked_at, candidate.label)
             if cand_status['state'] == 'unknown':
                 continue
             if cand_status['used_percent'] >= self.switch_below_percent:
                 continue
-            # Do not degrade another Antigravity pool currently used by a configured local executor
-            # from available (normal/tight) to exhausted.
+            # Do not switch if another locally-used Antigravity pool is not exhausted (including unknown)
+            # and the candidate's reading for that pool is exhausted.
             hurts_other = False
-            for op in other_used_pools:
-                if current_other_states[op] in {'normal', 'tight'}:
-                    cand_op = self._evaluate_reading(
-                        op, candidate.pools.get(op), now, snap.checked_at, candidate.label)
-                    if cand_op['state'] == 'exhausted':
-                        hurts_other = True
-                        break
+            for op in protected_other_pools:
+                cand_op = self._evaluate_candidate_reading(
+                    op, candidate.pools.get(op), now, snap.checked_at, candidate.label)
+                if cand_op['state'] == 'exhausted':
+                    hurts_other = True
+                    break
             if hurts_other:
                 continue
             if best_candidate is None or cand_status['used_percent'] < best_candidate[0]:
@@ -677,10 +861,43 @@ class QuotaManager:
             from_account_id=from_id,
             from_label=from_label,
             to_label=target.label,
+            protected_other_pools=protected_other_pools,
         ), None
 
-    def execute_switch(self, plan: SwitchPlan) -> dict:
-        """Execute account switch outside Service.lock, then invalidate and verify via fresh read."""
+    def _rollback_account(self, plan: SwitchPlan, verify_fail_reason: str,
+                          deadline: float | None) -> dict:
+        """Attempt a single rollback to the original account and confirm it."""
+        if not plan.from_account_id or (deadline is not None and deadline - time.monotonic() <= 0):
+            self.invalidate()
+            LOGGER.warning('quota switch rollback failed: account_uncertain (pool=%s)', plan.pool)
+            return {'ok': False, 'reason': 'account_uncertain',
+                    'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
+
+        try:
+            rb_ok, _ = self._call_source_select(plan.from_account_id, deadline)
+        except Exception:
+            rb_ok = False
+        self.invalidate()
+        if not rb_ok:
+            LOGGER.warning('quota switch rollback failed: account_uncertain (pool=%s)', plan.pool)
+            return {'ok': False, 'reason': 'account_uncertain',
+                    'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
+
+        rb_snap, rb_wait = self._refresh(force=True, pool=plan.pool, deadline=deadline)
+        rb_active = (self._active_account(rb_snap)
+                     if (rb_wait is None and rb_snap is not None and rb_snap.reason is None)
+                     else None)
+        if rb_active is None or rb_active.account_id != plan.from_account_id:
+            self.invalidate()
+            LOGGER.warning('quota switch rollback unconfirmed: account_uncertain (pool=%s)', plan.pool)
+            return {'ok': False, 'reason': 'account_uncertain',
+                    'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
+
+        return {'ok': False, 'reason': verify_fail_reason, 'rolled_back': True,
+                'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
+
+    def execute_switch(self, plan: SwitchPlan, *, deadline: float | None = None) -> dict:
+        """Execute account switch outside Service.lock, then immediately re-read and verify."""
         with self._cond:
             if self._closed:
                 return {'ok': False, 'reason': 'source_unavailable',
@@ -689,11 +906,15 @@ class QuotaManager:
             if self._last_switch_at is not None and (now - self._last_switch_at) < self.switch_cooldown_seconds:
                 return {'ok': False, 'reason': 'cooldown',
                         'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
+            if deadline is not None and deadline - time.monotonic() <= 0:
+                return {'ok': False, 'reason': 'timeout',
+                        'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
             # Cooldown starts on every attempt so failed/unclear switches do not flap.
             self._last_switch_at = now
+            self._epoch += 1
 
         try:
-            ok, reason = self.source.select_account(plan.target_account_id)
+            ok, reason = self._call_source_select(plan.target_account_id, deadline)
         except Exception:
             ok, reason = False, 'switch_failed'
 
@@ -702,20 +923,37 @@ class QuotaManager:
             return {'ok': False, 'reason': reason or 'switch_failed',
                     'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
 
-        snap, wait_reason = self._refresh(force=True, pool=plan.pool)
+        snap, wait_reason = self._refresh(force=True, pool=plan.pool, deadline=deadline)
         if wait_reason is not None or snap is None or snap.reason is not None:
-            return {'ok': False, 'reason': wait_reason or (snap.reason if snap else 'switch_unconfirmed'),
+            # Query failed after switch succeeded: keep new account and allow dispatch, marking unverified.
+            return {'ok': True, 'reason': None, 'verified': False,
+                    'verify_reason': wait_reason or (snap.reason if snap else 'source_unavailable'),
                     'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
 
         active = self._active_account(snap)
-        if active is None or active.account_id != plan.target_account_id:
+        if active is not None and active.account_id != plan.target_account_id:
             return {'ok': False, 'reason': 'switch_unconfirmed',
                     'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
 
-        new_status = self.peek(plan.pool)
-        if new_status['state'] == 'exhausted':
-            return {'ok': False, 'reason': 'still_exhausted',
-                    'from_label': plan.from_label, 'to_label': plan.to_label, 'pool': plan.pool}
+        now = self.clock()
+        to_label = active.label if active is not None else plan.to_label
+        new_status = self._evaluate_snapshot(snap, plan.pool, now)
+        if new_status['state'] == 'unknown':
+            return {'ok': True, 'reason': None, 'verified': False,
+                    'verify_reason': new_status.get('reason') or 'unknown',
+                    'from_label': plan.from_label, 'to_label': to_label, 'pool': plan.pool}
 
-        return {'ok': True, 'reason': None,
-                'from_label': plan.from_label, 'to_label': active.label, 'pool': plan.pool}
+        verify_fail_reason = None
+        if new_status['state'] == 'exhausted':
+            verify_fail_reason = 'still_exhausted'
+        else:
+            for op in plan.protected_other_pools:
+                if self._evaluate_snapshot(snap, op, now)['state'] == 'exhausted':
+                    verify_fail_reason = 'other_pool_exhausted'
+                    break
+
+        if verify_fail_reason is not None:
+            return self._rollback_account(plan, verify_fail_reason, deadline)
+
+        return {'ok': True, 'reason': None, 'verified': True,
+                'from_label': plan.from_label, 'to_label': to_label, 'pool': plan.pool}

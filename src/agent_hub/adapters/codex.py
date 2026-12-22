@@ -149,6 +149,7 @@ class Codex(CLI):
     """
 
     quota_pool = 'codex'
+    quota_provider = 'codex'
 
     def _effective_sandbox_mode(self, mode):
         if mode == 'read_only':

@@ -84,6 +84,7 @@ class CLI:
     default_isolation = 'worktree'
     supported_isolation = ('worktree',)
     quota_pool = None
+    quota_provider = None
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)

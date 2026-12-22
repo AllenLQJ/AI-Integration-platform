@@ -164,8 +164,9 @@ class FakeAdapter:
     remote_cancel = True
     capabilities = ['read_only', 'edit_worktree', 'continue']
 
-    def __init__(self, quota_pool=None, *, run_fn=None):
+    def __init__(self, quota_pool=None, *, run_fn=None, quota_provider=None):
         self.quota_pool = quota_pool
+        self.quota_provider = quota_provider
         self._run_fn = run_fn
         self.started = threading.Event()
         self.release = threading.Event()
@@ -235,7 +236,8 @@ class QuotaManagerUnitTest(unittest.TestCase):
         res1 = qm.refresh_for_pool('codex')
         self.assertEqual(res1['state'], 'unknown')
         self.assertEqual(res1['reason'], 'stale')
-        # Second call sees expired window in cache -> refreshes again (bypasses 300s TTL)
+        # Second call within near_limit_cache_seconds does not re-read; after 15s it refreshes
+        now[0] += 15
         res2 = qm.refresh_for_pool('codex')
         self.assertEqual(src.read_calls, 2)
         self.assertEqual(res2['state'], 'unknown')
@@ -416,7 +418,8 @@ class QuotaConfigAndAdapterTest(unittest.TestCase):
             self.assertFalse(opts['enabled'])
             self.assertEqual(opts['warn_percent'], 80)
             self.assertEqual(opts['block_percent'], 95)
-            self.assertEqual(opts['cache_seconds'], 300)
+            self.assertEqual(opts['cache_seconds'], 120)
+            self.assertEqual(opts['near_limit_cache_seconds'], 15)
             self.assertEqual(opts['timeout_seconds'], 10)
             self.assertIsNone(opts['orca_cli'])
             self.assertFalse(opts['auto_switch'])
@@ -908,8 +911,8 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
                 return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1)
             return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=99, active_account=2)
 
-        def sel3(_):
-            active3[0] = 2
+        def sel3(aid):
+            active3[0] = 2 if aid == FAKE_ACCOUNT_ID_2 else 1
             return True, None
 
         src_still = FakeQuotaSource(snap3, clock=lambda: self.now[0], select_fn=sel3)
@@ -924,6 +927,8 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
             })
         self.assertEqual(ctx4.exception.code, 'QUOTA_EXHAUSTED')
         self.assertEqual(ctx4.exception.details.get('switch_reason'), 'still_exhausted')
+        self.assertEqual(src_still.select_calls, [FAKE_ACCOUNT_ID_2, FAKE_ACCOUNT_ID_1])
+        self.assertEqual(active3[0], 1)
 
     def test_auto_switch_blocked_by_active_task_and_scheduler_pauses_only_switching_provider(self):
         # Part A: Active antigravity task blocks switching with hint
@@ -1094,6 +1099,522 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
         self.assertIs(recorded[3][1]['force_quota'], True)
         self.assertNotIn('force_quota', recorded[4][1])
         self.assertIs(recorded[5][1]['force_quota'], True)
+
+
+class QuotaReworkRegressionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name) / 'hub'
+        self.ws = Path(self.tmp.name) / 'ws'
+        self.ws.mkdir(parents=True)
+        self.now = [1_700_000_000.0]
+
+    def _make_service(self, adapters, quota_manager=None, subdir='hub'):
+        svc = Service(Path(self.tmp.name) / subdir, adapters, concurrency=4, quota_manager=quota_manager)
+        self.addCleanup(svc.close)
+        return svc
+
+    def _create_wi(self, svc, req_id='wi-1'):
+        return svc.call('create_work_item', {'request_id': req_id, 'title': 'test'})['work_item_id']
+
+    def _wait_terminal(self, svc, task_id, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            t = svc.call('get_task', {'task_id': task_id})
+            if t['state'] in {'succeeded', 'failed', 'cancelled', 'timed_out', 'interrupted', 'delivery_unknown'}:
+                return t
+            time.sleep(0.05)
+        self.fail(f'task {task_id} did not finish')
+
+    def test_epoch_prevents_stale_inflight_read_from_overwriting_after_invalidate(self):
+        read1_entered = threading.Event()
+        read1_release = threading.Event()
+
+        def scripted_read(call_num):
+            if call_num == 1:
+                read1_entered.set()
+                read1_release.wait(3.0)
+                return _orca_payload(self.now[0], codex_used=10)
+            return _orca_payload(self.now[0], codex_used=96)
+
+        src = FakeQuotaSource(scripted_read, clock=lambda: self.now[0])
+        qm = QuotaManager(src, options={'timeout_seconds': 3}, clock=lambda: self.now[0])
+
+        t1_out = []
+        t1 = threading.Thread(target=lambda: t1_out.append(qm.refresh_for_pool('codex')))
+        t1.start()
+        self.assertTrue(read1_entered.wait(1.0))
+
+        # Invalidate while read #1 is still in flight
+        qm.invalidate('codex')
+
+        t2_out = []
+        t2 = threading.Thread(target=lambda: t2_out.append(qm.refresh_for_pool('codex')))
+        t2.start()
+        time.sleep(0.05)
+        # Release stale read #1: it must NOT populate cache or satisfy t2
+        read1_release.set()
+        t1.join(3.0)
+        t2.join(3.0)
+
+        self.assertEqual(src.read_calls, 2)
+        self.assertEqual(len(t2_out), 1)
+        self.assertEqual(t2_out[0]['used_percent'], 96)
+        self.assertEqual(t2_out[0]['state'], 'exhausted')
+        self.assertEqual(qm.peek('codex')['used_percent'], 96)
+
+    def test_quota_provider_counts_antigravity_without_model_or_null_pool(self):
+        # Adapter declarations: Antigravity always has quota_provider='antigravity'
+        self.assertEqual(Antigravity('agy', model=None).quota_provider, 'antigravity')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = {'agents': {'antigravity': {'executable': 'agy', 'model': 'gemini-4-neon', 'quota_pool': None}}}
+            (root / 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
+            loaded = load_adapters(root)
+            self.assertIsNone(loaded['antigravity'].quota_pool)
+            self.assertEqual(loaded['antigravity'].quota_provider, 'antigravity')
+
+        # Active task on an Antigravity executor with quota_pool=None must block switching
+        release_run = threading.Event()
+        started = threading.Event()
+
+        def hold_run(task, cancel, event):
+            started.set()
+            release_run.wait(5.0)
+            return {'answer': 'ok', 'session_id': 's1'}
+
+        src = FakeQuotaSource(
+            _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1),
+            clock=lambda: self.now[0],
+        )
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({
+            'agy_unmapped': FakeAdapter(None, run_fn=hold_run, quota_provider='antigravity'),
+            'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity'),
+        }, quota_manager=qm, subdir='hub_prov1')
+        wid = self._create_wi(svc)
+        t_run = svc.call('submit_task', {
+            'request_id': 'req-unmapped', 'agent': 'agy_unmapped', 'prompt': 'p',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+        })
+        self.assertTrue(started.wait(2.0))
+        with self.assertRaises(HubError) as ctx:
+            svc.call('submit_task', {
+                'request_id': 'req-blocked-by-unmapped', 'agent': 'agy_g', 'prompt': 'p',
+                'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+            })
+        self.assertEqual(ctx.exception.code, 'QUOTA_EXHAUSTED')
+        self.assertEqual(ctx.exception.details.get('switch_reason'), 'active_tasks')
+        self.assertEqual(src.select_calls, [])
+        release_run.set()
+        self._wait_terminal(svc, t_run['id'])
+
+        # Scheduler must pause queued task on quota_pool=None Antigravity executor while switching
+        sw_entered = threading.Event()
+        sw_release = threading.Event()
+        active_b = [1]
+
+        def slow_select(_):
+            sw_entered.set()
+            sw_release.wait(5.0)
+            active_b[0] = 2
+            return True, None
+
+        src_b = FakeQuotaSource(
+            lambda _: _orca_payload(self.now[0], codex_used=10, acc1_gemini=98, acc2_gemini=10, active_account=active_b[0]),
+            clock=lambda: self.now[0], select_fn=slow_select,
+        )
+        agy_unmapped = FakeAdapter(None, quota_provider='antigravity')
+        codex_adp = FakeAdapter('codex', quota_provider='codex')
+        qm_b = QuotaManager(src_b, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc_b = self._make_service({
+            'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity'),
+            'agy_unmapped': agy_unmapped,
+            'codex': codex_adp,
+        }, quota_manager=qm_b, subdir='hub_prov2')
+        wid_b = self._create_wi(svc_b)
+
+        sw_out = []
+        sw_t = threading.Thread(target=lambda: sw_out.append(svc_b.call('submit_task', {
+            'request_id': 'req-sw-prov', 'agent': 'agy_g', 'prompt': 'p',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid_b,
+        })))
+        sw_t.start()
+        self.assertTrue(sw_entered.wait(2.0))
+
+        t_u = svc_b.call('submit_task', {
+            'request_id': 'req-u-q', 'agent': 'agy_unmapped', 'prompt': 'p',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid_b,
+        })
+        t_c = svc_b.call('submit_task', {
+            'request_id': 'req-c-go', 'agent': 'codex', 'prompt': 'p',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid_b,
+        })
+        self._wait_terminal(svc_b, t_c['id'], timeout=3.0)
+        self.assertEqual(codex_adp.runs, 1)
+        self.assertEqual(agy_unmapped.runs, 0)
+        self.assertEqual(svc_b.call('get_task', {'task_id': t_u['id']})['state'], 'queued')
+        sw_release.set()
+        sw_t.join(3.0)
+        self._wait_terminal(svc_b, t_u['id'], timeout=3.0)
+        self._wait_terminal(svc_b, sw_out[0]['id'], timeout=3.0)
+
+    def test_timeout_seconds_max_10_and_new_config_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            opts = quota_options(root)
+            self.assertEqual(opts['cache_seconds'], 120)
+            self.assertEqual(opts['near_limit_cache_seconds'], 15)
+            self.assertEqual(opts['timeout_seconds'], 10)
+
+            (root / 'config.json').write_text(json.dumps({'quota': {'timeout_seconds': 11}}), encoding='utf-8')
+            with self.assertRaises(HubError) as ctx:
+                quota_options(root)
+            self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+
+    def test_failed_reread_keeps_valid_cache_until_ttl_unless_invalidated(self):
+        src = FakeQuotaSource(_orca_payload(self.now[0], codex_used=85), clock=lambda: self.now[0])
+        qm = QuotaManager(src, options={'cache_seconds': 120, 'near_limit_cache_seconds': 15}, clock=lambda: self.now[0])
+
+        r1 = qm.refresh_for_pool('codex')
+        self.assertEqual(r1['state'], 'tight')
+        self.assertEqual(r1['used_percent'], 85)
+        self.assertEqual(src.read_calls, 1)
+
+        # Advance past near_limit_cache_seconds (20s < cache_seconds 120s); re-read fails
+        self.now[0] += 20
+        src.set_payload(Snapshot(checked_at=self.now[0], reason='timeout'))
+        r2 = qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 2)
+        # Must keep still-valid cached reading instead of turning unknown
+        self.assertEqual(r2['state'], 'tight')
+        self.assertEqual(r2['used_percent'], 85)
+        self.assertEqual(qm.peek('codex')['state'], 'tight')
+
+        # Fail short cache (60s) still prevents repeated timeouts
+        self.now[0] += 20
+        r3 = qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 2)
+        self.assertEqual(r3['state'], 'tight')
+
+        # After quota-error invalidation, failed re-read MUST yield unknown (not fall back)
+        qm.invalidate('codex')
+        r4 = qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 3)
+        self.assertEqual(r4['state'], 'unknown')
+        self.assertEqual(r4['reason'], 'timeout')
+
+    def test_switch_blocked_when_other_used_pool_unknown_and_candidate_exhausted(self):
+        payload = _orca_payload(
+            self.now[0],
+            acc1_gemini=98, acc1_claude=20,
+            acc2_gemini=10, acc2_claude=97,
+            active_account=1,
+        )
+        # Make current account's claude_gpt bucket missing -> unknown
+        payload['result']['rateLimits']['antigravity']['buckets'] = [
+            payload['result']['rateLimits']['antigravity']['buckets'][0],
+        ]
+        src = FakeQuotaSource(payload, clock=lambda: self.now[0])
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({
+            'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity'),
+            'agy_c': FakeAdapter('antigravity_claude_gpt', quota_provider='antigravity'),
+        }, quota_manager=qm, subdir='hub_other_unk')
+        wid = self._create_wi(svc)
+        with self.assertRaises(HubError) as ctx:
+            svc.call('submit_task', {
+                'request_id': 'req-other-unk', 'agent': 'agy_g', 'prompt': 'p',
+                'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+            })
+        self.assertEqual(ctx.exception.code, 'QUOTA_EXHAUSTED')
+        self.assertEqual(src.select_calls, [])
+
+    def test_expired_resets_at_throttled_by_near_limit_cache_seconds(self):
+        # First read: resetsAt is 5s in the future (not yet expired)
+        src = FakeQuotaSource(
+            _orca_payload(self.now[0], codex_used=98, resets_offset=5),
+            clock=lambda: self.now[0],
+        )
+        qm = QuotaManager(src, options={'cache_seconds': 120, 'near_limit_cache_seconds': 15}, clock=lambda: self.now[0])
+        r1 = qm.refresh_for_pool('codex')
+        self.assertEqual(r1['state'], 'exhausted')
+        self.assertEqual(src.read_calls, 1)
+
+        # Advance 6s so resetsAt has just passed; Orca still hasn't updated resetsAt
+        stale_resets_payload = _orca_payload(self.now[0], codex_used=98, resets_offset=5)
+        self.now[0] += 6
+        src.set_payload(stale_resets_payload)
+        r2 = qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 2)
+        self.assertEqual(r2['state'], 'unknown')
+
+        # Subsequent dispatches within near_limit_cache_seconds must NOT re-read
+        self.now[0] += 5
+        qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 2)
+        self.now[0] += 9
+        qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 2)
+
+        # Once near_limit_cache_seconds (15s) has elapsed, re-read happens
+        self.now[0] += 1
+        qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 3)
+
+    def test_switch_executor_auto_switch_succeeds_cleanly(self):
+        active = [1]
+
+        def snap(_):
+            return _orca_payload(
+                self.now[0], codex_used=10,
+                acc1_gemini=98, acc1_claude=20,
+                acc2_gemini=15, acc2_claude=20,
+                active_account=active[0],
+            )
+
+        def sel(aid):
+            active[0] = 2 if aid == FAKE_ACCOUNT_ID_2 else 1
+            return True, None
+
+        src = FakeQuotaSource(snap, clock=lambda: self.now[0], select_fn=sel)
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({
+            'codex': FakeAdapter('codex', quota_provider='codex'),
+            'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity'),
+        }, quota_manager=qm, subdir='hub_sw_exec')
+        wid = self._create_wi(svc)
+        t1 = svc.call('submit_task', {
+            'request_id': 'req-sw-root', 'agent': 'codex', 'prompt': 'p1',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+        })
+        self._wait_terminal(svc, t1['id'])
+
+        t2 = svc.call('switch_executor', {
+            'request_id': 'req-sw-exec-ok', 'task_id': t1['id'],
+            'agent': 'agy_g', 'mode': 'read_only', 'prompt': 'continue on agy',
+        })
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2])
+        self.assertEqual(t2['agent'], 'agy_g')
+        events = svc.store.events(t2['id'])['events']
+        sw_events = [e for e in events if e['kind'] == 'system' and e['data'].get('event') == 'quota_account_switched']
+        self.assertEqual(len(sw_events), 1)
+        # Replay returns same task and verification_requests has exactly one completed row
+        replay = svc.call('switch_executor', {
+            'request_id': 'req-sw-exec-ok', 'task_id': t1['id'],
+            'agent': 'agy_g', 'mode': 'read_only', 'prompt': 'continue on agy',
+        })
+        self.assertEqual(replay['id'], t2['id'])
+        with sqlite3.connect(str(Path(self.tmp.name) / 'hub_sw_exec' / 'tasks.db')) as conn:
+            rows = conn.execute(
+                'SELECT request_id, response FROM verification_requests WHERE request_id=?',
+                ('req-sw-exec-ok',),
+            ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertIsNotNone(rows[0][1])
+        self._wait_terminal(svc, t2['id'])
+
+    def test_near_limit_short_cache_and_updated_at_output(self):
+        # updatedAt is 120s before checked_at
+        src = FakeQuotaSource(
+            _orca_payload(self.now[0], codex_used=50, claude_used=82, updated_offset=120),
+            clock=lambda: self.now[0],
+        )
+        qm = QuotaManager(src, options={'cache_seconds': 120, 'near_limit_cache_seconds': 15}, clock=lambda: self.now[0])
+        r_codex = qm.refresh_for_pool('codex')
+        self.assertIn('updated_at', r_codex)
+        self.assertIsNotNone(r_codex['updated_at'])
+        self.assertNotEqual(r_codex['updated_at'], r_codex['checked_at'])
+        self.assertEqual(src.read_calls, 1)
+
+        # Normal pool (50% < 80%): 20s later still uses 120s cache
+        self.now[0] += 20
+        qm.refresh_for_pool('codex')
+        self.assertEqual(src.read_calls, 1)
+
+        # Near-limit pool (claude=82% >= 80%): 20s >= 15s triggers re-read
+        qm.refresh_for_pool('claude')
+        self.assertEqual(src.read_calls, 2)
+        # 14s later: does NOT re-read
+        self.now[0] += 14
+        qm.refresh_for_pool('claude')
+        self.assertEqual(src.read_calls, 2)
+        # 1s later (15s total): DOES re-read
+        self.now[0] += 1
+        qm.refresh_for_pool('claude')
+        self.assertEqual(src.read_calls, 3)
+
+    def test_candidate_stale_up_to_6h_and_expired_window_recovered(self):
+        # Account 2 has 41-minute-old reading with expired resetsAt (98% -> recovered to 0%)
+        active = [1]
+
+        def make_payload(_):
+            p = _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=active[0])
+            if active[0] == 1:
+                acc2_rl = p['result']['rateLimits']['antigravityAccounts'][1]['rateLimits']
+                acc2_rl['updatedAt'] = _ms(self.now[0] - 41 * 60)
+                acc2_rl['buckets'][0]['usedPercent'] = 98
+                acc2_rl['buckets'][0]['resetsAt'] = _ms(self.now[0] - 60)
+            return p
+
+        def sel(aid):
+            active[0] = 2 if aid == FAKE_ACCOUNT_ID_2 else 1
+            return True, None
+
+        src = FakeQuotaSource(make_payload, clock=lambda: self.now[0], select_fn=sel)
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity')},
+                                 quota_manager=qm, subdir='hub_cand_old')
+        wid = self._create_wi(svc)
+        t = svc.call('submit_task', {
+            'request_id': 'req-cand-old', 'agent': 'agy_g', 'prompt': 'p',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+        })
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2])
+        self._wait_terminal(svc, t['id'])
+
+        # Candidate > 6h old must NOT be selected
+        p_too_old = _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1)
+        p_too_old['result']['rateLimits']['antigravityAccounts'][1]['rateLimits']['updatedAt'] = _ms(self.now[0] - 6 * 3600 - 1)
+        qm_old = QuotaManager(FakeQuotaSource(p_too_old, clock=lambda: self.now[0]),
+                              options={'auto_switch': True}, clock=lambda: self.now[0])
+        qm_old.refresh_for_pool('antigravity_gemini')
+        plan, _ = qm_old.plan_switch('antigravity_gemini', {'antigravity_gemini'})
+        self.assertIsNone(plan)
+
+    def test_post_switch_verify_rollback_on_other_pool_exhausted_and_cooldown(self):
+        active = [1]
+
+        def make_payload(_):
+            if active[0] == 1:
+                return _orca_payload(
+                    self.now[0],
+                    acc1_gemini=98, acc1_claude=20,
+                    acc2_gemini=10, acc2_claude=20,
+                    active_account=1,
+                )
+            # After switching to account 2, fresh read reveals claude_gpt is actually exhausted!
+            return _orca_payload(
+                self.now[0],
+                acc1_gemini=98, acc1_claude=20,
+                acc2_gemini=10, acc2_claude=98,
+                active_account=2,
+            )
+
+        def sel(aid):
+            active[0] = 2 if aid == FAKE_ACCOUNT_ID_2 else 1
+            return True, None
+
+        src = FakeQuotaSource(make_payload, clock=lambda: self.now[0], select_fn=sel)
+        qm = QuotaManager(src, options={'auto_switch': True, 'switch_cooldown_seconds': 1800}, clock=lambda: self.now[0])
+        svc = self._make_service({
+            'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity'),
+            'agy_c': FakeAdapter('antigravity_claude_gpt', quota_provider='antigravity'),
+        }, quota_manager=qm, subdir='hub_rb_other')
+        wid = self._create_wi(svc)
+
+        with self.assertRaises(HubError) as ctx:
+            svc.call('submit_task', {
+                'request_id': 'req-rb-1', 'agent': 'agy_g', 'prompt': 'p',
+                'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+            })
+        self.assertEqual(ctx.exception.code, 'QUOTA_EXHAUSTED')
+        self.assertEqual(ctx.exception.details.get('switch_reason'), 'other_pool_exhausted')
+        # Switched to 2 then rolled back to 1
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2, FAKE_ACCOUNT_ID_1])
+        self.assertEqual(active[0], 1)
+
+        # Second dispatch within cooldown must NOT switch again ("多次派发只来回一次")
+        with self.assertRaises(HubError) as ctx2:
+            svc.call('submit_task', {
+                'request_id': 'req-rb-2', 'agent': 'agy_g', 'prompt': 'p',
+                'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+            })
+        self.assertEqual(ctx2.exception.details.get('switch_reason'), 'cooldown')
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2, FAKE_ACCOUNT_ID_1])
+
+    def test_post_switch_verify_unknown_keeps_new_account_and_notes_unverified(self):
+        active = [1]
+
+        def make_payload(call_num):
+            if call_num == 1:
+                return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1)
+            # Post-switch verification read fails (timeout -> unknown)
+            return Snapshot(checked_at=self.now[0], reason='timeout')
+
+        def sel(aid):
+            active[0] = 2 if aid == FAKE_ACCOUNT_ID_2 else 1
+            return True, None
+
+        src = FakeQuotaSource(make_payload, clock=lambda: self.now[0], select_fn=sel)
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity')},
+                                 quota_manager=qm, subdir='hub_ver_unk')
+        wid = self._create_wi(svc)
+
+        t = svc.call('submit_task', {
+            'request_id': 'req-ver-unk', 'agent': 'agy_g', 'prompt': 'p',
+            'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+        })
+        # Kept account 2 (no rollback), allowed dispatch
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2])
+        self.assertEqual(active[0], 2)
+        events = svc.store.events(t['id'])['events']
+        sw_events = [e for e in events if e['kind'] == 'system' and e['data'].get('event') == 'quota_account_switched']
+        self.assertEqual(len(sw_events), 1)
+        self.assertIs(sw_events[0]['data'].get('verified'), False)
+        self.assertIn('未能复核', sw_events[0]['data']['message'])
+        self._wait_terminal(svc, t['id'])
+
+    def test_rollback_failure_logs_account_uncertain_and_invalidates_cache(self):
+        active = [1]
+
+        def make_payload(_):
+            if active[0] == 1:
+                return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=10, active_account=1)
+            return _orca_payload(self.now[0], acc1_gemini=98, acc2_gemini=99, active_account=2)
+
+        def sel(aid):
+            if aid == FAKE_ACCOUNT_ID_2:
+                active[0] = 2
+                return True, None
+            # Rollback fails!
+            return False, 'switch_failed'
+
+        log_records = []
+
+        class Collector(logging.Handler):
+            def emit(self, record):
+                log_records.append(self.format(record))
+
+        handler = Collector()
+        logging.getLogger('agent_hub').addHandler(handler)
+        self.addCleanup(lambda: logging.getLogger('agent_hub').removeHandler(handler))
+
+        src = FakeQuotaSource(make_payload, clock=lambda: self.now[0], select_fn=sel)
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({'agy_g': FakeAdapter('antigravity_gemini', quota_provider='antigravity')},
+                                 quota_manager=qm, subdir='hub_rb_fail')
+        wid = self._create_wi(svc)
+
+        with self.assertRaises(HubError) as ctx:
+            svc.call('submit_task', {
+                'request_id': 'req-rb-fail', 'agent': 'agy_g', 'prompt': 'p',
+                'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
+            })
+        self.assertEqual(ctx.exception.code, 'QUOTA_EXHAUSTED')
+        self.assertEqual(ctx.exception.details.get('switch_reason'), 'account_uncertain')
+        self.assertIn('account_uncertain', str(ctx.exception))
+        # No retry on rollback
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2, FAKE_ACCOUNT_ID_1])
+        # Cache invalidated
+        self.assertEqual(qm.peek('antigravity_gemini')['state'], 'unknown')
+        # Logged with short code, zero privacy leaks
+        logs_text = '\n'.join(log_records)
+        self.assertIn('account_uncertain', logs_text)
+        self.assertNotIn(FAKE_ACCOUNT_ID_1, logs_text)
+        self.assertNotIn(FAKE_ACCOUNT_ID_2, logs_text)
 
 
 if __name__ == '__main__':

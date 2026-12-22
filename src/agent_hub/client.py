@@ -137,7 +137,12 @@ class Client:
         # reconcile_task probe deadline is up to 24s; HTTP timeout must exceed the service bound.
         if timeout is None:
             self.ensure()
-            req_timeout = 45 if tool == 'reconcile_task' else 15
+            if tool in {'submit_task', 'continue_task', 'switch_executor'}:
+                req_timeout = 60
+            elif tool == 'reconcile_task':
+                req_timeout = 45
+            else:
+                req_timeout = 15
         else:
             call_deadline = time.monotonic() + max(0.0, timeout)
             self.ensure(timeout=timeout)

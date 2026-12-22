@@ -10,7 +10,8 @@ Agent Hub 可在派发本机任务前读取订阅剩余额度，在额度紧张�
     "enabled": false,
     "warn_percent": 80,
     "block_percent": 95,
-    "cache_seconds": 300,
+    "cache_seconds": 120,
+    "near_limit_cache_seconds": 15,
     "timeout_seconds": 10,
     "orca_cli": null,
     "auto_switch": false,
@@ -23,8 +24,9 @@ Agent Hub 可在派发本机任务前读取订阅剩余额度，在额度紧张�
 - `enabled`（默认 `false`）：总开关。关闭时行为与未引入本模块完全一致。
 - `warn_percent`（默认 `80`）：达到或超过该百分比时状态为 `tight`。须满足 `0 < warn_percent < block_percent <= 100`。
 - `block_percent`（默认 `95`）：达到或超过该百分比时状态为 `exhausted`。
-- `cache_seconds`（默认 `300`，范围 `1–86400`）：成功读数缓存时间（秒）。失败读数固定短缓存 `min(60, cache_seconds)` 秒，避免每次派发重复等待超时。
-- `timeout_seconds`（默认 `10`，范围 `1–120`）：单次外部命令及并发单飞等待的最长耗时（秒）；超时会终止子进程树。
+- `cache_seconds`（默认 `120`，范围 `1–86400`）：成功读数缓存时间（秒）。失败读数固定短缓存 `min(60, cache_seconds)` 秒，避免每次派发重复等待超时；若重读失败时手上仍有未超过 `cache_seconds` 且未被作废的有效读数，继续沿用该有效读数。
+- `near_limit_cache_seconds`（默认 `15`，范围 `1–cache_seconds`）：当缓存里目标池 `>= warn_percent`（或已过 `resetsAt` 但 Orca 尚未更新）时，派发前若缓存早于此间隔就重新读取。
+- `timeout_seconds`（默认 `10`，范围 `1–10`）：单次外部命令及并发单飞等待的最长耗时（秒）；超时会终止子进程树。单次派发（含预热、切换、复核与切回）总耗时上限 55 秒，客户端对应 HTTP 超时为 60 秒。
 - `orca_cli`（默认 `null`）：显式指定 Orca CLI 路径。省略时按 `ORCA_CLI_COMMAND` → `PATH` 中的 `orca` → `/Applications/Orca.app/Contents/Resources/bin/orca` 顺序查找；显式指定但文件不存在时不会回退到其他路径。
 - `auto_switch`（默认 `false`）：是否允许在 Antigravity 池用尽时自动切换账号。
 - `switch_below_percent`（默认 `80`）：候选账号同池已用百分比必须严格小于该值，且须满足 `0 < switch_below_percent <= warn_percent`。
@@ -46,9 +48,9 @@ Agent Hub 可在派发本机任务前读取订阅剩余额度，在额度紧张�
 - `normal`：`< warn_percent`（默认 `< 80`），正常放行。
 - `tight`：`warn_percent` 到 `block_percent` 之间（默认 `80–95`），放行并在返回值中附带 `quota` 与提示“额度紧张，建议留给核心审核”。
 - `exhausted`：`>= block_percent`（默认 `>= 95`），默认拦截并报 `QUOTA_EXHAUSTED`。
-- `unknown`：缺少数据、`status != "ok"`、字段缺失或类型异常（含 `bool`、`NaN`、负数）、读数 `updatedAt` 早于 30 分钟、或全部窗口均已过 `resetsAt`。`unknown` 不会拦截派发，并附带固定短码 `reason`（如 `source_unavailable`、`timeout`、`bad_data`、`stale`）。
+- `unknown`：缺少数据、`status != "ok"`、字段缺失或类型异常（含 `bool`、`NaN`、负数）、当前账号读数 `updatedAt` 早于 30 分钟、或全部窗口均已过 `resetsAt`。`unknown` 不会拦截派发，并附带固定短码 `reason`（如 `source_unavailable`、`timeout`、`bad_data`、`stale`）。
 
-当缓存窗口已过 `resetsAt` 时，不会直接沿用旧的用尽状态，而是先刷新一次；若刷新后仍过期则忽略该窗口，无可用窗口则判为 `unknown`。
+输出中包含 `checked_at`（Hub 查询时间）与 `updated_at`（Orca 读数自身的时间）。当缓存窗口刚过 `resetsAt` 时，不会直接沿用旧的用尽状态，而是先刷新一次；若 Orca 仍未更新，后续派发按 `near_limit_cache_seconds` 节流重读，并忽略过期窗口（无可用窗口则判为 `unknown`）。判定只使用 Orca 的账号实际用量，不用本机任务记录推算。
 
 ## 3. 派发拦截与强制派发
 
@@ -67,18 +69,24 @@ Agent Hub 可在派发本机任务前读取订阅剩余额度，在额度紧张�
 仅在 `auto_switch=true` 时启用，且必须同时满足以下全部条件才会切换：
 
 1. 当前账号目标池为 `exhausted`。
-2. 另一账号同池读数有效且 `usedPercent < switch_below_percent`。
-3. 距上次切换尝试已过 `switch_cooldown_seconds`（失败、结果不明或切换后仍用尽同样计入冷却，避免来回切换）。
-4. 切换不会导致 Antigravity 另一个“本机已有配置执行器在用的池”从可用（`normal`/`tight`）变成 `exhausted`。
-5. 本机当前没有占槽的 Antigravity 任务（`running`、`waiting_for_user`、`cancelling`）。若存在占槽任务，直接返回 `QUOTA_EXHAUSTED` 并提示等待它们结束后重试。
+2. 另一账号同池读数在 6 小时内有效（未激活账号不会随 `list` 刷新，读数可能较旧，仅作初步判断；已过 `resetsAt` 的窗口按已恢复处理，但至少要有一个窗口可判断）且 `usedPercent < switch_below_percent`。
+3. 距上次切换尝试已过 `switch_cooldown_seconds`（失败、结果不明或复核不通过切回同样计入冷却，避免多次派发反复来回切换）。
+4. 只要当前账号另一个“本机已有配置执行器在用的池”不是 `exhausted`（含 `unknown`），候选账号该池为 `exhausted` 就不切。
+5. 本机当前没有占槽的 Antigravity 任务（`running`、`waiting_for_user`、`cancelling`，按适配器 `quota_provider='antigravity'` 统计，不受 `model` 缺失或 `quota_pool=null` 覆盖影响）。若存在占槽任务，直接返回 `QUOTA_EXHAUSTED` 并提示等待它们结束后重试。
 
-切换在释放全部锁后串行执行；切换期间调度器暂停启动 Antigravity 排队任务（其他执行器照常派发），结束后清除标记并唤醒调度器。切换完成后会作废缓存并重新读取确认活动账号已变化，随后整体重试一次原请求，并在新任务上记录 `system` 事件（对外仅使用“账号 1”“账号 2”等顺序编号，不记录邮箱或 `accountId`）。
+切换在释放全部锁后串行执行；切换期间调度器暂停启动所有 `quota_provider='antigravity'` 的排队任务（其他执行器照常派发），结束后清除标记并唤醒调度器。切换成功后立即作废缓存并重新读取复核：
+
+- 新账号目标池 `< block_percent` 且未让另一个在用池变为 `exhausted`：继续派发，并在新任务上记录 `system` 事件（对外仅使用“账号 1”“账号 2”等顺序编号，不记录邮箱或 `accountId`）。
+- 仍 `exhausted`，或另一个在用的池因此变成 `exhausted`：切回原账号一次并确认切回，返回 `QUOTA_EXHAUSTED`，冷却生效。
+- 复核读数为 `unknown`：保留新账号并放行（查询失败不拖垮派发），在事件中注明未能复核。
+- 切回也失败或无法确认：不再重试，作废缓存，在错误与 daemon 日志中记录短码 `account_uncertain`。
 
 ## 5. 已知限制与注意事项
 
-- **依赖 Orca CLI**：当前仅实现 `OrcaQuotaSource`，依赖 `orca account list --json` 与 `orca account select`。不使用额度重置次数，不启用付费额度。
+- **依赖 Orca CLI 与读数滞后**：当前仅实现 `OrcaQuotaSource`，依赖 `orca account list --json` 与 `orca account select`。Orca 对当前账号的读数最多可能滞后约 5 分钟且无强制刷新命令；未激活的 Antigravity 账号读数可能更旧，仅在切换过去后更新。不使用额度重置次数，不启用付费额度。
+- **多机共用账号**：当同一批订阅账号在多台机器上高频共用时，各机器上的 Hub 互不知情，不做跨机器协调；本机额度拦截只是尽力而为。
 - **隐私脱敏**：仅提取数值与时间戳字段；Orca 原始输出、错误原文、邮箱与 `accountId` 均不会写入日志、事件、错误信息或 RPC 返回。
-- **全局生效范围**：`orca account select` 会改变本机全局的 Antigravity 活动账号，影响之后在本机启动的所有 `agy` 进程（包括用户手动启动的会话）。
+- **本机切换范围**：`orca account select` 针对本机生效，会改变之后在本机启动的所有 `agy` 进程（包括用户手动启动的会话）；对其他机器的影响未验证。
 - **检查时机**：仅在派发时检查；已进入 `queued` 状态的任务在调度启动前不会复查额度。
 - **冷却仅存内存**：`switch_cooldown_seconds` 的上次切换时间仅保存在 daemon 内存中，daemon 重启后会重新计时。
 - **服务条款责任**：多账号自动切换是否符合相关服务条款由用户自行判断，因此 `auto_switch` 默认关闭。

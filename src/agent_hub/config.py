@@ -492,9 +492,15 @@ def quota_options(root):
     cache_seconds = values.get('cache_seconds', DEFAULT_QUOTA_OPTIONS['cache_seconds'])
     if type(cache_seconds) is not int or not 1 <= cache_seconds <= 86400:
         raise HubError('INVALID_CONFIG', 'quota.cache_seconds 必须为 1–86400 的整数')
+    if 'near_limit_cache_seconds' in values:
+        near_limit_cache_seconds = values['near_limit_cache_seconds']
+        if type(near_limit_cache_seconds) is not int or not 1 <= near_limit_cache_seconds <= cache_seconds:
+            raise HubError('INVALID_CONFIG', 'quota.near_limit_cache_seconds 必须为 1–cache_seconds 的整数')
+    else:
+        near_limit_cache_seconds = min(DEFAULT_QUOTA_OPTIONS['near_limit_cache_seconds'], cache_seconds)
     timeout_seconds = _quota_number(
         values.get('timeout_seconds', DEFAULT_QUOTA_OPTIONS['timeout_seconds']),
-        'quota.timeout_seconds', 1, 120)
+        'quota.timeout_seconds', 1, 10)
     switch_cooldown_seconds = values.get('switch_cooldown_seconds', DEFAULT_QUOTA_OPTIONS['switch_cooldown_seconds'])
     if type(switch_cooldown_seconds) is not int or not 0 <= switch_cooldown_seconds <= 86400:
         raise HubError('INVALID_CONFIG', 'quota.switch_cooldown_seconds 必须为 0–86400 的整数')
@@ -506,6 +512,7 @@ def quota_options(root):
         'warn_percent': warn_percent,
         'block_percent': block_percent,
         'cache_seconds': cache_seconds,
+        'near_limit_cache_seconds': near_limit_cache_seconds,
         'timeout_seconds': timeout_seconds,
         'orca_cli': orca_cli,
         'auto_switch': auto_switch,

@@ -14,7 +14,7 @@ import time
 import traceback
 from pathlib import Path
 from .models import DEFAULT_PER_AGENT_CONCURRENCY, HubError, TERMINAL, redact
-from .quota import adapter_quota_pool, pool_provider
+from .quota import adapter_quota_provider
 from .store import WORKER_HELD_STATES
 from .workspaces import workspace_key
 
@@ -224,9 +224,11 @@ class SchedulerMixin:
                             'error_code': 'AGENT_UNAVAILABLE', 'error': '排队任务的执行器未配置'})
                     continue
                 if self._switching_providers and (not task.get('node_id') or task.get('node_id') == self.nodes.local_id):
-                    provider = pool_provider(adapter_quota_pool(self.adapters.get(agent)))
-                    if provider in self._switching_providers:
-                        continue
+                    adapter = self.adapters.get(agent)
+                    if adapter is not None and getattr(adapter, 'cancel_scope', None) != 'remote_hub_task':
+                        provider = adapter_quota_provider(adapter)
+                        if provider in self._switching_providers:
+                            continue
                 shared = self._shares_workspace(task)
                 if shared:
                     blocked = workspace_id in exclusive or workspace_id in writer_waiting

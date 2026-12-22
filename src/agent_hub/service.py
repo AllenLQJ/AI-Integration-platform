@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from .models import DEFAULT_GLOBAL_CONCURRENCY, HubError, TERMINAL, redact
 from . import quarantine
-from .quota import adapter_quota_pool, is_quota_error_text, pool_provider
+from .quota import QUOTA_FLOW_MAX_SECONDS, adapter_quota_pool, adapter_quota_provider, is_quota_error_text
 from .store import Store
 from .gateway import Gateway, result_fields
 from .workspaces import Workspaces, reject_cwd_in_hub_workspaces, validate_base_ref, workspace_key
@@ -117,10 +117,12 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             return self.wait_for_task(**arguments)
         if tool == 'claim_controller' or tool in self.CONTROLLED_TOOLS:
             if tool in {'continue_task', 'switch_executor'}:
-                self._prewarm_quota_for_call(tool, arguments)
+                flow_deadline = time.monotonic() + QUOTA_FLOW_MAX_SECONDS
+                self._prewarm_quota_for_call(tool, arguments, deadline=flow_deadline)
                 return self._run_with_quota_switch(
                     lambda allow_switch, switch_info: self._call_controlled(
-                        tool, arguments, _allow_quota_switch=allow_switch, _quota_switch_info=switch_info))
+                        tool, arguments, _allow_quota_switch=allow_switch, _quota_switch_info=switch_info),
+                    deadline=flow_deadline)
             return self._call_controlled(tool, arguments)
         if tool == 'list_agents':
             verbose = (arguments or {}).get('verbose', False)
@@ -168,7 +170,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if tool == 'submit_task':
             if not isinstance(arguments, dict):
                 raise HubError('INVALID_ARGUMENT', 'submit_task 参数不正确')
-            self._prewarm_quota_for_call(tool, arguments)
+            flow_deadline = time.monotonic() + QUOTA_FLOW_MAX_SECONDS
+            self._prewarm_quota_for_call(tool, arguments, deadline=flow_deadline)
             wid = arguments.get('work_item_id')
 
             def run_submit(allow_switch, switch_info):
@@ -177,7 +180,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                     return self._tool_submit_task(arguments, _allow_quota_switch=allow_switch,
                                                   _quota_switch_info=switch_info)
 
-            return self._run_with_quota_switch(run_submit)
+            return self._run_with_quota_switch(run_submit, deadline=flow_deadline)
         handler = self._locked_tools.get(tool)
         if handler is None:
             raise HubError('UNKNOWN_TOOL', '未知工具')
@@ -195,6 +198,14 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             return None
         return adapter_quota_pool(adapter)
 
+    def _local_adapter_provider(self, agent, node_id=None):
+        if not self._is_local_node(node_id):
+            return None
+        adapter = self.adapters.get(agent)
+        if adapter is None or getattr(adapter, 'cancel_scope', None) == 'remote_hub_task':
+            return None
+        return adapter_quota_provider(adapter)
+
     def _used_local_pools(self):
         pools = set()
         for name in self.adapters:
@@ -205,10 +216,10 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
 
     def _provider_has_active_tasks(self, provider):
         for active in self.active.values():
-            if pool_provider(self._local_adapter_pool(active.get('agent'))) == provider:
+            if self._local_adapter_provider(active.get('agent')) == provider:
                 return True
         for task in self.store.list({'running', 'waiting_for_user', 'cancelling'}):
-            if pool_provider(self._local_adapter_pool(task.get('agent'), task.get('node_id'))) == provider:
+            if self._local_adapter_provider(task.get('agent'), task.get('node_id')) == provider:
                 return True
         return False
 
@@ -243,7 +254,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             details['switch_hint'] = switch_hint
         raise HubError('QUOTA_EXHAUSTED', message, details)
 
-    def _prewarm_quota_for_call(self, tool, arguments):
+    def _prewarm_quota_for_call(self, tool, arguments, *, deadline=None):
         if self.quota_manager is None or not isinstance(arguments, dict):
             return
         request_id = arguments.get('request_id')
@@ -263,11 +274,18 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         elif tool == 'switch_executor':
             pool = self._local_adapter_pool(arguments.get('agent'))
         if pool is not None:
-            self.quota_manager.refresh_for_pool(pool)
+            self.quota_manager.refresh_for_pool(pool, deadline=deadline)
 
-    def _perform_quota_switch(self, signal):
+    def _perform_quota_switch(self, signal, *, deadline=None):
         provider = signal.plan.provider
-        with self._quota_switch_lock:
+        lock_timeout = -1 if deadline is None else max(0.0, deadline - time.monotonic())
+        acquired = (self._quota_switch_lock.acquire()
+                    if lock_timeout < 0 else self._quota_switch_lock.acquire(timeout=lock_timeout))
+        if not acquired:
+            return {'ok': False, 'reason': 'timeout',
+                    'from_label': signal.plan.from_label, 'to_label': signal.plan.to_label,
+                    'pool': signal.plan.pool}
+        try:
             with self.lock:
                 if self._provider_has_active_tasks(provider):
                     return {'ok': False, 'reason': 'active_tasks',
@@ -275,27 +293,33 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                             'pool': signal.plan.pool}
                 self._switching_providers.add(provider)
             try:
-                return self.quota_manager.execute_switch(signal.plan)
+                return self.quota_manager.execute_switch(signal.plan, deadline=deadline)
             finally:
                 with self.lock:
                     self._switching_providers.discard(provider)
                 self.scheduler_wakeup.set()
+        finally:
+            self._quota_switch_lock.release()
 
-    def _run_with_quota_switch(self, fn):
+    def _run_with_quota_switch(self, fn, *, deadline=None):
         try:
             return fn(True, None)
         except _QuotaSwitchNeeded as signal:
-            outcome = self._perform_quota_switch(signal)
+            outcome = self._perform_quota_switch(signal, deadline=deadline)
             if outcome.get('ok'):
                 return fn(False, outcome)
             with self.lock:
                 fresh = self.quota_manager.peek(signal.plan.pool)
                 status = fresh if fresh.get('state') == 'exhausted' else signal.quota_status
-                hint = ('当前有正在执行的 Antigravity 任务，请等它们结束后重试'
-                        if outcome.get('reason') == 'active_tasks' else None)
+                reason = outcome.get('reason')
+                hint = None
+                if reason == 'active_tasks':
+                    hint = '当前有正在执行的 Antigravity 任务，请等它们结束后重试'
+                elif reason == 'account_uncertain':
+                    hint = '切回原账号失败，当前活动账号不确定（account_uncertain），请手动确认后再试'
                 self._raise_quota_exhausted(
                     signal.plan.pool, status, signal.mode,
-                    switch_reason=outcome.get('reason'), switch_hint=hint)
+                    switch_reason=reason, switch_hint=hint)
 
     def _call_controlled(self, tool, arguments, *, _allow_quota_switch=False, _quota_switch_info=None):
         if any(k.startswith('_') for k in arguments):
@@ -826,15 +850,24 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                                  before_insert=lease_check, after_insert=on_create)
         self.verification.track(task)
         if quota_switch_info is not None:
-            self.store.event(task['id'], 'system', {
+            verified = quota_switch_info.get('verified', True)
+            verify_reason = quota_switch_info.get('verify_reason')
+            msg = (f"Antigravity {quota_switch_info['from_label']} → {quota_switch_info['to_label']}"
+                   f"（原因：{quota_switch_info['pool']} 额度已用尽）")
+            event_data = {
                 'event': 'quota_account_switched',
                 'pool': quota_switch_info['pool'],
                 'from_account': quota_switch_info['from_label'],
                 'to_account': quota_switch_info['to_label'],
                 'reason': 'pool_exhausted',
-                'message': (f"Antigravity {quota_switch_info['from_label']} → {quota_switch_info['to_label']}"
-                            f"（原因：{quota_switch_info['pool']} 额度已用尽）"),
-            })
+                'verified': bool(verified),
+            }
+            if not verified:
+                if verify_reason:
+                    event_data['verify_reason'] = verify_reason
+                msg += f'；切换后未能复核（{verify_reason or "unknown"}）'
+            event_data['message'] = msg
+            self.store.event(task['id'], 'system', event_data)
         if quota_forced_status is not None:
             self.store.event(task['id'], 'system', {
                 'event': 'quota_forced',
