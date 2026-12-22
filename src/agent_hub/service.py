@@ -476,6 +476,9 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         related_task_id = args.pop('related_task_id', None)
         controller_id = args.pop('controller_id', None)
         controller_epoch = args.pop('controller_epoch', None)
+        if (args.get('controller') is None and isinstance(controller_id, str)
+                and re.fullmatch(r'[A-Za-z0-9._-]{1,64}', controller_id)):
+            args['controller'] = controller_id  # dashboards filter by this label; the lease holder is who dispatched
         force_quota = args.pop('force_quota', False)
         if type(force_quota) is not bool:
             raise HubError('INVALID_ARGUMENT', 'force_quota 必须为布尔值')

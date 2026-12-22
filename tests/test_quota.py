@@ -28,6 +28,9 @@ from agent_hub.quota import (
 )
 from agent_hub.service import Service
 
+# Never drive the developer's real Orca window from tests.
+os.environ.pop('ORCA_CLI_COMMAND', None)
+
 
 FAKE_EMAIL_1 = 'secret-alpha@example-private.invalid'
 FAKE_EMAIL_2 = 'secret-beta@example-private.invalid'

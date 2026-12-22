@@ -358,6 +358,8 @@ class ControllerLeaseTests(unittest.TestCase):
                                    controller_epoch=lease['controller_epoch'])
         t = wi_client.dispatch('cli-req-1', 'fake', 'via client', str(self.root), 'read_only')
         self.assertIn('id', t)
+        # Dashboards filter by this label, so a dispatch outside MCP gets it from the lease.
+        self.assertEqual(self.service.store.get(t['id'])['controller'], 'cli-ctrl')
         # MCP submit_task forwards controller_id/controller_epoch.
         with patch.object(mcp_server, 'client', self.service):
             mcp_task = mcp_server.submit_task(
