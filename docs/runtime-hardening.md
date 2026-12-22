@@ -477,4 +477,15 @@ For unsandboxed executors (such as `os_sandbox: "off"` or `sandbox_mode: "danger
 Hub **cannot** reliably intercept arbitrary `rm -rf` or filesystem writes before execution;
 Hub intentionally does not install ineffective fake `rm` shims. Enforcing filesystem write
 boundaries requires OS sandboxing (Codex sandbox / Seatbelt) or container isolation
-(`isolation: "container"`, planned).
+(`isolation.kind = "container"`, see `docs/container-isolation.md`).
+
+## Known Limitation: Executor Processes After a Daemon SIGKILL
+
+A normal `stop` terminates executor process trees, and `stop --drain` waits for them. If the
+daemon itself is killed with SIGKILL (or crashes), running executor processes are **not**
+reaped: they continue until they finish and may still commit to their `hub/<task_id>` branch.
+After restart Hub marks those tasks `interrupted`, quarantines their workspaces and never
+redispatches them automatically. `scripts/batch.py candidate` rejects any task that is not
+`succeeded` or is quarantined (`hub-task-state`), so late commits cannot be landed through
+the batch flow. Check for leftover executor processes before running `clear-quarantine`.
+Verified on macOS on 2026-12-21 with a test daemon.
