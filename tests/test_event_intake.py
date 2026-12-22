@@ -3204,6 +3204,219 @@ class TestEventIntake(unittest.TestCase):
 
         self.assertEqual(self.store.get_event(event_id)["status"], "completed")
 
+    def test_completed_post_commit_error_does_not_overwrite_with_failed(self) -> None:
+        # Subcase A: transient get_event failure right after completed commit must not turn completed into failed
+        res1 = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Post-commit get_event fails"},
+            self.config,
+            now_ts=7700.0,
+        )
+        eid1 = res1["event"]["id"]
+        self.store.approve_event(eid1, self.config, actor="alice")
+        fake_client1 = _FakeHubClient(self.repo_path, "e9" * 16, "f9" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_get_event = self.store.get_event
+        get_calls = 0
+
+        def fail_get_after_pre_draft(ev_id: str) -> dict[str, Any]:
+            nonlocal get_calls
+            get_calls += 1
+            # 1st call: run_event initial load; 2nd call: pre-draft-pr assertion;
+            # 3rd call (only if update_run_result still calls get_event post-commit) fails!
+            if get_calls >= 3:
+                raise sqlite3.OperationalError("simulated post-commit get_event failure")
+            return real_get_event(ev_id)
+
+        with mock.patch.object(self.store, "get_event", side_effect=fail_get_after_pre_draft):
+            ei.run_event(
+                self.store,
+                self.config,
+                eid1,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-post-commit-get",
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client1,
+                wait_fn=fake_wait,
+            )
+        self.assertEqual(self.store.get_event(eid1)["status"], "completed")
+
+        # Subcase B: even if an exception is raised AFTER completed is committed, fallback _mark_failed must not overwrite it
+        res2 = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Post-commit error after completed"},
+            self.config,
+            now_ts=7710.0,
+        )
+        eid2 = res2["event"]["id"]
+        self.store.approve_event(eid2, self.config, actor="alice")
+        fake_client2 = _FakeHubClient(self.repo_path, "ea" * 16, "fa" * 16)
+        real_update = self.store.update_run_result
+
+        def commit_completed_then_raise(*args: Any, **kwargs: Any) -> Any:
+            updated = real_update(*args, **kwargs)
+            if kwargs.get("status") == "completed":
+                raise RuntimeError("simulated post-commit error")
+            return updated
+
+        with mock.patch.object(self.store, "update_run_result", side_effect=commit_completed_then_raise):
+            with self.assertRaises(RuntimeError):
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    eid2,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=self.tmp_dir / "draft-post-commit-err",
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client2,
+                    wait_fn=fake_wait,
+                )
+        self.assertEqual(self.store.get_event(eid2)["status"], "completed")
+
+    def test_mark_failed_does_not_overwrite_completed_or_needs_manual(self) -> None:
+        # 1. Completed event must not be overwritten by failed
+        r1 = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Guard completed terminal"},
+            self.config,
+            now_ts=7800.0,
+        )
+        eid1 = r1["event"]["id"]
+        self.store.approve_event(eid1, self.config, actor="alice")
+        self.store.claim_for_run(eid1, base_sha=self.base_sha)
+        self.store.update_run_result(eid1, status="completed")
+
+        res_completed = self.store.update_run_result(eid1, status="failed", last_error_code="SHOULD_NOT_OVERWRITE")
+        self.assertEqual(res_completed["status"], "completed")
+        self.assertIsNone(res_completed["last_error_code"])
+        self.assertEqual(self.store.get_event(eid1)["status"], "completed")
+
+        # 2. needs_manual event must not be overwritten by failed
+        r2 = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Guard needs_manual terminal"},
+            self.config,
+            now_ts=7810.0,
+        )
+        eid2 = r2["event"]["id"]
+        self.store.approve_event(eid2, self.config, actor="alice")
+        self.store.claim_for_run(eid2, base_sha=self.base_sha)
+        self.store.update_run_result(eid2, status="needs_manual", last_error_code="REVIEW_BASE_MISMATCH")
+
+        res_manual = self.store.update_run_result(eid2, status="failed", last_error_code="SHOULD_NOT_OVERWRITE")
+        self.assertEqual(res_manual["status"], "needs_manual")
+        self.assertEqual(res_manual["last_error_code"], "REVIEW_BASE_MISMATCH")
+        self.assertEqual(self.store.get_event(eid2)["status"], "needs_manual")
+
+        # 3. Running event transitions to failed normally
+        r3 = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Running to failed normal"},
+            self.config,
+            now_ts=7820.0,
+        )
+        eid3 = r3["event"]["id"]
+        self.store.approve_event(eid3, self.config, actor="alice")
+        self.store.claim_for_run(eid3, base_sha=self.base_sha)
+
+        res_failed = self.store.update_run_result(eid3, status="failed", last_error_code="DEV_TASK_FAILED")
+        self.assertEqual(res_failed["status"], "failed")
+        self.assertEqual(res_failed["last_error_code"], "DEV_TASK_FAILED")
+
+    def test_mark_failed_transient_write_error_retries_once_and_preserves_original_exception(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Mark failed transient write"},
+            self.config,
+            now_ts=7900.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+        fake_client = _FakeHubClient(self.repo_path, "eb" * 16, "fb" * 16)
+
+        def fail_dev_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "failed", "needs_user": False} for tid in task_ids]
+
+        real_update = self.store.update_run_result
+        failed_calls = 0
+
+        def fail_first_mark_failed(*args: Any, **kwargs: Any) -> Any:
+            nonlocal failed_calls
+            if kwargs.get("status") == "failed":
+                failed_calls += 1
+                if failed_calls == 1:
+                    raise sqlite3.OperationalError("transient lock on mark_failed")
+            return real_update(*args, **kwargs)
+
+        with mock.patch.object(self.store, "update_run_result", side_effect=fail_first_mark_failed):
+            with self.assertRaises(sqlite3.OperationalError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=self.tmp_dir / "draft-mark-failed-retry",
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fail_dev_wait,
+                )
+
+        self.assertIn("transient lock on mark_failed", str(ctx.exception))
+        self.assertEqual(failed_calls, 2)
+        ev_after = self.store.get_event(event_id)
+        self.assertEqual(ev_after["status"], "failed")
+        self.assertEqual(ev_after["last_error_code"], "DEV_TASK_FAILED")
+
+    def test_mark_needs_manual_write_failure_keeps_non_retryable_and_explains_manual(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Needs manual write fails"},
+            self.config,
+            now_ts=7950.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+        # Seed persisted review_base_sha different from current HEAD so Guard B triggers _mark_needs_manual
+        self.store.update_run_result(
+            event_id,
+            status="approved",
+            run_base_sha="0" * 40,
+            review_base_sha="0" * 40,
+            review_candidate_sha="1" * 40,
+        )
+        fake_client = _FakeHubClient(self.repo_path, "ec" * 16, "fc" * 16)
+        real_update = self.store.update_run_result
+        failed_written = False
+
+        def fail_needs_manual(*args: Any, **kwargs: Any) -> Any:
+            nonlocal failed_written
+            if kwargs.get("status") == "needs_manual":
+                raise sqlite3.OperationalError("readonly db on needs_manual")
+            if kwargs.get("status") == "failed":
+                failed_written = True
+            return real_update(*args, **kwargs)
+
+        with mock.patch.object(self.store, "update_run_result", side_effect=fail_needs_manual):
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    base_ref=self.base_sha,
+                    output_dir=self.tmp_dir / "draft-needs-manual-fail",
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                )
+
+        self.assertEqual(ctx.exception.code, "REVIEW_BASE_MISMATCH")
+        self.assertIn("人工", ctx.exception.message)
+        self.assertIn("needs_manual", ctx.exception.message)
+        self.assertFalse(failed_written)
+        ev_after = self.store.get_event(event_id)
+        self.assertNotEqual(ev_after["status"], "failed")
+        self.assertEqual(ev_after["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()

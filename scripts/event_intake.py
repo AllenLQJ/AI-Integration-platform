@@ -1160,7 +1160,8 @@ class IntakeStore:
                 if status == "rate_limited":
                     raise IntakeError("RATE_LIMITED", f"事件 {event_id} 仍在限流队列中，请先执行 drain-queue")
                 raise IntakeError("INVALID_STATE", f"事件 {event_id} 当前状态为 {status!r}，无法批准")
-        updated = self.get_event(event_id)
+            updated_row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            updated = self._row_to_event(updated_row)
         self.record_audit("approve", event_id=event_id, actor=actor, details={"note": note}, now_ts=ts)
         return updated
 
@@ -1197,7 +1198,8 @@ class IntakeStore:
                     raise IntakeError("EVENT_NOT_FOUND", f"未找到事件: {event_id}")
                 status = row["status"]
                 raise IntakeError("INVALID_STATE", f"事件 {event_id} 当前状态为 {status!r}，无法拒绝")
-        updated = self.get_event(event_id)
+            updated_row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            updated = self._row_to_event(updated_row)
         self.record_audit("reject", event_id=event_id, actor=actor, details={"reason": reason}, now_ts=ts)
         return updated
 
@@ -1271,12 +1273,39 @@ class IntakeStore:
         review_request_id: str | None = None,
         draft_dir: str | None = None,
         last_error_code: str | None = None,
+        expected_status: str | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now_ts is None else now_ts
+        effective_expected_status = expected_status
+        if effective_expected_status is None and status == "failed":
+            effective_expected_status = "running"
+
+        where_clause = "WHERE id = ?"
+        params: list[Any] = [
+            status,
+            work_item_id,
+            controller_id,
+            controller_epoch,
+            run_base_sha,
+            dev_task_id,
+            review_task_id,
+            review_checkout_dir,
+            review_candidate_sha,
+            review_base_sha,
+            review_request_id,
+            draft_dir,
+            last_error_code,
+            ts,
+            event_id,
+        ]
+        if effective_expected_status is not None:
+            where_clause += " AND status = ?"
+            params.append(effective_expected_status)
+
         with self._connect() as conn:
             conn.execute(
-                """
+                f"""
                 UPDATE events
                 SET status = ?,
                     work_item_id = COALESCE(NULLIF(work_item_id, ''), ?),
@@ -1292,27 +1321,15 @@ class IntakeStore:
                     draft_dir = COALESCE(?, draft_dir),
                     last_error_code = COALESCE(?, last_error_code),
                     updated_at = ?
-                WHERE id = ?
+                {where_clause}
                 """,
-                (
-                    status,
-                    work_item_id,
-                    controller_id,
-                    controller_epoch,
-                    run_base_sha,
-                    dev_task_id,
-                    review_task_id,
-                    review_checkout_dir,
-                    review_candidate_sha,
-                    review_base_sha,
-                    review_request_id,
-                    draft_dir,
-                    last_error_code,
-                    ts,
-                    event_id,
-                ),
+                params,
             )
-        return self.get_event(event_id)
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if row is None:
+                raise IntakeError("EVENT_NOT_FOUND", f"未找到事件: {event_id}")
+            event = self._row_to_event(row)
+        return event
 
 
 # ---------------------------------------------------------------------------
@@ -2387,6 +2404,7 @@ def run_event(
             review_base_sha=persisted_review_base_sha,
             review_request_id=persisted_review_request_id,
             last_error_code=error_code,
+            expected_status="running",
         )
         status_finalized = True
 
