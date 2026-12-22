@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {duration, relationLabel, shortId, stepText, counts, isStalled, resolutionLabel, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
+import {duration, relationLabel, shortId, stepText, counts, isStalled, resolutionLabel, runningCard, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
 
 test('duration formats elapsed time compactly', () => {
   assert.equal(duration(0), '0:00');
@@ -41,4 +41,21 @@ test('resolution labels distinguish controller notes from follow-up tasks', () =
   assert.deepEqual(resolutionLabel({by: 'followup', task_id: '3ba76d718e674dae'}), {text: '已跟进', hint: '后续任务 3ba76d71'});
   assert.equal(resolutionLabel(null), null);
   assert.equal(resolutionLabel({by: 'other'}), null);
+});
+
+test('running cards show a branch line only for tasks that have a branch', t => {
+  // Like the DOM, append() turns anything that is not a node (null included) into text.
+  class Node {
+    constructor() { this.children = []; this.style = {}; }
+    get firstChild() { return this.children[0]; }
+    get textContent() { return this.children.map(c => c instanceof Node ? c.textContent : c).join(''); }
+    setAttribute() {}
+    append(...items) { this.children.push(...items.map(item => item instanceof Node ? item : String(item))); }
+  }
+  const saved = {Node: globalThis.Node, document: globalThis.document};
+  t.after(() => Object.assign(globalThis, saved));
+  Object.assign(globalThis, {Node, document: {createElement: () => new Node()}});
+  const card = {agent: 'codex', mode: 'read_only', relation: 'review', title: '审核', elapsed: 5, timeout_seconds: 60, created: 100};
+  assert.doesNotMatch(runningCard(card, new Map(), 101).textContent, /null|undefined/);
+  assert.match(runningCard({...card, mode: 'edit_worktree', branch: {name: 'hub/x'}}, new Map(), 101).textContent, /⎇ hub\/x/);
 });

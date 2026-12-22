@@ -70,7 +70,7 @@ function branchLine(branch) {
   return line;
 }
 
-function runningCard(card, models, now) {
+export function runningCard(card, models, now) {
   const stalled = isStalled(card, now);
   const el = h('article', {class: `lv-card${card.relation === 'review' ? ' review' : ''}${stalled ? ' stalled' : ''}`}, header(card, models));
   const progress = h('div', {class: 'lv-progress'}, h('i'));
@@ -83,7 +83,8 @@ function runningCard(card, models, now) {
   }
   if (card.message?.text) el.append(h('div', {class: 'lv-say'}, h('span', {class: 'lbl'}, '最新发言'), card.message.text));
   if (!step && !card.message) el.append(h('div', {class: 'lv-warnline lv-faint'}, '该执行器尚未上报过程事件'));
-  el.append(branchLine(card.branch));
+  const branch = branchLine(card.branch);
+  if (branch) el.append(branch);
   if (stalled) el.append(h('div', {class: 'lv-warnline'}, `⚠ 已 ${duration(now - (card.last_event_at || card.created))} 无新事件`));
   if (card.steps?.length > 1) {
     el.append(h('details', {}, h('summary', {}, `最近 ${card.steps.length} 步`),
