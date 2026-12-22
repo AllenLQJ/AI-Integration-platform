@@ -22,6 +22,17 @@
   "git_guard": {
     "enabled": true
   },
+  "quota": {
+    "enabled": false,
+    "warn_percent": 80,
+    "block_percent": 95,
+    "cache_seconds": 300,
+    "timeout_seconds": 10,
+    "orca_cli": null,
+    "auto_switch": false,
+    "switch_below_percent": 80,
+    "switch_cooldown_seconds": 1800
+  },
   "agents": {
     "remote-worker": {
       "enabled": false,

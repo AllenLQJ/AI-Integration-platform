@@ -1,4 +1,5 @@
 import json
+import math
 import re
 import os
 from pathlib import Path
@@ -12,6 +13,7 @@ from .container import parse_container_isolation
 from .git_guard import ensure_git_guard, git_guard_supported
 from .models import (DEFAULT_GLOBAL_CONCURRENCY, DEFAULT_WORKSPACE_ISOLATION,
                      WORKSPACE_ISOLATIONS, HubError)
+from .quota import DEFAULT_QUOTA_OPTIONS, QUOTA_POOLS
 
 
 DEFAULT_CODEX_MODEL = 'gpt-6.3-astra'
@@ -217,7 +219,7 @@ def _build_plugin(name, item, root, git_guard_dir=None):
 def _build_command(name, item, root, git_guard_dir=None):
     from .adapters.command import Command
     from .plugins import ValidatedExecutor, plugin_context
-    options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation'}}
+    options = {k: v for k, v in item.items() if k not in {'kind', 'enabled', 'isolation', 'quota_pool'}}
     return ValidatedExecutor(Command(options, plugin_context(name, root)), 'command')
 
 
@@ -261,6 +263,11 @@ def adapters(root):
         if not isinstance(item, dict) or type(item.get('enabled', True)) is not bool:
             raise HubError('INVALID_CONFIG', 'Each agent requires an object and boolean enabled')
         _validate_sandbox_keys(name, item, _sandbox_agent_type(name, item))
+        if 'quota_pool' in item:
+            pool_val = item['quota_pool']
+            if pool_val is not None and (not isinstance(pool_val, str) or pool_val not in QUOTA_POOLS):
+                raise HubError('INVALID_CONFIG',
+                               f'agents.{name}.quota_pool 必须为 null 或支持的池 ID（{", ".join(sorted(QUOTA_POOLS))}）')
         if not item.get('enabled', True):
             continue
         if name in RETIRED_EXECUTORS and item.get('kind') is None:
@@ -284,6 +291,8 @@ def adapters(root):
         container_cfg = _configured_container_isolation(name, items[name])
         if container_cfg is not None:
             adapter.container_isolation = container_cfg
+        if 'quota_pool' in items[name]:
+            adapter.quota_pool = items[name]['quota_pool']
     return result
 
 
@@ -441,3 +450,65 @@ def quick_check_options(root):
     if type(ruff) is not bool:
         raise HubError('INVALID_CONFIG', 'quick_check.ruff 必须为布尔值')
     return {'enabled': enabled, 'timeout_seconds': timeout_seconds, 'ruff': ruff}
+
+
+def _quota_number(value, label, low, high, *, allow_low=True, allow_high=True):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise HubError('INVALID_CONFIG', f'{label} 必须为有限数值')
+    if (value < low if allow_low else value <= low) or (value > high if allow_high else value >= high):
+        raise HubError('INVALID_CONFIG', f'{label} 超出允许范围')
+    return value
+
+
+def quota_options(root):
+    """quota: subscription quota pre-dispatch check and optional Antigravity account switch."""
+    path = Path(root) / 'config.json'
+    config = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    if not isinstance(config, dict):
+        raise HubError('INVALID_CONFIG', 'config must be an object')
+    values = config.get('quota', {})
+    allowed = set(DEFAULT_QUOTA_OPTIONS)
+    if not isinstance(values, dict) or set(values) - allowed:
+        raise HubError('INVALID_CONFIG', 'quota 必须为对象，且仅含受支持的额度配置字段')
+    enabled = values.get('enabled', DEFAULT_QUOTA_OPTIONS['enabled'])
+    if type(enabled) is not bool:
+        raise HubError('INVALID_CONFIG', 'quota.enabled 必须为布尔值')
+    auto_switch = values.get('auto_switch', DEFAULT_QUOTA_OPTIONS['auto_switch'])
+    if type(auto_switch) is not bool:
+        raise HubError('INVALID_CONFIG', 'quota.auto_switch 必须为布尔值')
+    warn_percent = _quota_number(
+        values.get('warn_percent', DEFAULT_QUOTA_OPTIONS['warn_percent']),
+        'quota.warn_percent', 0, 100, allow_low=False, allow_high=False)
+    block_percent = _quota_number(
+        values.get('block_percent', DEFAULT_QUOTA_OPTIONS['block_percent']),
+        'quota.block_percent', 0, 100, allow_low=False, allow_high=True)
+    if not warn_percent < block_percent:
+        raise HubError('INVALID_CONFIG', 'quota.warn_percent 必须严格小于 quota.block_percent')
+    switch_below_percent = _quota_number(
+        values.get('switch_below_percent', DEFAULT_QUOTA_OPTIONS['switch_below_percent']),
+        'quota.switch_below_percent', 0, 100, allow_low=False, allow_high=True)
+    if not switch_below_percent <= warn_percent:
+        raise HubError('INVALID_CONFIG', 'quota.switch_below_percent 必须小于等于 quota.warn_percent')
+    cache_seconds = values.get('cache_seconds', DEFAULT_QUOTA_OPTIONS['cache_seconds'])
+    if type(cache_seconds) is not int or not 1 <= cache_seconds <= 86400:
+        raise HubError('INVALID_CONFIG', 'quota.cache_seconds 必须为 1–86400 的整数')
+    timeout_seconds = _quota_number(
+        values.get('timeout_seconds', DEFAULT_QUOTA_OPTIONS['timeout_seconds']),
+        'quota.timeout_seconds', 1, 120)
+    switch_cooldown_seconds = values.get('switch_cooldown_seconds', DEFAULT_QUOTA_OPTIONS['switch_cooldown_seconds'])
+    if type(switch_cooldown_seconds) is not int or not 0 <= switch_cooldown_seconds <= 86400:
+        raise HubError('INVALID_CONFIG', 'quota.switch_cooldown_seconds 必须为 0–86400 的整数')
+    orca_cli = values.get('orca_cli', DEFAULT_QUOTA_OPTIONS['orca_cli'])
+    if orca_cli is not None and (not isinstance(orca_cli, str) or not orca_cli.strip()):
+        raise HubError('INVALID_CONFIG', 'quota.orca_cli 必须为 null 或非空字符串')
+    return {
+        'enabled': enabled,
+        'warn_percent': warn_percent,
+        'block_percent': block_percent,
+        'cache_seconds': cache_seconds,
+        'timeout_seconds': timeout_seconds,
+        'orca_cli': orca_cli,
+        'auto_switch': auto_switch,
+        'switch_below_percent': switch_below_percent,
+        'switch_cooldown_seconds': switch_cooldown_seconds,
+    }

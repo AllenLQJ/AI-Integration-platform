@@ -89,6 +89,17 @@ def _validated_agy_write_rules():
     return tuple(rules)
 
 
+def _antigravity_quota_pool(model):
+    if not isinstance(model, str):
+        return None
+    lower = model.strip().lower()
+    if lower.startswith('gemini-'):
+        return 'antigravity_gemini'
+    if lower.startswith(('claude-', 'gpt-')):
+        return 'antigravity_claude_gpt'
+    return None
+
+
 class Antigravity(CLI):
     """Hub executor for Google Antigravity CLI.
 
@@ -130,6 +141,7 @@ class Antigravity(CLI):
         if not isinstance(os_sandbox, str) or os_sandbox not in {'seatbelt', 'off'}:
             raise HubError('INVALID_CONFIG', 'Antigravity os_sandbox 必须为 seatbelt 或 off')
         self.model = model
+        self.quota_pool = _antigravity_quota_pool(model)
         self.os_sandbox = os_sandbox
         merged = dict(env or {})
         agy_env_path = os.environ.get('AGENT_HUB_AGY_ENV', str(Path.home() / '.agent-hub' / 'agy.env'))

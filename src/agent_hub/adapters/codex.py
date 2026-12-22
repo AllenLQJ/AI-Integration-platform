@@ -148,6 +148,8 @@ class Codex(CLI):
       with ``SANDBOX_UNAVAILABLE`` rather than silently skipping protection.
     """
 
+    quota_pool = 'codex'
+
     def _effective_sandbox_mode(self, mode):
         if mode == 'read_only':
             return 'danger-full-access' if self._unsandboxed_readonly() else 'read-only'
@@ -397,7 +399,7 @@ class Codex(CLI):
         return super().failure_detail(out, err)
 
     def parse(self, output):
-        answer, session, completed = [], None, False
+        answer, session, completed, usage = [], None, False, None
         for line in output.splitlines():
             try:
                 event = json.loads(line)
@@ -406,7 +408,11 @@ class Codex(CLI):
             if not isinstance(event, dict):
                 continue
             if event.get('type') == 'thread.started': session = event.get('thread_id')
-            if event.get('type') == 'turn.completed': completed = True
+            if event.get('type') == 'turn.completed':
+                completed = True
+                raw_usage = event.get('usage')
+                if isinstance(raw_usage, dict):
+                    usage = {k: v for k, v in raw_usage.items() if type(v) is int}
             if event.get('type') == 'turn.failed':
                 msg = _extract_error_message(event)
                 raise HubError('CLI_FAILED', f'Codex turn.failed: {msg}' if msg else 'Codex turn.failed')
@@ -415,4 +421,7 @@ class Codex(CLI):
                 answer.append(item.get('text', ''))
         if not completed:
             raise HubError('INVALID_OUTPUT', 'Codex 没有返回完成事件')
-        return {'answer': '\n'.join(answer), 'session_id': session}
+        parsed = {'answer': '\n'.join(answer), 'session_id': session}
+        if usage is not None:
+            parsed['usage'] = usage
+        return parsed

@@ -83,6 +83,7 @@ class CLI:
     capabilities = ['read_only', 'edit_worktree', 'continue']
     default_isolation = 'worktree'
     supported_isolation = ('worktree',)
+    quota_pool = None
 
     def __init_subclass__(cls, **kwargs):
         super().__init_subclass__(**kwargs)

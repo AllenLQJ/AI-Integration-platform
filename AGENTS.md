@@ -18,7 +18,7 @@
 - `src/agent_hub/adapters/`：执行器适配器（`codex`、`claude`、`antigravity`、`muse`、`remote`、`command` 等）
 - `src/agent_hub/dashboard.py`、`src/agent_hub/dashboard_http.py`、`src/agent_hub/dashboard_live.py`、`src/agent_hub/dashboard_chains.py`、`src/agent_hub/dashboard_timeline.py`：本机只读看板后端与 HTTP API（静态资源在 `src/agent_hub/dashboard_static/`）
 - `src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/plugins.py`、`src/agent_hub/prune.py`、`src/agent_hub/quarantine.py`：进程生命周期（含凭据环境变量剔除）、macOS 沙箱、插件加载白名单、清理与工作区隔离
-- `src/agent_hub/git_guard.py`（git PATH shim，尽力而为）、`src/agent_hub/container.py`（可选容器隔离，默认关）、`src/agent_hub/quick_check.py`（编辑任务收尾快检，仅报告）
+- `src/agent_hub/git_guard.py`（git PATH shim，尽力而为）、`src/agent_hub/container.py`（可选容器隔离，默认关）、`src/agent_hub/quick_check.py`（编辑任务收尾快检，仅报告）、`src/agent_hub/quota.py`（派发前订阅额度读取、缓存与可选 Antigravity 账号切换，默认关）
 
 ## 2. 核心不变量与禁止事项
 
@@ -48,7 +48,7 @@
 - `docs/architecture/`：核心架构索引（`docs/architecture/README.md`、`docs/architecture/task-state-machine.md`、`docs/architecture/controller-lease.md`、`docs/architecture/batch-flow.md`）
 - `docs/runtime-hardening.md`：运行时环境变量、SQLite 并发、插件白名单、进程/Git 加固
 - `docs/dashboard.md`：本机只读看板使用、Orca 自动打开与实时/任务链视图说明
-- `docs/container-isolation.md`、`docs/overnight.md`、`docs/event-intake.md`、`docs/retro.md`：容器隔离、过夜队列、事件接入与复盘工具
+- `docs/container-isolation.md`、`docs/overnight.md`、`docs/event-intake.md`、`docs/retro.md`、`docs/quota.md`：容器隔离、过夜队列、事件接入、复盘与订阅额度预检
 - `skills/plan-code-review-workflow/`：多模型协作流程（含 `skills/plan-code-review-workflow/SKILL.md`、`skills/plan-code-review-workflow/references/executors.md`、`skills/plan-code-review-workflow/references/batch-mode.md`）
 
 ## 5. 核心模块的审核要求

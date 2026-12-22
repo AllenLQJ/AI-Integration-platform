@@ -8,6 +8,7 @@ page's data-hub-* attributes, never from UI text.
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -15,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 BOARD_RE = re.compile(r'http://127\.0\.0\.1:(\d{1,5})/dashboard/(live\.html|live)?(\?[^#]*)?(#.*)?')
 WAIT_SECONDS = 12.0
+DEFAULT_MACOS_ORCA_CLI = '/Applications/Orca.app/Contents/Resources/bin/orca'
 
 
 class OrcaBoardError(Exception):
@@ -31,6 +33,28 @@ def default_controller(cwd=None):
 def orca_cli():
     cli = os.environ.get('ORCA_CLI_COMMAND')
     return cli if cli and Path(cli).is_file() else None
+
+
+def resolve_orca_cli(configured=None):
+    """Locate the Orca CLI: configured path -> ORCA_CLI_COMMAND -> PATH -> macOS app bundle.
+
+    When an explicit path is configured, do not fall back to other locations so
+    misconfiguration or test isolation never invokes an unintended binary.
+    """
+    if configured is not None:
+        if not isinstance(configured, str) or not configured.strip():
+            return None
+        path = Path(os.path.expanduser(configured))
+        return str(path) if path.is_file() else None
+    env_cli = orca_cli()
+    if env_cli:
+        return env_cli
+    found = shutil.which('orca')
+    if found and Path(found).is_file():
+        return found
+    if Path(DEFAULT_MACOS_ORCA_CLI).is_file():
+        return DEFAULT_MACOS_ORCA_CLI
+    return None
 
 
 def _orca(cli, args, cwd, timeout=20):

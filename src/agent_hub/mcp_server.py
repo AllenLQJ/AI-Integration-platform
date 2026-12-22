@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from pydantic import StrictFloat, StrictInt
+from pydantic import StrictBool, StrictFloat, StrictInt
 from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 from .client import Client
@@ -98,7 +98,8 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
                 node_id: str | None = None, work_item_id: str | None = None,
                 relation: str | None = None, related_task_id: str | None = None,
                 controller: str | None = None, base_ref: str | None = None,
-                controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
+                controller_id: str | None = None, controller_epoch: StrictInt | None = None,
+                force_quota: StrictBool = False) -> dict:
     """提交后台任务并立即返回 ID。同一个 request_id 和内容幂等。
 
     必须提供 work_item_id（先 create_work_item）。缺失返回 WORK_ITEM_REQUIRED，不会静默创建根任务。
@@ -113,11 +114,14 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。
     controller_id / controller_epoch：当 work_item_id 已有工作项租约时须提供匹配值，否则报 CONTROLLER_STALE 且不创建任务；
     同一 request_id 且内容相同的重放直接返回原任务（不查租约，且 controller_id/epoch 不进入幂等摘要）。
-    base_ref：edit_worktree 可选，指定建工作区的基线 ref 或 SHA，默认 HEAD；其他模式、远程节点，以及不在本机 Hub worktree 执行的执行器（远程 Hub、workspace=remote_machine 的插件）传入会报 INVALID_ARGUMENT。"""
+    base_ref：edit_worktree 可选，指定建工作区的基线 ref 或 SHA，默认 HEAD；其他模式、远程节点，以及不在本机 Hub worktree 执行的执行器（远程 Hub、workspace=remote_machine 的插件）传入会报 INVALID_ARGUMENT。
+    force_quota：可选布尔值（默认 false）；为 true 时跳过订阅额度用尽拦截（不触发账号切换），不进入幂等摘要；false 时不发送以兼容旧 Hub。"""
     arguments = dict(locals())
     for optional_key in ('base_ref', 'controller_id', 'controller_epoch'):
         if arguments[optional_key] is None:
             arguments.pop(optional_key)  # Unset: keep the request identical to older Hubs.
+    if not arguments['force_quota']:
+        arguments.pop('force_quota')  # Default false: omit for older Hubs.
     automatic = controller is None
     if automatic:
         arguments['controller'] = default_controller()
@@ -238,13 +242,14 @@ def get_result(task_id: str, include_diff: bool = False) -> dict:
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def continue_task(request_id: str, task_id: str, prompt: str, timeout_seconds: int = 1800,
                   acceptance: dict | None = None, controller_id: str | None = None,
-                  controller_epoch: StrictInt | None = None) -> dict:
+                  controller_epoch: StrictInt | None = None, force_quota: StrictBool = False) -> dict:
     """续接原生会话并创建子任务，保留旧结果和同一工作区；已被续接的验收尝试返回 ATTEMPT_SUPERSEDED。
 
     可选 acceptance 仅作用于新子任务（不追改旧 attempt）；省略则继承父任务验收。
+    可选 force_quota（默认 false）：为 true 时跳过订阅额度用尽拦截（不触发账号切换），不进入幂等摘要；false 时不发送以兼容旧 Hub。
     需刷新 MCP／新客户端后可见本参数。安全原生验收写入口不暴露给模型 MCP。
     """
-    args = {k: v for k, v in locals().items() if v is not None}
+    args = {k: v for k, v in locals().items() if v is not None and (k != 'force_quota' or v)}
     return invoke('continue_task', args)
 
 
@@ -339,9 +344,16 @@ def claim_controller(request_id: str, task_id: str, controller_id: str) -> dict:
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def switch_executor(request_id: str, task_id: str, agent: str, mode: str, prompt: str,
-                    controller_id: str | None = None, controller_epoch: StrictInt | None = None) -> dict:
-    """从当前已终止尝试交接到新执行器，不复用原生 session_id。"""
-    return invoke('switch_executor', locals())
+                    controller_id: str | None = None, controller_epoch: StrictInt | None = None,
+                    force_quota: StrictBool = False) -> dict:
+    """从当前已终止尝试交接到新执行器，不复用原生 session_id。
+
+    可选 force_quota（默认 false）：为 true 时跳过订阅额度用尽拦截（不触发账号切换），不进入幂等摘要；false 时不发送以兼容旧 Hub。
+    """
+    args = dict(locals())
+    if not args['force_quota']:
+        args.pop('force_quota')
+    return invoke('switch_executor', args)
 
 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))

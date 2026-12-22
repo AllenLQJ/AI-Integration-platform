@@ -12,8 +12,9 @@ from urllib.parse import urlsplit, parse_qs
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from .config import adapters, daemon_options, private_dir, scheduler_options
+from .config import adapters, daemon_options, private_dir, quota_options, scheduler_options
 from .models import HubError
+from .quota import OrcaQuotaSource, QuotaManager
 from .service import Service
 
 MAX_HTTP_THREADS = int(os.environ.get('AGENT_HUB_MAX_HTTP_THREADS', '64'))
@@ -410,7 +411,12 @@ def run(root):
         from . import build_info
         build = build_info.capture()
         build_info.preload_runtime_modules()
-        service = Service(root, adapters(root), **scheduler_options(root))
+        quota_cfg = quota_options(root)
+        quota_manager = None
+        if quota_cfg['enabled']:
+            source = OrcaQuotaSource(orca_cli=quota_cfg['orca_cli'], timeout_seconds=quota_cfg['timeout_seconds'])
+            quota_manager = QuotaManager(source, options=quota_cfg)
+        service = Service(root, adapters(root), quota_manager=quota_manager, **scheduler_options(root))
         service.build = build
         port = daemon_options(root)['port']
         try:
