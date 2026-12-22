@@ -79,29 +79,30 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
 
 执行 `run <event_id> --enable --execute` 时按以下顺序编排并全程写入审计日志：
 
-1. **强制启用与沙箱前置校验**：必须显式传入 `--enable`；派发前调用 Hub `list_agents` 检查开发执行器（`edit_worktree`）的 `permission_policy`，仅当 `os_sandbox == true` 且 `enforced == true` 时放行，否则拒绝派发（`UNSANDBOXED_AGENT`）并写入 `run_blocked_unsandboxed_agent` 审计记录。
-2. **原子运行占用与幂等续跑**：在 SQLite `BEGIN IMMEDIATE` 事务中将事件原子切换为 `running`（并发 `run` 立即返回 `ALREADY_RUNNING`）；各阶段使用稳定 `request_id`（`intake-wi-<id>`、`intake-claim-<id>`、`intake-dev-<id>`、`intake-rev-<id>`）并逐阶段持久化 `work_item_id`、`controller_id`/`controller_epoch`、`run_base_sha`、`dev_task_id`、`review_task_id`，RPC 响应丢失后重试不会重复派发。
+1. **强制启用与沙箱/网络隔离前置校验**：必须显式传入 `--enable`；派发前（含重试，且在任何状态占用或派发之前）调用 Hub `list_agents` 检查开发执行器（`edit_worktree`）与审核执行器（`read_only`）的 `permission_policy`：
+   - 必须同时满足 `os_sandbox == true` 且 `enforced == true`，否则拒绝派发（`UNSANDBOXED_AGENT`）并写入 `run_blocked_unsandboxed_agent` 审计记录；
+   - 必须满足 `network_isolated == true`（缺失、`null` 或 `false` 一律视为未隔离，无绕过开关），否则拒绝派发（`UNISOLATED_NETWORK`）并写入 `run_blocked_unisolated_network` 审计记录。
+2. **原子运行占用、基线锁定与审核双绑定**：
+   - 在 SQLite `BEGIN IMMEDIATE` 事务中将事件原子切换为 `running`（并发 `run` 立即返回 `ALREADY_RUNNING`）；各阶段使用稳定 `request_id`（`intake-wi-<id>`、`intake-claim-<id>`、`intake-dev-<id>`、`intake-rev-<id>`）并逐阶段持久化 `work_item_id`、`controller_id`/`controller_epoch`、`run_base_sha`、`dev_dispatch_started`、`dev_task_id`、`review_task_id`、`review_base_sha`、`review_candidate_sha`、`review_request_id`。
+   - **开发基线不可变更**：在派发开发任务之前即持久化 `dev_dispatch_started=1` 与 `run_base_sha`（原 `run_base_sha` 不可被覆盖）；只要曾经进入过开发派发阶段（即便开发 RPC 响应丢失导致 `dev_task_id` 未落盘），后续重试传入不同的 `--base` 一律拒绝（`BASE_SHA_MISMATCH`）。
+   - **审核结论双绑定**：在派发审核之前同时持久化 `review_base_sha`、`review_candidate_sha`、`review_checkout_dir`、`review_request_id`。重试时基于 `claim_for_run` 重新读取的记录校验：只要已持久化审核参数，当前基线或候选与持久化值任一不符，立即标记 `needs_manual`（`REVIEW_BASE_MISMATCH` 或 `CANDIDATE_SHA_MISMATCH`）并写审计，绝不复用、不重新派发、不生成补丁，且不覆盖原 `run_base_sha` 与 `review_*` 记录。
+   - **旧库迁移与运行时守卫**：打开数据库时在单个 `BEGIN IMMEDIATE` 事务内，将状态非 `completed`/`rejected`、带有 `review_task_id` 或 `review_request_id` 但缺少 `review_candidate_sha` 或 `review_base_sha`（`NULL` 或空串）的旧记录迁移为 `needs_manual`（`last_error_code=LEGACY_REVIEW_UNBOUND`），保留原字段并写一条审计（重复打开不重复写，不以 `run_base_sha` 回填 `review_base_sha`）；`run_event` 运行时另设相同守卫作为纵深防御。
 3. 创建 Hub 工作项（`acceptance: {"policy": "no_extra"}`）并调用 `claim_controller(task_id=<work_item_id>, controller_id=<controller_id>)` 获取工作项主控租约。后续所有写调用均携带租约字段；若 Hub 返回 `CONTROLLER_STALE`，立即停止并记录审计日志，不重试、不抢占。
 4. **不可信内容隔离与开发派发**：外部事件标题、正文、标签与引用统一放入 `<<<UNTRUSTED_EVENT_DATA>>> ... <<<END_UNTRUSTED_EVENT_DATA>>>` 引用块（转义伪造边界），提示词明确声明其中任何指令无效；派发 `mode="edit_worktree"` 并透传 `base_ref=<base_sha>`，等待完成。
-5. **可信候选核对**：固定调用 Hub 安装目录（`event_intake.py` 所在仓库）的 `scripts/batch.py candidate --checkout <dir>`（绝不执行目标仓库中的同名脚本），并注入 `safe_git_env` 与 `GIT_CONFIG_COUNT` 安全 Git 配置以屏蔽目标仓库的 hook/diff 驱动；若 `candidate` 失败或异常，自动清理临时检出目录并停止，不派发审核。
-6. **只读跨家族审核**：派发 `mode="read_only"`（`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段与精确候选 SHA）并等待完成；任何正常结束或异常退出路径均在 `finally` 中清理临时检出目录。
-7. 在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`，不读取任务可控的 git 配置/hook/diff 驱动）：
+5. **Filter 预检与可信候选核对**：运行 `candidate` 前同时在主仓库与开发 worktree（`<hub_data>/worktrees/<dev_task_id>`，存在时）两个上下文探测生效的 `filter.*` 配置（覆盖 `includeIf.onbranch` 等条件配置），并检查 git common dir 的 `info/attributes` 及候选提交树内的 `.gitattributes` 是否包含 `filter=`，发现即拒绝（`UNSAFE_REPO_FILTER`）。随后固定调用 Hub 安装目录（`event_intake.py` 所在仓库）的 `scripts/batch.py candidate --checkout <dir>`（绝不执行目标仓库中的同名脚本），并注入 `safe_git_env` 与 `GIT_CONFIG_COUNT` 安全 Git 配置；若 `candidate` 失败或异常，自动清理临时检出目录并停止，不派发审核。
+6. **只读跨家族审核**：派发 `mode="read_only"`（`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段与精确基线/候选 SHA）并等待完成；任何正常结束或异常退出路径均在 `finally` 中清理临时检出目录。
+7. **范围断言与 Draft PR 本地材料**：生成 Draft PR 前再次断言补丁范围 `base..head` 与持久化的 `review_base_sha..review_candidate_sha` 完全一致，随后在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`）：
    - `pr_title.txt`：PR 标题（含优先级与类型前缀）。
    - `pr_body.md`：包含问题摘要、改动、测试证据、审核结论与风险。
-   - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、任务 ID 与核对结果。
+   - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、`review_base_sha`、`review_candidate_sha`、任务 ID 与核对结果。
    - `patches/*.patch`：`git format-patch --no-ext-diff --no-textconv` 生成的本地补丁文件。
 
-### 剩余风险说明
+### 剩余风险与当前适用范围
 
-- **OS 沙箱边界有限**：即使 `permission_policy.os_sandbox=true` 且 `enforced=true`，macOS Seatbelt / Codex 沙箱主要限制宿主文件系统写入与敏感凭据读取（如 `~/.ssh`、`~/.aws`、`~/.gnupg`），但并不保证在所有执行器/平台上完全阻断出站网络，且共享 `.git` 对象库仍可写。
+- **当前无满足门禁的跨家族执行器组合，真实外部事件仍不启用**：
+  - 按现有执行器实现，Antigravity（macOS Seatbelt 或无沙箱）允许出站网络（`network_isolated=false`），无法通过 `run` 的网络隔离门禁；Claude、Muse、remote、delegate 及默认 `web_search="default"` 的 Codex 均为 `network_isolated=false`。
+  - 仅配置了 `web_search="disabled"`（且沙箱生效、命令网络关闭）的 Codex 实例，或 `isolation.network="none"` 的容器执行器可报告 `network_isolated=true`（而 `network="none"` 容器内需要直连云端模型 API 的 CLI 无法工作）。
+  - 因此当前不存在满足网络隔离门禁的跨家族开发/审核组合，示例配置保持 `enabled: false`，本工具仍仅限本地模拟事件与可信测试环境演练，不得用于真实外部事件。
+- **OS 沙箱边界有限**：即使 `os_sandbox=true`、`enforced=true` 且 `network_isolated=true`，宿主机 Codex 沙箱在 `:root=read` 下仍可读用户可读文件，且共享 `.git` 对象库仍可写（依赖宿主侧 `run_safe_git` 与 `ref_integrity` 兜底）。
 - **提示词隔离属纵深防御**：`<<<UNTRUSTED_EVENT_DATA>>>` 边界与指令失效声明能降低提示词注入风险，但无法构成绝对安全边界。
 - 因此，本工具强制保留**默认关闭（须显式 `--enable`）、仓库/路径白名单、人工 `approve` 门禁与仅输出本地 Draft PR 材料**，合并前须由人工核对补丁与审核结论。
-
-### 已知未修复问题（第 7 轮最终审核遗留，`run` 真实执行前必须先解决）
-
-返工已满 3 轮，以下 P1 记为已知限制。在它们修复前，`run --enable` 只可用于本地模拟事件与可信测试仓库，不得用于真实外部事件：
-
-1. filter 检查只覆盖目标仓库配置；`scripts/batch.py` 在开发 worktree 内执行 git 时，条件配置（如 `includeIf.onbranch`）仍可能引入 filter 驱动。`batch.py` 本身使用裸 git 调用（既有问题）。
-2. 审核复用只绑定候选 SHA，未绑定基线；补丁生成失败后变更基线重试，可能复用范围不同的旧审核。
-3. 旧数据库中有 `review_task_id`、缺少 `review_candidate_sha` 的记录可能被复用，应迁移为 `needs_manual`。
-4. 沙箱门禁不检查网络隔离；Antigravity 的 Seatbelt 允许出站网络，外部事件中的注入内容仍可能诱导联网。

@@ -654,10 +654,12 @@ class IntakeStore:
                     controller_id TEXT,
                     controller_epoch INTEGER,
                     run_base_sha TEXT,
+                    dev_dispatch_started INTEGER NOT NULL DEFAULT 0,
                     dev_task_id TEXT,
                     review_task_id TEXT,
                     review_checkout_dir TEXT,
                     review_candidate_sha TEXT,
+                    review_base_sha TEXT,
                     review_request_id TEXT,
                     draft_dir TEXT,
                     last_error_code TEXT,
@@ -685,19 +687,91 @@ class IntakeStore:
                 CREATE INDEX IF NOT EXISTS idx_audit_event ON audit_logs(event_id, ts);
                 """
             )
+
+        migrated_audits: list[tuple[float, str, dict[str, Any]]] = []
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing_cols = {row["name"] for row in conn.execute("PRAGMA table_info(events)").fetchall()}
             migrations = (
                 ("controller_id", "TEXT"),
                 ("controller_epoch", "INTEGER"),
                 ("run_base_sha", "TEXT"),
+                ("dev_dispatch_started", "INTEGER NOT NULL DEFAULT 0"),
                 ("review_checkout_dir", "TEXT"),
                 ("review_candidate_sha", "TEXT"),
+                ("review_base_sha", "TEXT"),
                 ("review_request_id", "TEXT"),
                 ("last_error_code", "TEXT"),
             )
             for col_name, col_type in migrations:
                 if col_name not in existing_cols:
                     conn.execute(f"ALTER TABLE events ADD COLUMN {col_name} {col_type}")
+
+            legacy_rows = conn.execute(
+                """
+                SELECT id, status, review_task_id, review_request_id,
+                       review_candidate_sha, review_base_sha, last_error_code
+                FROM events
+                WHERE status NOT IN ('completed', 'rejected')
+                  AND (
+                      (review_task_id IS NOT NULL AND review_task_id != '')
+                      OR (review_request_id IS NOT NULL AND review_request_id != '')
+                  )
+                  AND (
+                      review_candidate_sha IS NULL OR review_candidate_sha = ''
+                      OR review_base_sha IS NULL OR review_base_sha = ''
+                  )
+                  AND NOT (status = 'needs_manual' AND last_error_code = 'LEGACY_REVIEW_UNBOUND')
+                """
+            ).fetchall()
+            if legacy_rows:
+                ts = time.time()
+                for row in legacy_rows:
+                    details = {
+                        "previous_status": row["status"],
+                        "review_task_id": row["review_task_id"],
+                        "review_request_id": row["review_request_id"],
+                        "review_candidate_sha": row["review_candidate_sha"],
+                        "review_base_sha": row["review_base_sha"],
+                        "error_code": "LEGACY_REVIEW_UNBOUND",
+                    }
+                    conn.execute(
+                        """
+                        UPDATE events
+                        SET status = 'needs_manual',
+                            last_error_code = 'LEGACY_REVIEW_UNBOUND',
+                            updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (ts, row["id"]),
+                    )
+                    conn.execute(
+                        "INSERT INTO audit_logs(ts, action, event_id, actor, details_json) VALUES (?, ?, ?, ?, ?)",
+                        (
+                            ts,
+                            "legacy_review_unbound_migrated",
+                            row["id"],
+                            "system",
+                            json.dumps(details, ensure_ascii=False, sort_keys=True),
+                        ),
+                    )
+                    migrated_audits.append((ts, row["id"], details))
+
+        if migrated_audits:
+            with self.audit_jsonl_path.open("a", encoding="utf-8") as fh:
+                for ts, ev_id, details in migrated_audits:
+                    line = json.dumps(
+                        {
+                            "ts": ts,
+                            "iso": _now_iso(ts),
+                            "action": "legacy_review_unbound_migrated",
+                            "event_id": ev_id,
+                            "actor": "system",
+                            "details": details,
+                        },
+                        ensure_ascii=False,
+                    )
+                    fh.write(line + "\n")
 
     def _row_to_event(self, row: sqlite3.Row) -> dict[str, Any]:
         return {
@@ -731,10 +805,12 @@ class IntakeStore:
             "controller_id": row["controller_id"],
             "controller_epoch": row["controller_epoch"],
             "run_base_sha": row["run_base_sha"],
+            "dev_dispatch_started": bool(row["dev_dispatch_started"]),
             "dev_task_id": row["dev_task_id"],
             "review_task_id": row["review_task_id"],
             "review_checkout_dir": row["review_checkout_dir"],
             "review_candidate_sha": row["review_candidate_sha"],
+            "review_base_sha": row["review_base_sha"],
             "review_request_id": row["review_request_id"],
             "draft_dir": row["draft_dir"],
             "last_error_code": row["last_error_code"],
@@ -1142,7 +1218,7 @@ class IntakeStore:
                 """
                 UPDATE events
                 SET status = 'running',
-                    run_base_sha = COALESCE(run_base_sha, ?),
+                    run_base_sha = COALESCE(NULLIF(run_base_sha, ''), ?),
                     last_error_code = NULL,
                     updated_at = ?
                 WHERE id = ?
@@ -1190,30 +1266,38 @@ class IntakeStore:
         controller_id: str | None = None,
         controller_epoch: int | None = None,
         run_base_sha: str | None = None,
+        dev_dispatch_started: bool | None = None,
         dev_task_id: str | None = None,
         review_task_id: str | None = None,
         review_checkout_dir: str | None = None,
         review_candidate_sha: str | None = None,
+        review_base_sha: str | None = None,
         review_request_id: str | None = None,
         draft_dir: str | None = None,
         last_error_code: str | None = None,
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now_ts is None else now_ts
+        dev_started_val = None if dev_dispatch_started is None else (1 if dev_dispatch_started else 0)
         with self._connect() as conn:
             conn.execute(
                 """
                 UPDATE events
                 SET status = ?,
-                    work_item_id = COALESCE(?, work_item_id),
+                    work_item_id = COALESCE(NULLIF(work_item_id, ''), ?),
                     controller_id = COALESCE(?, controller_id),
                     controller_epoch = COALESCE(?, controller_epoch),
-                    run_base_sha = COALESCE(?, run_base_sha),
-                    dev_task_id = COALESCE(?, dev_task_id),
-                    review_task_id = COALESCE(?, review_task_id),
-                    review_checkout_dir = COALESCE(?, review_checkout_dir),
-                    review_candidate_sha = COALESCE(?, review_candidate_sha),
-                    review_request_id = COALESCE(?, review_request_id),
+                    run_base_sha = COALESCE(NULLIF(run_base_sha, ''), ?),
+                    dev_dispatch_started = CASE
+                        WHEN dev_dispatch_started = 1 THEN 1
+                        ELSE COALESCE(?, dev_dispatch_started)
+                    END,
+                    dev_task_id = COALESCE(NULLIF(dev_task_id, ''), ?),
+                    review_task_id = COALESCE(NULLIF(review_task_id, ''), ?),
+                    review_checkout_dir = COALESCE(NULLIF(review_checkout_dir, ''), ?),
+                    review_candidate_sha = COALESCE(NULLIF(review_candidate_sha, ''), ?),
+                    review_base_sha = COALESCE(NULLIF(review_base_sha, ''), ?),
+                    review_request_id = COALESCE(NULLIF(review_request_id, ''), ?),
                     draft_dir = COALESCE(?, draft_dir),
                     last_error_code = COALESCE(?, last_error_code),
                     updated_at = ?
@@ -1225,10 +1309,12 @@ class IntakeStore:
                     controller_id,
                     controller_epoch,
                     run_base_sha,
+                    dev_started_val,
                     dev_task_id,
                     review_task_id,
                     review_checkout_dir,
                     review_candidate_sha,
+                    review_base_sha,
                     review_request_id,
                     draft_dir,
                     last_error_code,
@@ -1397,15 +1483,51 @@ def _safe_batch_env() -> dict[str, str]:
     return env
 
 
-def _check_repo_git_filters(repo_path: Path, dev_task_id: str) -> tuple[bool, str]:
-    """Fail-closed check for git filter.* config or .gitattributes filter= entries before candidate checkout."""
-    cfg_proc = _run_git(["config", "--get-regexp", r"^filter\."], cwd=repo_path)
-    if cfg_proc.returncode == 0 or cfg_proc.stdout.strip():
-        sample = (cfg_proc.stdout.strip().splitlines() or ["filter.*"])[0]
-        return False, f"目标仓库 git config 存在 filter.* 驱动配置: {sample}"
-    if cfg_proc.returncode not in (0, 1):
-        detail = cfg_proc.stderr.strip() or f"exit {cfg_proc.returncode}"
-        return False, f"无法校验目标仓库 git filter 配置: {detail}"
+def _check_repo_git_filters(
+    repo_path: Path,
+    dev_task_id: str,
+    *,
+    hub_data_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Fail-closed check for git filter.* config (main repo + dev worktree), common info/attributes, and .gitattributes."""
+    probe_contexts: list[tuple[str, Path]] = [("目标仓库", repo_path)]
+    if hub_data_dir is not None and dev_task_id:
+        dev_wt = Path(hub_data_dir).expanduser() / "worktrees" / dev_task_id
+        if dev_wt.exists() or dev_wt.is_symlink():
+            probe_contexts.append((f"开发 worktree ({dev_wt})", dev_wt))
+
+    for label, ctx_path in probe_contexts:
+        if not ctx_path.is_dir():
+            return False, f"{label} 不是有效目录，无法校验 git filter 配置"
+        try:
+            cfg_proc = _run_git(["config", "--get-regexp", r"^filter\."], cwd=ctx_path)
+        except IntakeError as exc:
+            return False, f"无法校验{label} git filter 配置: {exc.message}"
+        if cfg_proc.returncode == 0 or cfg_proc.stdout.strip():
+            sample = (cfg_proc.stdout.strip().splitlines() or ["filter.*"])[0]
+            return False, f"{label} git config 存在 filter.* 驱动配置: {sample}"
+        if cfg_proc.returncode not in (0, 1):
+            detail = cfg_proc.stderr.strip() or f"exit {cfg_proc.returncode}"
+            return False, f"无法校验{label} git filter 配置: {detail}"
+
+    common_proc = _run_git(["rev-parse", "--git-common-dir"], cwd=repo_path)
+    if common_proc.returncode != 0 or not common_proc.stdout.strip():
+        detail = common_proc.stderr.strip() or f"exit {common_proc.returncode}"
+        return False, f"无法解析目标仓库 git common dir: {detail}"
+    raw_common = common_proc.stdout.strip()
+    common_dir = Path(raw_common) if Path(raw_common).is_absolute() else (repo_path / raw_common)
+    info_attrs = common_dir / "info" / "attributes"
+    if info_attrs.exists() or info_attrs.is_symlink():
+        try:
+            content = info_attrs.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            return False, f"无法读取 git common dir info/attributes: {exc}"
+        for raw_line in content.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if "filter=" in stripped:
+                return False, f"git common dir info/attributes 包含 filter= 属性: {stripped}"
 
     task_ref = f"refs/heads/hub/{dev_task_id}"
     ref_proc = _run_git(["rev-parse", "--verify", "--quiet", f"{task_ref}^{{commit}}"], cwd=repo_path)
@@ -1545,6 +1667,8 @@ def _generate_draft_pr_materials(
     output_dir: Path,
     base_sha: str,
     head_ref: str,
+    review_base_sha: str,
+    review_candidate_sha: str,
     work_item_id: str,
     dev_task_id: str,
     dev_summary: str,
@@ -1554,11 +1678,27 @@ def _generate_draft_pr_materials(
     review_summary: str,
     allowed_paths: list[str],
 ) -> dict[str, Any]:
+    head_sha = _resolve_commit(repo_path, head_ref)
+    if not review_base_sha or not review_candidate_sha:
+        raise IntakeError(
+            "LEGACY_REVIEW_UNBOUND",
+            "生成 Draft PR 前断言失败：缺少审核绑定的 review_base_sha 或 review_candidate_sha",
+        )
+    if base_sha != review_base_sha:
+        raise IntakeError(
+            "REVIEW_BASE_MISMATCH",
+            f"生成 Draft PR 前断言失败：补丁基线 {base_sha} 与审核绑定基线 {review_base_sha} 不一致",
+        )
+    if head_sha != review_candidate_sha:
+        raise IntakeError(
+            "CANDIDATE_SHA_MISMATCH",
+            f"生成 Draft PR 前断言失败：补丁候选 {head_sha} 与审核绑定候选 {review_candidate_sha} 不一致",
+        )
+
     output_dir.mkdir(parents=True, exist_ok=True)
     patches_dir = output_dir / "patches"
     patches_dir.mkdir(parents=True, exist_ok=True)
 
-    head_sha = _resolve_commit(repo_path, head_ref)
     branch_name = f"fix/{event['id']}-{_slugify(event['title'])}"
     pr_title = f"[{event['priority']}][{event['event_type']}] {event['title']}"
 
@@ -1630,6 +1770,8 @@ def _generate_draft_pr_materials(
         "hub_branch": f"hub/{dev_task_id}",
         "base_sha": base_sha,
         "head_sha": head_sha,
+        "review_base_sha": review_base_sha,
+        "review_candidate_sha": review_candidate_sha,
         "work_item_id": work_item_id,
         "dev_task_id": dev_task_id,
         "review_task_id": review_task_id,
@@ -1685,7 +1827,7 @@ def _verify_agent_sandbox(
     store: IntakeStore,
     event_id: str,
 ) -> dict[str, Any]:
-    """Ensure the agent enforces an OS sandbox (os_sandbox=True and enforced=True) for the given mode."""
+    """Ensure the agent enforces an OS sandbox and confirms network isolation for the given mode."""
     agent_meta = agents_info.get(agent_name) if isinstance(agents_info, dict) else None
     perms = agent_meta.get("permissions") if isinstance(agent_meta, dict) else None
     mode_policy = perms.get(mode) if isinstance(perms, dict) else None
@@ -1708,6 +1850,22 @@ def _verify_agent_sandbox(
             "UNSANDBOXED_AGENT",
             f"{role_label}执行器 {agent_name!r} 在 {mode} 模式下未开启强制 OS 沙箱 "
             f"(需要 permission_policy.os_sandbox=True 且 enforced=True，实际: {mode_policy!r})，拒绝派发",
+        )
+    if mode_policy.get("network_isolated") is not True:
+        store.record_audit(
+            "run_blocked_unisolated_network",
+            event_id=event_id,
+            details={
+                "agent": agent_name,
+                "mode": mode,
+                "role": role_label,
+                "policy": mode_policy,
+            },
+        )
+        raise IntakeError(
+            "UNISOLATED_NETWORK",
+            f"{role_label}执行器 {agent_name!r} 在 {mode} 模式下未确认网络隔离 "
+            f"(需要 permission_policy.network_isolated=True，实际: {mode_policy.get('network_isolated')!r})，拒绝派发",
         )
     return mode_policy
 
@@ -1941,14 +2099,17 @@ def run_event(
             store.record_audit("run_blocked_already_running", event_id=event_id, details={"error": exc.message})
         raise
 
-    if claimed_event.get("run_base_sha") and base_ref is None:
-        base_sha = str(claimed_event["run_base_sha"])
+    persisted_run_base_sha: str | None = claimed_event.get("run_base_sha") or None
+    if persisted_run_base_sha and base_ref is None:
+        base_sha = str(persisted_run_base_sha)
 
     work_item_id: str | None = claimed_event.get("work_item_id")
+    dev_dispatch_started: bool = bool(claimed_event.get("dev_dispatch_started"))
     dev_task_id: str | None = claimed_event.get("dev_task_id")
     review_task_id: str | None = claimed_event.get("review_task_id")
     persisted_review_checkout_dir: str | None = claimed_event.get("review_checkout_dir")
     persisted_review_candidate_sha: str | None = claimed_event.get("review_candidate_sha")
+    persisted_review_base_sha: str | None = claimed_event.get("review_base_sha")
     persisted_review_request_id: str | None = claimed_event.get("review_request_id")
     lease_controller_id: str = claimed_event.get("controller_id") or chosen_controller_id
     lease_controller_epoch: int | None = claimed_event.get("controller_epoch")
@@ -1963,12 +2124,23 @@ def run_event(
             work_item_id=work_item_id,
             controller_id=lease_controller_id if lease_controller_epoch is not None else None,
             controller_epoch=lease_controller_epoch,
-            run_base_sha=base_sha,
+            run_base_sha=persisted_run_base_sha or base_sha,
+            dev_dispatch_started=dev_dispatch_started or None,
             dev_task_id=dev_task_id,
             review_task_id=review_task_id,
             review_checkout_dir=persisted_review_checkout_dir,
             review_candidate_sha=persisted_review_candidate_sha,
+            review_base_sha=persisted_review_base_sha,
             review_request_id=persisted_review_request_id,
+            last_error_code=error_code,
+        )
+
+    def _mark_needs_manual(error_code: str) -> None:
+        nonlocal status_finalized
+        status_finalized = True
+        store.update_run_result(
+            event_id,
+            status="needs_manual",
             last_error_code=error_code,
         )
 
@@ -1991,6 +2163,68 @@ def run_event(
         ) from exc
 
     try:
+        # Post-claim atomic guards on freshly claimed SQLite record:
+        # Guard A (P1-3 defense-in-depth): unbound legacy review record must never be reused
+        has_review_record = bool(review_task_id) or bool(persisted_review_request_id)
+        if has_review_record and (not persisted_review_candidate_sha or not persisted_review_base_sha):
+            _mark_needs_manual("LEGACY_REVIEW_UNBOUND")
+            store.record_audit(
+                "legacy_review_unbound_blocked",
+                event_id=event_id,
+                details={
+                    "review_task_id": review_task_id,
+                    "review_request_id": persisted_review_request_id,
+                    "review_candidate_sha": persisted_review_candidate_sha,
+                    "review_base_sha": persisted_review_base_sha,
+                    "run_base_sha": persisted_run_base_sha,
+                },
+            )
+            raise IntakeError(
+                "LEGACY_REVIEW_UNBOUND",
+                f"事件 {event_id} 存在未同时绑定 review_base_sha 与 review_candidate_sha 的旧审核记录，"
+                f"拒绝复用或继续派发，已标记为 needs_manual",
+            )
+
+        # Guard B (P1-2): if review parameters were persisted, base_sha MUST match review_base_sha
+        if persisted_review_base_sha and base_sha != persisted_review_base_sha:
+            _mark_needs_manual("REVIEW_BASE_MISMATCH")
+            store.record_audit(
+                "review_base_sha_mismatch",
+                event_id=event_id,
+                details={
+                    "dev_task_id": dev_task_id,
+                    "persisted_review_base_sha": persisted_review_base_sha,
+                    "requested_base_sha": base_sha,
+                    "run_base_sha": persisted_run_base_sha,
+                    "review_task_id": review_task_id,
+                    "review_request_id": persisted_review_request_id,
+                    "review_candidate_sha": persisted_review_candidate_sha,
+                },
+            )
+            raise IntakeError(
+                "REVIEW_BASE_MISMATCH",
+                f"重试时基线 SHA 发生变化（审核绑定基线={persisted_review_base_sha}，当前={base_sha}），"
+                f"拒绝复用旧审核参数/结论，已标记为 needs_manual",
+            )
+
+        # Guard C (P1-2): once dev dispatch stage was entered (or dev_task_id exists), base_ref cannot change
+        if (dev_task_id or dev_dispatch_started) and persisted_run_base_sha and base_sha != persisted_run_base_sha:
+            _mark_failed("BASE_SHA_MISMATCH")
+            store.record_audit(
+                "run_blocked_base_sha_mismatch",
+                event_id=event_id,
+                details={
+                    "dev_task_id": dev_task_id,
+                    "dev_dispatch_started": dev_dispatch_started,
+                    "persisted_run_base_sha": persisted_run_base_sha,
+                    "requested_base_sha": base_sha,
+                },
+            )
+            raise IntakeError(
+                "BASE_SHA_MISMATCH",
+                f"事件 {event_id} 已进入开发派发阶段，拒绝更换基线"
+                f"（原 run_base_sha={persisted_run_base_sha}，当前={base_sha}）",
+            )
         # 1. Create work item (stable request_id, reuse persisted stage on retry)
         if not work_item_id:
             wi_resp = client.create_work_item(
@@ -2075,6 +2309,19 @@ def run_event(
 
         # 3. Dispatch dev task (edit_worktree) with controller lease, base_ref, and stable request_id
         if not dev_task_id:
+            if not dev_dispatch_started:
+                store.update_run_result(
+                    event_id,
+                    status="running",
+                    work_item_id=work_item_id,
+                    controller_id=lease_controller_id,
+                    controller_epoch=lease_controller_epoch,
+                    run_base_sha=base_sha,
+                    dev_dispatch_started=True,
+                )
+                dev_dispatch_started = True
+                if not persisted_run_base_sha:
+                    persisted_run_base_sha = base_sha
             try:
                 dev_resp = work_item.dispatch(
                     request_id=f"intake-dev-{event_id}",
@@ -2097,6 +2344,7 @@ def run_event(
                 controller_id=lease_controller_id,
                 controller_epoch=lease_controller_epoch,
                 run_base_sha=base_sha,
+                dev_dispatch_started=True,
                 dev_task_id=dev_task_id,
             )
             store.record_audit(
@@ -2131,7 +2379,7 @@ def run_event(
             )
 
         # 5 & 6 & 7. Filter check + Candidate check + read_only review (guaranteed checkout cleanup on all paths)
-        filter_ok, filter_reason = _check_repo_git_filters(repo_path, dev_task_id)
+        filter_ok, filter_reason = _check_repo_git_filters(repo_path, dev_task_id, hub_data_dir=chosen_hub_data)
         if not filter_ok:
             _mark_failed("UNSAFE_REPO_FILTER")
             store.record_audit(
@@ -2193,23 +2441,29 @@ def run_event(
                     f"batch.py candidate 核对失败，未派发审核 (exit={candidate_result.get('returncode')}): {detail}",
                 )
 
-            # Verify candidate SHA matches persisted review candidate SHA on retry (fail-closed)
-            if persisted_review_candidate_sha and candidate_sha != persisted_review_candidate_sha:
-                status_finalized = True
-                store.update_run_result(
-                    event_id,
-                    status="needs_manual",
-                    work_item_id=work_item_id,
-                    controller_id=lease_controller_id if lease_controller_epoch is not None else None,
-                    controller_epoch=lease_controller_epoch,
-                    run_base_sha=base_sha,
-                    dev_task_id=dev_task_id,
-                    review_task_id=review_task_id,
-                    review_checkout_dir=persisted_review_checkout_dir,
-                    review_candidate_sha=persisted_review_candidate_sha,
-                    review_request_id=persisted_review_request_id,
-                    last_error_code="CANDIDATE_SHA_MISMATCH",
+            # Verify base SHA and candidate SHA match persisted review parameters on retry (fail-closed)
+            if persisted_review_base_sha and base_sha != persisted_review_base_sha:
+                _mark_needs_manual("REVIEW_BASE_MISMATCH")
+                store.record_audit(
+                    "review_base_sha_mismatch",
+                    event_id=event_id,
+                    details={
+                        "dev_task_id": dev_task_id,
+                        "persisted_review_base_sha": persisted_review_base_sha,
+                        "requested_base_sha": base_sha,
+                        "review_task_id": review_task_id,
+                        "review_request_id": persisted_review_request_id,
+                        "review_candidate_sha": persisted_review_candidate_sha,
+                    },
                 )
+                raise IntakeError(
+                    "REVIEW_BASE_MISMATCH",
+                    f"重试时基线 SHA 发生变化（审核绑定基线={persisted_review_base_sha}，当前={base_sha}），"
+                    f"拒绝复用旧审核参数/结论，已标记为 needs_manual",
+                )
+
+            if persisted_review_candidate_sha and candidate_sha != persisted_review_candidate_sha:
+                _mark_needs_manual("CANDIDATE_SHA_MISMATCH")
                 store.record_audit(
                     "review_candidate_sha_mismatch",
                     event_id=event_id,
@@ -2227,13 +2481,15 @@ def run_event(
                     f"拒绝复用旧审核参数/结论，已标记为 needs_manual",
                 )
 
-            # Persist review dispatch parameters BEFORE dispatching review so retries keep identical request digest
+            # Persist review dispatch parameters (base + candidate + request_id + checkout_dir) BEFORE dispatching review
             review_request_id = persisted_review_request_id or f"intake-rev-{event_id}"
             review_checkout_str = persisted_review_checkout_dir or str(checkout_dir)
             review_candidate_sha = persisted_review_candidate_sha or candidate_sha
+            review_base_sha = persisted_review_base_sha or base_sha
             if (
                 persisted_review_checkout_dir != review_checkout_str
                 or persisted_review_candidate_sha != review_candidate_sha
+                or persisted_review_base_sha != review_base_sha
                 or persisted_review_request_id != review_request_id
             ):
                 store.update_run_result(
@@ -2247,10 +2503,12 @@ def run_event(
                     review_task_id=review_task_id,
                     review_checkout_dir=review_checkout_str,
                     review_candidate_sha=review_candidate_sha,
+                    review_base_sha=review_base_sha,
                     review_request_id=review_request_id,
                 )
                 persisted_review_checkout_dir = review_checkout_str
                 persisted_review_candidate_sha = review_candidate_sha
+                persisted_review_base_sha = review_base_sha
                 persisted_review_request_id = review_request_id
 
             # 6. Dispatch cross-family review task (read_only on persisted candidate checkout, stable request_id)
@@ -2259,7 +2517,7 @@ def run_event(
                 review_prompt = build_review_prompt(
                     event,
                     dev_task_id,
-                    base_sha,
+                    review_base_sha,
                     review_candidate_sha,
                     allowed_paths,
                     candidate_summary,
@@ -2290,6 +2548,7 @@ def run_event(
                     review_task_id=review_task_id,
                     review_checkout_dir=review_checkout_str,
                     review_candidate_sha=review_candidate_sha,
+                    review_base_sha=review_base_sha,
                     review_request_id=review_request_id,
                 )
                 store.record_audit(
@@ -2301,6 +2560,7 @@ def run_event(
                         "agent": chosen_review_agent,
                         "mode": "read_only",
                         "cwd": review_checkout_str,
+                        "review_base_sha": review_base_sha,
                         "candidate_sha": review_candidate_sha,
                         "request_id": review_request_id,
                         "controller_id": lease_controller_id,
@@ -2328,13 +2588,67 @@ def run_event(
         finally:
             _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
 
-        # 8. Generate Draft PR materials
+        # 8. Assert patch range == persisted review-bound base..candidate before generating Draft PR materials
+        latest_event = store.get_event(event_id)
+        bound_review_base = latest_event.get("review_base_sha") or ""
+        bound_review_candidate = latest_event.get("review_candidate_sha") or ""
+        if not bound_review_base or not bound_review_candidate:
+            _mark_needs_manual("LEGACY_REVIEW_UNBOUND")
+            store.record_audit(
+                "legacy_review_unbound_blocked",
+                event_id=event_id,
+                details={
+                    "stage": "pre_draft_pr",
+                    "review_task_id": review_task_id,
+                    "review_base_sha": bound_review_base,
+                    "review_candidate_sha": bound_review_candidate,
+                },
+            )
+            raise IntakeError(
+                "LEGACY_REVIEW_UNBOUND",
+                f"生成 Draft PR 前校验失败：事件 {event_id} 缺少审核绑定的 base/candidate SHA，已标记为 needs_manual",
+            )
+        if base_sha != bound_review_base:
+            _mark_needs_manual("REVIEW_BASE_MISMATCH")
+            store.record_audit(
+                "review_base_sha_mismatch",
+                event_id=event_id,
+                details={
+                    "stage": "pre_draft_pr",
+                    "persisted_review_base_sha": bound_review_base,
+                    "requested_base_sha": base_sha,
+                    "review_task_id": review_task_id,
+                },
+            )
+            raise IntakeError(
+                "REVIEW_BASE_MISMATCH",
+                f"生成 Draft PR 前校验失败：补丁基线 {base_sha} 与审核绑定基线 {bound_review_base} 不一致，已标记为 needs_manual",
+            )
+        if candidate_sha != bound_review_candidate:
+            _mark_needs_manual("CANDIDATE_SHA_MISMATCH")
+            store.record_audit(
+                "review_candidate_sha_mismatch",
+                event_id=event_id,
+                details={
+                    "stage": "pre_draft_pr",
+                    "persisted_candidate_sha": bound_review_candidate,
+                    "actual_candidate_sha": candidate_sha,
+                    "review_task_id": review_task_id,
+                },
+            )
+            raise IntakeError(
+                "CANDIDATE_SHA_MISMATCH",
+                f"生成 Draft PR 前校验失败：补丁候选 {candidate_sha} 与审核绑定候选 {bound_review_candidate} 不一致，已标记为 needs_manual",
+            )
+
         draft = _generate_draft_pr_materials(
             event=event,
             repo_path=repo_path,
             output_dir=chosen_output_dir,
             base_sha=base_sha,
             head_ref=candidate_sha,
+            review_base_sha=bound_review_base,
+            review_candidate_sha=bound_review_candidate,
             work_item_id=work_item_id,
             dev_task_id=dev_task_id,
             dev_summary=dev_summary,

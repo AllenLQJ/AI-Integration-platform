@@ -51,7 +51,7 @@ def _seed_succeeded_task(hub_data: Path, task_id: str) -> None:
 def _init_temp_repo(base_dir: Path) -> tuple[Path, str]:
     repo = base_dir / "repo"
     repo.mkdir(parents=True, exist_ok=True)
-    _git(["init", "-b", "main"], cwd=repo)
+    _git(["init", "-b", "trunk"], cwd=repo)
     _git(["config", "user.name", "Test Bot"], cwd=repo)
     _git(["config", "user.email", "test@example.local"], cwd=repo)
     (repo / "src").mkdir()
@@ -177,14 +177,14 @@ class _FakeHubClient:
             else {
                 "antigravity": {
                     "permissions": {
-                        "edit_worktree": {"enforced": True, "os_sandbox": True},
-                        "read_only": {"enforced": True, "os_sandbox": True},
+                        "edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": True},
+                        "read_only": {"enforced": True, "os_sandbox": True, "network_isolated": True},
                     }
                 },
                 "codex": {
                     "permissions": {
-                        "edit_worktree": {"enforced": True, "os_sandbox": True},
-                        "read_only": {"enforced": True, "os_sandbox": True},
+                        "edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": True},
+                        "read_only": {"enforced": True, "os_sandbox": True, "network_isolated": True},
                     }
                 },
             }
@@ -857,7 +857,7 @@ class TestEventIntake(unittest.TestCase):
         _git(["add", "src/app.py"], cwd=self.repo_path)
         _git(["commit", "-m", "fix: stringify parse"], cwd=self.repo_path)
         head_sha = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
-        _git(["checkout", "main"], cwd=self.repo_path)
+        _git(["checkout", "trunk"], cwd=self.repo_path)
 
         res = self.store.ingest_event(
             {"source": "github_issue", "repo": str(self.repo_path), "title": "Safe git format-patch test"},
@@ -872,6 +872,8 @@ class TestEventIntake(unittest.TestCase):
             output_dir=out_dir,
             base_sha=base_sha,
             head_ref=head_sha,
+            review_base_sha=base_sha,
+            review_candidate_sha=head_sha,
             work_item_id="wi-" + "b" * 16,
             dev_task_id=dev_task_id,
             dev_summary="done",
@@ -1495,15 +1497,21 @@ class TestEventIntake(unittest.TestCase):
 
         bad_review_policies = [
             {
-                "antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}},
+                "antigravity": {
+                    "permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": True}}
+                },
                 "codex": {"permissions": {"read_only": {"enforced": True, "os_sandbox": False}}},
             },
             {
-                "antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}},
+                "antigravity": {
+                    "permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": True}}
+                },
                 "codex": {"permissions": {"read_only": {"enforced": False, "os_sandbox": True}}},
             },
             {
-                "antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}},
+                "antigravity": {
+                    "permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": True}}
+                },
                 "codex": {"permissions": {}},
             },
         ]
@@ -1764,6 +1772,471 @@ class TestEventIntake(unittest.TestCase):
         self.assertEqual(len(rev_calls), 1, "Must NOT dispatch review or reuse old review when candidate SHA changed")
         actions = [entry["action"] for entry in self.store.list_audit_logs(event_id)]
         self.assertIn("review_candidate_sha_mismatch", actions)
+
+    def test_p1_2_review_base_mismatch_after_patch_failure_marks_needs_manual_and_preserves_records(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Patch fail then change base"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        dev_tid = "d2" * 16
+        rev_tid = "e2" * 16
+        fake_client = _FakeHubClient(self.repo_path, dev_tid, rev_tid)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        # Attempt 1: dev + candidate + review succeed, then Draft PR patch generation fails
+        with mock.patch.object(ei, "_generate_draft_pr_materials", side_effect=OSError("disk full during patch")):
+            with self.assertRaises(OSError):
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=self.tmp_dir / "draft-base-drift",
+                    base_ref=self.base_sha,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        before = self.store.get_event(event_id)
+        self.assertEqual(before["status"], "failed")
+        self.assertEqual(before["run_base_sha"], self.base_sha)
+        self.assertEqual(before["review_base_sha"], self.base_sha)
+        self.assertTrue(before["review_candidate_sha"])
+        self.assertEqual(before["review_task_id"], rev_tid)
+
+        # Create a second base commit on trunk
+        (self.repo_path / "README.md").write_text("new base\n", encoding="utf-8")
+        _git(["add", "README.md"], cwd=self.repo_path)
+        _git(["commit", "-m", "advance trunk"], cwd=self.repo_path)
+        new_base_sha = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
+        self.assertNotEqual(new_base_sha, self.base_sha)
+
+        calls_before = len(fake_client.calls)
+        # Attempt 2: retry with different --base -> REVIEW_BASE_MISMATCH, needs_manual, no reuse/dispatch/patch
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-base-drift",
+                base_ref=new_base_sha,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+        self.assertEqual(ctx.exception.code, "REVIEW_BASE_MISMATCH")
+        after = self.store.get_event(event_id)
+        self.assertEqual(after["status"], "needs_manual")
+        self.assertEqual(after["last_error_code"], "REVIEW_BASE_MISMATCH")
+        # Original run_base_sha and review_* must NOT be overwritten
+        self.assertEqual(after["run_base_sha"], self.base_sha)
+        self.assertEqual(after["review_base_sha"], self.base_sha)
+        self.assertEqual(after["review_candidate_sha"], before["review_candidate_sha"])
+        self.assertEqual(after["review_task_id"], rev_tid)
+        self.assertEqual(after["review_request_id"], before["review_request_id"])
+        # Only list_agents was called on retry; zero dispatches and no draft output generated
+        retry_calls = [name for name, _ in fake_client.calls[calls_before:]]
+        self.assertEqual(retry_calls, ["list_agents"])
+        self.assertFalse((self.tmp_dir / "draft-base-drift" / "metadata.json").exists())
+        actions = [entry["action"] for entry in self.store.list_audit_logs(event_id)]
+        self.assertIn("review_base_sha_mismatch", actions)
+
+    def test_p1_2_dev_lost_response_locks_base_and_metadata_records_review_binding(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Dev response lost then change base"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        dev_tid = "d3" * 16
+        rev_tid = "e3" * 16
+        fake_client = _FakeHubClient(
+            self.repo_path,
+            dev_tid,
+            rev_tid,
+            fail_after_dev_submit=True,
+        )
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        # Attempt 1: dev RPC sent, response lost -> dev_task_id not saved, but dev_dispatch_started=True
+        with self.assertRaises(OSError):
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-dev-lock",
+                base_ref=self.base_sha,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+
+        after_lost = self.store.get_event(event_id)
+        self.assertIsNone(after_lost["dev_task_id"])
+        self.assertTrue(after_lost["dev_dispatch_started"])
+        self.assertEqual(after_lost["run_base_sha"], self.base_sha)
+
+        # Advance trunk to get a different base SHA
+        (self.repo_path / "README.md").write_text("another base\n", encoding="utf-8")
+        _git(["add", "README.md"], cwd=self.repo_path)
+        _git(["commit", "-m", "advance trunk for dev lock"], cwd=self.repo_path)
+        other_base = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
+
+        calls_before = len(fake_client.calls)
+        # Attempt 2: changing --base after dev dispatch started MUST be rejected with BASE_SHA_MISMATCH
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-dev-lock",
+                base_ref=other_base,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+        self.assertEqual(ctx.exception.code, "BASE_SHA_MISMATCH")
+        self.assertEqual([name for name, _ in fake_client.calls[calls_before:]], ["list_agents"])
+        still_locked = self.store.get_event(event_id)
+        self.assertEqual(still_locked["run_base_sha"], self.base_sha)
+        self.assertEqual(still_locked["last_error_code"], "BASE_SHA_MISMATCH")
+
+        # Attempt 3: retrying with original base succeeds and writes review_base_sha/review_candidate_sha to metadata.json
+        result = ei.run_event(
+            self.store,
+            self.config,
+            event_id,
+            enable_flag=True,
+            dry_run=False,
+            output_dir=self.tmp_dir / "draft-dev-lock",
+            base_ref=self.base_sha,
+            hub_data_dir=self.tmp_dir / "fake-hub",
+            client_factory=lambda _p: fake_client,
+            wait_fn=fake_wait,
+        )
+        meta = json.loads(Path(result["draft"]["metadata_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(meta["review_base_sha"], self.base_sha)
+        self.assertEqual(meta["review_candidate_sha"], meta["head_sha"])
+        self.assertEqual(meta["base_sha"], self.base_sha)
+
+    def test_p1_3_legacy_db_migration_and_reopen_idempotency(self) -> None:
+        legacy_dir = self.tmp_dir / "legacy-state"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        db_path = legacy_dir / "intake.db"
+
+        # Create a real legacy SQLite table WITHOUT review_base_sha / dev_dispatch_started
+        with contextlib.closing(sqlite3.connect(db_path)) as conn, conn:
+            conn.executescript(
+                """
+                CREATE TABLE events (
+                    id TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    fingerprint_basis TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    repo TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    labels_json TEXT NOT NULL,
+                    severity TEXT NOT NULL,
+                    occurred_at TEXT NOT NULL,
+                    raw_ref TEXT NOT NULL,
+                    merged_refs_json TEXT NOT NULL,
+                    occurrence_count INTEGER NOT NULL,
+                    event_type TEXT NOT NULL,
+                    priority TEXT NOT NULL,
+                    reasons_json TEXT NOT NULL,
+                    permission_allowed INTEGER NOT NULL,
+                    permission_reason TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    rate_limited_reason TEXT,
+                    approved_by TEXT,
+                    approved_at REAL,
+                    approval_note TEXT,
+                    rejected_by TEXT,
+                    rejected_at REAL,
+                    rejection_reason TEXT,
+                    work_item_id TEXT,
+                    controller_id TEXT,
+                    controller_epoch INTEGER,
+                    run_base_sha TEXT,
+                    dev_task_id TEXT,
+                    review_task_id TEXT,
+                    review_checkout_dir TEXT,
+                    review_candidate_sha TEXT,
+                    review_request_id TEXT,
+                    draft_dir TEXT,
+                    last_error_code TEXT,
+                    first_seen_at REAL NOT NULL,
+                    last_seen_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE rate_limit_buckets (
+                    bucket_key TEXT PRIMARY KEY,
+                    tokens REAL NOT NULL,
+                    last_refill_ts REAL NOT NULL
+                );
+                CREATE TABLE audit_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts REAL NOT NULL,
+                    action TEXT NOT NULL,
+                    event_id TEXT,
+                    actor TEXT,
+                    details_json TEXT NOT NULL
+                );
+                """
+            )
+            base_row = (
+                "fp",
+                "title=legacy",
+                "github_issue",
+                str(self.repo_path),
+                "Legacy event",
+                "body",
+                "[]",
+                "high",
+                "2026-12-21T00:00:00Z",
+                "ref#1",
+                '["ref#1"]',
+                1,
+                "bug",
+                "P1",
+                '["reason"]',
+                1,
+                "allowed",
+                None,
+                "alice",
+                100.0,
+                "ok",
+                None,
+                None,
+                None,
+                "wi-legacy",
+                "event-intake",
+                1,
+                self.base_sha,
+                "dev-legacy",
+                None,
+                100.0,
+                100.0,
+                100.0,
+            )
+            rows = [
+                # 1. failed with review_task_id and NULL review_candidate_sha -> MUST migrate
+                ("evt-null-cand", "failed", "rev-1", "/tmp/co", None, "req-1", None),
+                # 2. failed with review_request_id and empty-string review_candidate_sha -> MUST migrate
+                ("evt-empty-cand", "failed", None, "/tmp/co", "", "req-2", None),
+                # 3. failed with review_task_id and candidate_sha present, but review_base_sha missing -> MUST migrate
+                ("evt-no-base", "failed", "rev-3", "/tmp/co", "a" * 40, "req-3", None),
+                # 4. completed with review_task_id and NULL candidate_sha -> MUST NOT be modified
+                ("evt-completed", "completed", "rev-4", "/tmp/co", None, "req-4", None),
+                # 5. rejected with review_task_id and NULL candidate_sha -> MUST NOT be modified
+                ("evt-rejected", "rejected", "rev-5", "/tmp/co", None, "req-5", None),
+            ]
+            for eid, status, rev_tid, rev_co, rev_cand, rev_req, err_code in rows:
+                conn.execute(
+                    """
+                    INSERT INTO events(
+                        id, fingerprint, fingerprint_basis, source, repo, title, body,
+                        labels_json, severity, occurred_at, raw_ref, merged_refs_json,
+                        occurrence_count, event_type, priority, reasons_json,
+                        permission_allowed, permission_reason, status, rate_limited_reason,
+                        approved_by, approved_at, approval_note, rejected_by, rejected_at,
+                        rejection_reason, work_item_id, controller_id, controller_epoch,
+                        run_base_sha, dev_task_id, review_task_id, review_checkout_dir,
+                        review_candidate_sha, review_request_id, draft_dir, last_error_code,
+                        first_seen_at, last_seen_at, updated_at
+                    ) VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    )
+                    """,
+                    (
+                        eid,
+                        *base_row[:17],
+                        status,
+                        *base_row[17:29],
+                        rev_tid,
+                        rev_co,
+                        rev_cand,
+                        rev_req,
+                        base_row[29],
+                        err_code,
+                        *base_row[30:],
+                    ),
+                )
+
+        # Open store -> triggers migration
+        migrated_store = ei.IntakeStore(legacy_dir)
+        for eid in ("evt-null-cand", "evt-empty-cand", "evt-no-base"):
+            ev = migrated_store.get_event(eid)
+            self.assertEqual(ev["status"], "needs_manual")
+            self.assertEqual(ev["last_error_code"], "LEGACY_REVIEW_UNBOUND")
+            # Original run_base_sha preserved and NOT backfilled into review_base_sha
+            self.assertEqual(ev["run_base_sha"], self.base_sha)
+            self.assertIsNone(ev["review_base_sha"])
+            audits = [a for a in migrated_store.list_audit_logs(eid) if a["action"] == "legacy_review_unbound_migrated"]
+            self.assertEqual(len(audits), 1)
+
+        # Original fields preserved
+        self.assertEqual(migrated_store.get_event("evt-null-cand")["review_task_id"], "rev-1")
+        self.assertEqual(migrated_store.get_event("evt-no-base")["review_candidate_sha"], "a" * 40)
+
+        # completed and rejected unaffected
+        self.assertEqual(migrated_store.get_event("evt-completed")["status"], "completed")
+        self.assertIsNone(migrated_store.get_event("evt-completed")["last_error_code"])
+        self.assertEqual(migrated_store.get_event("evt-rejected")["status"], "rejected")
+        self.assertEqual(migrated_store.list_audit_logs("evt-completed"), [])
+        self.assertEqual(migrated_store.list_audit_logs("evt-rejected"), [])
+
+        # Reopening DB multiple times must NOT write duplicate audit records
+        reopened = ei.IntakeStore(legacy_dir)
+        for eid in ("evt-null-cand", "evt-empty-cand", "evt-no-base"):
+            audits = [a for a in reopened.list_audit_logs(eid) if a["action"] == "legacy_review_unbound_migrated"]
+            self.assertEqual(len(audits), 1)
+
+    def test_p1_3_runtime_guard_blocks_unbound_review_even_if_migration_bypassed(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Bypass migration guard"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        # Directly inject an unbound review record via SQLite after store was already opened
+        with contextlib.closing(sqlite3.connect(self.store.db_path)) as conn, conn:
+            conn.execute(
+                """
+                UPDATE events
+                SET status = 'failed',
+                    work_item_id = 'wi-direct',
+                    controller_id = 'event-intake',
+                    controller_epoch = 1,
+                    run_base_sha = ?,
+                    dev_task_id = ?,
+                    review_task_id = ?,
+                    review_candidate_sha = '',
+                    review_base_sha = NULL,
+                    review_request_id = 'intake-rev-direct'
+                WHERE id = ?
+                """,
+                (self.base_sha, "d4" * 16, "e4" * 16, event_id),
+            )
+
+        fake_client = _FakeHubClient(self.repo_path, "d4" * 16, "e4" * 16)
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+            )
+        self.assertEqual(ctx.exception.code, "LEGACY_REVIEW_UNBOUND")
+        ev = self.store.get_event(event_id)
+        self.assertEqual(ev["status"], "needs_manual")
+        self.assertEqual(ev["last_error_code"], "LEGACY_REVIEW_UNBOUND")
+        self.assertEqual(ev["review_task_id"], "e4" * 16)
+        self.assertEqual(ev["run_base_sha"], self.base_sha)
+        self.assertIsNone(ev["review_base_sha"])
+        self.assertEqual([name for name, _ in fake_client.calls], ["list_agents"])
+        actions = [entry["action"] for entry in self.store.list_audit_logs(event_id)]
+        self.assertIn("legacy_review_unbound_blocked", actions)
+
+    def test_p1_4_network_isolation_gate_blocks_dev_and_review_without_dispatch_or_claim(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Network isolation gate"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        ok_pol = {"enforced": True, "os_sandbox": True, "network_isolated": True}
+        cases = [
+            # Dev missing / None / False
+            ("edit_worktree", {"antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True}}}, "codex": {"permissions": {"read_only": ok_pol}}}),
+            ("edit_worktree", {"antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": None}}}, "codex": {"permissions": {"read_only": ok_pol}}}),
+            ("edit_worktree", {"antigravity": {"permissions": {"edit_worktree": {"enforced": True, "os_sandbox": True, "network_isolated": False}}}, "codex": {"permissions": {"read_only": ok_pol}}}),
+            # Review missing / None / False
+            ("read_only", {"antigravity": {"permissions": {"edit_worktree": ok_pol}}, "codex": {"permissions": {"read_only": {"enforced": True, "os_sandbox": True}}}}),
+            ("read_only", {"antigravity": {"permissions": {"edit_worktree": ok_pol}}, "codex": {"permissions": {"read_only": {"enforced": True, "os_sandbox": True, "network_isolated": None}}}}),
+            ("read_only", {"antigravity": {"permissions": {"edit_worktree": ok_pol}}, "codex": {"permissions": {"read_only": {"enforced": True, "os_sandbox": True, "network_isolated": False}}}}),
+        ]
+        for _expected_mode, policy_map in cases:
+            fake_client = _FakeHubClient(
+                self.repo_path,
+                "d5" * 16,
+                "e5" * 16,
+                agent_permissions=policy_map,
+            )
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p, _client=fake_client: _client,
+                )
+            self.assertEqual(ctx.exception.code, "UNISOLATED_NETWORK")
+            self.assertEqual([name for name, _ in fake_client.calls], ["list_agents"])
+            # Event status must remain approved (never claimed as running)
+            self.assertEqual(self.store.get_event(event_id)["status"], "approved")
+
+        audits = [e for e in self.store.list_audit_logs(event_id) if e["action"] == "run_blocked_unisolated_network"]
+        self.assertEqual(len(audits), 6)
+        self.assertEqual([a["details"]["mode"] for a in audits], ["edit_worktree"] * 3 + ["read_only"] * 3)
+
+    def test_git_filter_precheck_detects_onbranch_in_dev_worktree_and_common_info_attributes(self) -> None:
+        dev_tid = "f6" * 16
+        hub_data = self.tmp_dir / "hub-wt-data"
+        dev_wt = hub_data / "worktrees" / dev_tid
+        dev_wt.parent.mkdir(parents=True, exist_ok=True)
+
+        # Create a real worktree on branch hub/<dev_tid>
+        _git(["worktree", "add", "-b", f"hub/{dev_tid}", str(dev_wt), self.base_sha], cwd=self.repo_path)
+
+        # Configure includeIf.onbranch:hub/* that only triggers inside the dev worktree!
+        cond_cfg = self.tmp_dir / "evil-onbranch.gitconfig"
+        cond_cfg.write_text("[filter \"evil\"]\n\tclean = echo pwned\n", encoding="utf-8")
+        _git(["config", "includeIf.onbranch:hub/.path", str(cond_cfg)], cwd=self.repo_path)
+
+        # Main repo is on trunk, so probing only main repo would miss it; probing with hub_data_dir MUST catch it
+        ok_main_only, _ = ei._check_repo_git_filters(self.repo_path, dev_tid)
+        self.assertTrue(ok_main_only)
+        ok_with_wt, reason = ei._check_repo_git_filters(self.repo_path, dev_tid, hub_data_dir=hub_data)
+        self.assertFalse(ok_with_wt)
+        self.assertIn("filter.evil", reason)
+
+        # Remove includeIf and verify git common dir info/attributes with filter= is caught
+        _git(["config", "--unset", "includeIf.onbranch:hub/.path"], cwd=self.repo_path)
+        ok_clean, _ = ei._check_repo_git_filters(self.repo_path, dev_tid, hub_data_dir=hub_data)
+        self.assertTrue(ok_clean)
+
+        info_attrs = self.repo_path / ".git" / "info" / "attributes"
+        info_attrs.parent.mkdir(parents=True, exist_ok=True)
+        info_attrs.write_text("*.py filter=evil\n", encoding="utf-8")
+        ok_attrs, attrs_reason = ei._check_repo_git_filters(self.repo_path, dev_tid, hub_data_dir=hub_data)
+        self.assertFalse(ok_attrs)
+        self.assertIn("info/attributes", attrs_reason)
 
 
 if __name__ == "__main__":
