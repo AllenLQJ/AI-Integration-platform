@@ -64,6 +64,14 @@ Agent Hub 可在派发本机任务前读取订阅剩余额度，在额度紧张�
 6. 任务以失败结束且错误文本明确命中额度/限流错误（如 `usage limit`、`quota exceeded/reached`、`rate limit`、`HTTP 429`）时，立刻作废该池缓存。
 7. 自动返工复用 `continue_task`，持锁期间仅读缓存；被拦截时记录既有的“无法自动返工：QUOTA_EXHAUSTED”事件。
 
+### 等额度恢复
+
+`agent-hub wait-quota <执行器或池>[,...] --timeout 秒数` 在后台等待，任一目标可派发就返回，输出各目标的 `quota`。
+
+- 每 5 分钟、以及到了 `resets_at` 时重新向 Hub 读数，只按新读数判断；恢复后又被其他机器用完就继续等。
+- 退出码：`0` 可派发；`2` 超时；`4` 某个目标持续约 15 分钟读不到额度，或未启用额度检查、该执行器没有额度池。
+- `list_agents` 中 `exhausted` 的池带 `switchable: true` 时，表示下一次派发会先自动切换账号，等待命令也按可派发处理。
+
 ## 4. Antigravity 自动切换账号
 
 仅在 `auto_switch=true` 时启用，且必须同时满足以下全部条件才会切换：

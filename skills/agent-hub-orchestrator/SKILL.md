@@ -9,7 +9,7 @@ How to use the HubGateway v1 MCP tools exposed by `local-agent-hub`. Who writes,
 ## Steps
 
 ### 1. Discover
-Before the first dispatch of a session, call `list_agents` for availability, model and supported modes (`text_only`, `read_only`, `edit_worktree`, `delegate`, `continue`). If the intended executor is unavailable, say so instead of silently substituting. Call `get_capabilities` or `list_nodes` only for distributed nodes or static limits; a non-empty `get_capabilities().runtime.stale` means the daemon needs `agent-hub restart` or the MCP server a reconnect.
+Before the first dispatch of a session, call `list_agents` for availability, model and supported modes (`text_only`, `read_only`, `edit_worktree`, `delegate`, `continue`), plus remaining subscription `quota` when enabled. If the intended executor is unavailable, say so instead of silently substituting. Call `get_capabilities` or `list_nodes` only for distributed nodes or static limits; a non-empty `get_capabilities().runtime.stale` means the daemon needs `agent-hub restart` or the MCP server a reconnect.
 
 ### 2. Create a work item and claim it
 - `submit_task` requires `work_item_id`. Call `create_work_item` with a unique `request_id`, a title and optional acceptance criteria. One requirement = one work item; coding, review, rework and acceptance all hang under it.
@@ -26,6 +26,7 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 
 ### 4. Wait and read results
 - **Long tasks**: run `<hub-python> -m agent_hub wait <task_id>[,<task_id>...] --timeout <seconds>` in a background shell. Exit 0 = all terminal, 3 = one needs the user, 2 = timeout.
+- **Quota refusals**: `QUOTA_EXHAUSTED` means no task was created. `details.alternatives` lists executors in other pools (check the model family before using one for review). To wait, run `<hub-python> -m agent_hub wait-quota <executor or pool>[,...] --timeout <seconds>` in a background shell: exit 0 = one can be dispatched to, 2 = timeout, 4 = quota unreadable. Then replay the same request. `QUOTA_SWITCHING`: replay the same request shortly. Use `force_quota=true` only when the user asks for it.
 - **Short waits**: `wait_for_task` (0–10 s long poll) returns only state and counters; pass `include_events=true` only when you need event detail.
 - `get_result` holds the reply (`answer`) and `artifacts`. `artifacts.diff_stat` replaces the full diff; use `include_diff=true` or `git diff <baseline>` in `artifacts.workspace` when you need the text.
 - `workspace_modified` means the directory changed during a read-only run. Nothing was reverted; check those paths.

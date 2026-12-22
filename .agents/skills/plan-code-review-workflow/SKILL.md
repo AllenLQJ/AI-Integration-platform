@@ -30,7 +30,7 @@ description: Quota-aware workflow for multi-model coding through Agent Hub. The 
 ## 谁写
 
 - **总控直接改**：小修、审核后的返工、文档和配置。约 150 行以内是参考，不是门槛。在独立工作区里改并提交，不直接动主分支，也不碰其他会话未提交的改动。
-- **派给执行器**：大块实现、多项并行、大范围调研。按 `references/executors.md` 选，优先用额度宽裕的。
+- **派给执行器**：大块实现、多项并行、大范围调研。按 `references/executors.md` 选，能力够用时优先用 `list_agents` 里额度 `normal` 的。
 - **给审核留人**：派发核心任务前先想好谁来审。唯一合格的审核方不要当作者。
 - **并行**：互不重叠的改动可以并行；同一核心模块同一时间只有一个写入方，合入一律串行。
 - **做不好先看原因**：需求没写清就改提示词，任务太大就拆，能力不够才换更强的执行器。不必逐级升档，也不要用同样的提示词重试。
@@ -68,5 +68,5 @@ description: Quota-aware workflow for multi-model coding through Agent Hub. The 
 
 - `references/executors.md`：各执行器的用途、额度、限制和不可用时的替代。派发前看。
 - `references/checklists.md`：设计、代码、安全、实测的检查项。写提示词和验收时看。
-- `references/batch-mode.md`：批次推进、防重复派发、断点恢复。用户批准一批任务后离开时看。
+- `references/batch-mode.md`：批次推进、防重复派发、断点恢复。用户批准一批任务后离开时、或派发被额度拦下时看。
 - Hub 工具的具体用法见 `agent-hub-orchestrator`。

@@ -949,6 +949,9 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
         logging.getLogger('agent_hub').addHandler(handler)
         self.addCleanup(lambda: logging.getLogger('agent_hub').removeHandler(handler))
 
+        listed = svc.call('list_agents', {})['agy_g']['quota']
+        self.assertEqual((listed['state'], listed.get('switchable')), ('exhausted', True))
+        self.assertEqual(src.select_calls, [])
         task = svc.call('submit_task', {
             'request_id': 'req-sw-ok', 'agent': 'agy_g', 'prompt': 'p1',
             'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid,
@@ -981,6 +984,7 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
 
         # Privacy check across RPC responses, events, errors, logs, and raw SQLite DB
         agents_resp = json.dumps(svc.call('list_agents', {'verbose': True}), ensure_ascii=False)
+        self.assertNotIn('switchable', agents_resp, 'cooling down: a dispatch would be refused')
         task_resp = json.dumps(task, ensure_ascii=False)
         events_resp = json.dumps(events, ensure_ascii=False)
         logs_text = '\n'.join(log_records)

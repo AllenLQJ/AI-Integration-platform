@@ -66,9 +66,9 @@ def status(client):
 
 def main():
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait'])
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota'])
     parser.add_argument('tool', nargs='*', metavar='TARGET',
-                        help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id（空格或逗号分隔）')
+                        help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id，wait-quota 的一个或多个执行器或额度池（空格或逗号分隔）')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')
     parser.add_argument('--data-dir')
     parser.add_argument('--older-than', type=int, metavar='DAYS', help='prune：只处理最后活动早于 DAYS 天的已结束任务组')
@@ -81,7 +81,7 @@ def main():
     parser.add_argument('--drain', action='store_true',
                         help='stop：先排空（不再派发新任务，等在途任务与验收结束）再退出；超时则保持运行')
     parser.add_argument('--timeout', type=int, default=3600, metavar='SECONDS',
-                        help='wait：最长等待秒数（1–86400）；等待一个或多个 task_id；退出码 0=done（全部终态），3=needs_user（任一需人工介入），2=timeout（超时），多任务取最需要关注的状态（needs_user > timeout > done）。stop --drain / restart：排空最长等待秒数')
+                        help='wait：最长等待秒数（1–86400）；等待一个或多个 task_id；退出码 0=done（全部终态），3=needs_user（任一需人工介入），2=timeout（超时），多任务取最需要关注的状态（needs_user > timeout > done）。wait-quota：最长等待秒数；任一目标可派发即返回；退出码 0=ready（可派发），2=timeout（超时），4=unreadable（持续约 15 分钟读不到额度，或未启用额度检查）。stop --drain / restart：排空最长等待秒数')
     parser.add_argument('--vacuum', action='store_true', help='prune --apply：删除后压缩数据库文件')
     parser.add_argument('--ssh-host', help='已有 SSH 主机别名；调用目标机 Hub')
     parser.add_argument('--remote-python', help='目标机虚拟环境 Python 绝对路径')
@@ -92,7 +92,7 @@ def main():
     if args.command in {'rpc', 'show', 'clear-quarantine'} and len(args.tool) > 1:
         parser.error(f'{args.command} 只接受一个目标参数')
     target = args.tool[0] if args.tool else None
-    wait_ids = list(dict.fromkeys(part for arg in args.tool for part in arg.split(',') if part)) if args.command == 'wait' else []
+    wait_ids = list(dict.fromkeys(part for arg in args.tool for part in arg.split(',') if part)) if args.command in {'wait', 'wait-quota'} else []
     if args.command == 'rpc' and not target:
         parser.error('rpc 需要工具名称')
     if args.command == 'rpc' and target not in TOOLS:
@@ -107,6 +107,8 @@ def main():
         parser.error('--orca 不能与 --history/--print-url/--ssh-host 同用')
     if args.command == 'wait' and not wait_ids:
         parser.error('wait 需要至少一个 task_id（空格或逗号分隔）')
+    if args.command == 'wait-quota' and not wait_ids:
+        parser.error('wait-quota 需要至少一个执行器名或额度池 ID（空格或逗号分隔）')
     if not 1 <= args.timeout <= 86400:
         parser.error('--timeout 须为 1–86400 秒')
     if args.command == 'clear-quarantine' and not target:
@@ -117,7 +119,7 @@ def main():
         parser.error('--apply 只用于 prune / clear-quarantine')
     if args.vacuum and not args.apply:
         parser.error('--vacuum 需要 --apply')
-    if args.command not in {'rpc', 'show', 'clear-quarantine', 'wait'} and args.tool:
+    if args.command not in {'rpc', 'show', 'clear-quarantine', 'wait', 'wait-quota'} and args.tool:
         parser.error('只有 rpc 接受工具名称')
     if args.ssh_host and (args.command not in {'mcp', 'status', 'rpc', 'show', 'wait'} or not args.remote_python or not args.remote_data_dir):
         parser.error('SSH 仅支持 mcp/status/rpc/show/wait，需 remote-python 和 remote-data-dir')
@@ -216,6 +218,11 @@ def main():
                 outcome, tasks = wait_for_tasks(client, wait_ids, args.timeout)
                 print(json.dumps({'outcome': outcome, 'tasks': tasks}, ensure_ascii=False, indent=2))
                 raise SystemExit({'done': 0, 'needs_user': 3, 'timeout': 2}[outcome])
+            if args.command == 'wait-quota':
+                from .client import wait_for_quota
+                outcome, quotas = wait_for_quota(client, wait_ids, args.timeout)
+                print(json.dumps({'outcome': outcome, 'quota': quotas}, ensure_ascii=False, indent=2))
+                raise SystemExit({'ready': 0, 'timeout': 2, 'unreadable': 4}[outcome])
             if args.command == 'dashboard':
                 from .orca_board import default_controller
                 label = args.controller if args.controller is not None else default_controller(Path.cwd())

@@ -144,7 +144,14 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 for name, _adapter in adapters:
                     pool = self._local_adapter_pool(name)
                     if pool:
-                        agents[name]['quota'] = self.quota_manager.peek(pool)
+                        quota = self.quota_manager.peek(pool)
+                        if quota['state'] == 'exhausted':
+                            # The next dispatch would switch accounts instead of being refused.
+                            with self.lock:
+                                plan, _ = self.quota_manager.plan_switch(pool, self._used_local_pools())
+                                if plan is not None and not self._provider_has_active_tasks(plan.provider):
+                                    quota = dict(quota, switchable=True)
+                        agents[name]['quota'] = quota
             return agents if verbose else {name: self._compact_diagnosis(info) for name, info in agents.items()}
         # Pure SQLite snapshot reads: they do not need the scheduler/submit lock.
         if tool == 'get_work_item':

@@ -6,6 +6,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from urllib.parse import urlsplit
 from pathlib import Path
 from .config import data_dir, private_dir
@@ -466,3 +467,66 @@ def wait_for_tasks(client, task_ids, timeout_seconds, clock=None):
             if status[ident]['needs_user']:
                 return _finalize_wait(client, task_ids, cursors, status, clock, pass_timeout,
                                       start_after=ident)
+
+
+QUOTA_POLL_SECONDS = 300
+QUOTA_UNREADABLE_POLL_SECONDS = 60
+# Longer than the source's own refresh interval (about 5 minutes), which also covers
+# the gap right after a reset when only expired windows are available.
+QUOTA_UNREADABLE_GRACE_SECONDS = 900
+
+
+def _quota_for_target(agents, target):
+    """Reading for an executor name or pool ID; None when the Hub reports no quota for it."""
+    if target in agents:
+        return agents[target].get('quota')
+    return next((info['quota'] for info in agents.values()
+                 if isinstance(info.get('quota'), dict) and info['quota'].get('pool') == target), None)
+
+
+def wait_for_quota(client, targets, timeout_seconds, clock=time.monotonic, wall_clock=time.time, sleep=time.sleep):
+    """Block until any target (executor or pool) can be dispatched to again.
+
+    Every decision uses a fresh Hub reading: a passed reset time only triggers a re-read,
+    because other machines may already have used the new window.
+    Returns (outcome, quota by target) with outcome 'ready' | 'timeout' | 'unreadable';
+    'unreadable' means some target had no usable reading for the whole grace period.
+    """
+    deadline = clock() + timeout_seconds
+    unreadable_since = {}
+    quotas = {}
+    while True:
+        try:
+            agents = client.call('list_agents', {})
+        except (HubError, OSError, ValueError):
+            agents = None  # e.g. the daemon is restarting
+        if agents is None:
+            quotas = {t: {'state': 'unknown', 'reason': 'hub_unavailable'} for t in targets}
+        else:
+            quotas = {t: _quota_for_target(agents, t) for t in targets}
+            missing = [t for t in targets if t not in agents and quotas[t] is None]
+            if missing:
+                raise HubError('INVALID_ARGUMENT', '未知的执行器或额度池：' + ', '.join(missing))
+            if any(q is None for q in quotas.values()):
+                return 'unreadable', quotas  # quota checks are off or the executor has no pool
+        if any(q['state'] in {'normal', 'tight'} or q.get('switchable') for q in quotas.values()):
+            return 'ready', quotas
+        now = clock()
+        for target, quota in quotas.items():
+            if quota['state'] == 'unknown':
+                unreadable_since.setdefault(target, now)
+            else:
+                unreadable_since.pop(target, None)
+        if any(now - since >= QUOTA_UNREADABLE_GRACE_SECONDS for since in unreadable_since.values()):
+            return 'unreadable', quotas
+        if now >= deadline:
+            return 'timeout', quotas
+        delay = QUOTA_UNREADABLE_POLL_SECONDS if unreadable_since else QUOTA_POLL_SECONDS
+        for quota in quotas.values():
+            try:
+                until_reset = datetime.fromisoformat(quota['resets_at']).timestamp() - wall_clock()
+            except (KeyError, TypeError, ValueError):
+                continue
+            if until_reset > 0:
+                delay = min(delay, until_reset + 1)
+        sleep(min(delay, max(0.0, deadline - now)))
