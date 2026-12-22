@@ -1519,8 +1519,8 @@ class TestBatchGitHardening(unittest.TestCase):
         wt_admin_dir = self.repo / ".git" / "worktrees"
         _git(self.repo, "config", f"includeIf.gitdir:{wt_admin_dir}/.path", str(inc))
 
-        # Verify filter is invisible in main repo
-        probe_main = _git(self.repo, "config", "--get-regexp", r"^filter\.", check=False)
+        # Verify our filter is (hosts may define others, e.g. git-lfs) invisible in main repo
+        probe_main = _git(self.repo, "config", "--get-regexp", r"^filter\.evil\.", check=False)
         self.assertEqual(probe_main.returncode, 1)
 
         # Prove bare worktree add triggers smudge
