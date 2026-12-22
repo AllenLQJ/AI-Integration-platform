@@ -234,6 +234,10 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
       worktrees stay read-only.
   - Network access is disabled by default (`-c permissions.hub_ws.network.enabled=false`)
     and can be opted in with `network_access: true`.
+  - **Local sockets are blocked too**: with network disabled, tests that bind `127.0.0.1`
+    fail with `PermissionError`. Measured on this repository on macOS (2026-12-21): 92
+    errors/failures in the suite with network off, 14 with it on (process inspection,
+    Chrome and nested sandbox tests). Run the full suite outside the sandbox.
   - **Fail-closed**: if `workspace` is missing, `git common dir` / `git dir` cannot be
     resolved, or an explicit `tmp_dir` is invalid, Hub raises
     `HubError('SANDBOX_UNAVAILABLE', ...)` and never falls back to `danger-full-access`.

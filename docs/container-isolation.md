@@ -54,7 +54,7 @@
 - **生命周期清理与失败隔离**：`--rm`、含任务 ID 的 `--name agent-hub-<task_id>-<nonce>` 以及身份标签 `--label agent-hub.managed=true`、`--label agent-hub.task-id=<task_id>`、`--label agent-hub.instance=<name>`；任务取消或超时时先终止本地进程树，再按容器名 + label 校验容器身份后执行 `docker kill` 与 `docker rm -f`（最多重试 3 次，每次后以 `docker inspect` 确认容器已不存在）；若身份不匹配或重试耗尽仍无法确认容器退出，则记录 `error` 事件（`container_cleanup_failed`）并标记工作区隔离（沿用现有 `workspace_quarantined` 机制），阻止后续任务复用该工作区。
 - **工作区与 Git 挂载（严格仅使用宿主侧已验证元数据）**：
   - 容器挂载仅信任 Hub 宿主侧已验证的 `task.workspace_gitdir` 与 `task.workspace_commondir`，**绝不读取工作区内 `.git` 或 `commondir` 指针**；缺少已验证元数据时（包含 `edit_worktree` 缺失元数据，或 `read_only` 工作区含 `.git` 指针/符号链接却无已验证元数据）直接报 `CONTAINER_UNAVAILABLE` 失败关闭。
-  - `edit_worktree`：工作区按相同绝对路径 `rw` 挂载；外部 `git common dir` 以 `rw` 挂载，但将 `<common>/hooks`、`<common>/config`、`<common>/info`、`<common>/worktrees` 以只读（`readonly`）嵌套 bind mount 覆盖，再将本任务独占的 `gitdir` 以 `rw` 挂回（沿用 R7-03a `hub_ws` 口径；**注意：Docker 嵌套只读覆盖尚未在真实 Docker 环境中实测验证**）。
+  - `edit_worktree`：工作区按相同绝对路径 `rw` 挂载；外部 `git common dir` 以 `rw` 挂载，但将 `<common>/hooks`、`<common>/config`、`<common>/info`、`<common>/worktrees` 以只读（`readonly`）嵌套 bind mount 覆盖，再将本任务独占的 `gitdir` 以 `rw` 挂回（沿用 R7-03a `hub_ws` 口径；嵌套只读覆盖已于 2026-12-21 在 macOS Docker Desktop 29.9.2 上用探针镜像实测生效）。
   - `read_only` / 其他只读模式：工作区及宿主侧已验证的外部 `gitdir` / `git common dir` 均以 `readonly` 挂载。
 - **家目录与 `extra_ro_mounts` 拒绝表**：
   - 默认**不挂载**宿主机家目录。
@@ -77,7 +77,7 @@
 ## 4. 已知限制（如实标注）
 
 1. **`network=none` 与云端模型 API 冲突**：大多数 CLI 执行器（Codex / Claude / Antigravity）需要联网访问模型 API，在默认 `network=none` 下**无法工作**。用户必须明确权衡：要么将 `network` 设为 `"bridge"` 并接受容器出网（当前不做域名级白名单），要么不对该执行器启用容器模式。
-2. **`edit_worktree` 共享 Git 对象库与 refs（嵌套只读挂载未在真实 Docker 上验证）**：linked worktree 模式下 `git common dir` 必须 `rw` 挂载，Hub 通过嵌套只读 bind mount 保护 `<common>/{hooks,config,info,worktrees}`（仅将本任务 `gitdir` 挂回 `rw`），但该嵌套挂载行为**尚未在真实 Docker 守护进程上实测验证**；且 `<common>/objects` 与 `<common>/refs` 仍可写，该风险由 Hub 宿主侧 `ref_integrity` 事后校验与工作区隔离（quarantine）兜底。
+2. **`edit_worktree` 共享 Git 对象库与 refs**：linked worktree 模式下 `git common dir` 必须 `rw` 挂载，Hub 通过嵌套只读 bind mount 保护 `<common>/{hooks,config,info,worktrees}`（仅将本任务 `gitdir` 挂回 `rw`），该嵌套挂载已在 macOS Docker Desktop 29.9.2 上用探针命令实测（hooks/config 写入被拒，提交正常；尚未用真实模型 CLI 镜像验证）；但 `<common>/objects` 与 `<common>/refs` 仍可写，该风险由 Hub 宿主侧 `ref_integrity` 事后校验与工作区隔离（quarantine）兜底。
 3. **镜像内二进制与认证兼容性**：容器内运行的是 Linux 环境，宿主机 macOS 二进制无法直接在容器内执行，镜像需预装对应 Linux 版 CLI；依赖 macOS Keychain 的认证方式无法通过目录挂载在 Linux 容器内复用。Claude 适配器生成的临时 `mcp-empty.json` 等宿主机路径在容器内尚未验证兼容性。
 4. **宿主机 `git_guard` shim 不跨容器生效**：宿主机生成的 `bin/git` shim 依赖宿主机路径与 Python，容器模式不挂载该目录，安全边界由容器挂载范围与事后 `ref_integrity` 承担。
 
