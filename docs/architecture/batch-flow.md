@@ -13,9 +13,9 @@ flowchart TD
     Check -->|测试失败| Rework
     Check -->|通过| Review["5. 跨家族审核 (cwd=dir, 核对 HEAD==C 且干净; 核心条目须在已接 stage 头的最终 SHA 上终审)"]
     Review -->|需修改| ReworkCheck{"返工次数未达上限?"}
-    ReworkCheck -->|是: 普通<=1 / 核心<=2| Rework["6. 汇总意见 submit_task (relation=rework, base_ref=C)"]
+    ReworkCheck -->|是: 同一项<=3| Rework["6. 汇总意见: 总控直接改, 或 submit_task (relation=rework, base_ref=C)"]
     Rework --> Wait
-    ReworkCheck -->|否| Escalate(["普通条目停下交用户 / 核心条目按预授权撤下"])
+    ReworkCheck -->|否| Escalate(["按预授权撤下条目: 保留成果, 不合入 stage"])
     Review -->|通过: 核心条目终审后不变基且不先合入其他条目| Land["7. scripts.batch.cmd_land: 非核心必要时 cherry-pick 得 C'"]
     Land --> LandCheck{"patch-id 一致 & 测试通过 & 干净?"}
     LandCheck -->|冲突 / 失败| Stop
@@ -38,4 +38,4 @@ flowchart TD
 ## 异常与恢复约束
 
 - **新会话接管恢复**：必须用 `get_events` 翻页读取 `batch-checkpoint:` 事件（不用仅带最新 20 条的 `get_work_item(include_events=true)`），对只有意图没有结果的条目按原样参数重放原 `request_id` 对账，禁止修改参数或更换 `request_id`。
-- **停批红线**：发现测试缺失、工作区被测试污染、跨家族审核额度耗尽、越界改动或版本漂移时立即停批。
+- **停批红线**：发现测试缺失、工作区被测试污染、越界改动或版本漂移时立即停批。

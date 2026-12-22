@@ -49,9 +49,9 @@
 - `docs/runtime-hardening.md`：运行时环境变量、SQLite 并发、插件白名单、进程/Git 加固
 - `docs/dashboard.md`：本机只读看板使用、Orca 自动打开与实时/任务链视图说明
 - `docs/container-isolation.md`、`docs/overnight.md`、`docs/event-intake.md`、`docs/retro.md`：容器隔离、过夜队列、事件接入与复盘工具
-- `skills/plan-code-review-workflow/`：多模型协作与风险分级流程（含 `skills/plan-code-review-workflow/SKILL.md`、`skills/plan-code-review-workflow/references/batch-mode.md`）
+- `skills/plan-code-review-workflow/`：多模型协作流程（含 `skills/plan-code-review-workflow/SKILL.md`、`skills/plan-code-review-workflow/references/executors.md`、`skills/plan-code-review-workflow/references/batch-mode.md`）
 
 ## 5. 核心模块的审核要求
 
 - **核心模块范围**：`src/agent_hub/store.py`、`src/agent_hub/service.py`、`src/agent_hub/verification.py`、`src/agent_hub/workspaces.py`、`src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/git_guard.py`、`src/agent_hub/container.py`、`src/agent_hub/quick_check.py` 及鉴权/权限/沙箱/密钥相关改动。
-- **验证与终审**：涉及核心模块的改动，合并前必须完成本机完整全量验证（`scripts/check.py`），并执行跨家族终审（作者非 Claude 时先由 Claude 借用额度审一轮，再由 `codex`（Astra）最终把关；`P0`/`P1` 阻塞合并）。
+- **验证与终审**：涉及核心模块的改动，合并前必须完成本机完整全量验证（`scripts/check.py`），并由与作者不同的模型家族完整审一次（默认 `codex`（Astra）；它是作者时换其他家族），之后只复审修复部分；未解决的 `P0`/`P1` 阻塞合并。流程见 `skills/plan-code-review-workflow/SKILL.md`。

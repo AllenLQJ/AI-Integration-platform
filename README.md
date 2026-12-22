@@ -136,7 +136,7 @@ Windows process tests use outer `cmd.exe /c` and `powershell.exe -c`, covering l
 
 ### Orchestrator skill discovery and maintenance
 
-Edit only the canonical sources under `skills/` ([`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md) and [`skills/plan-code-review-workflow/`](skills/plan-code-review-workflow/SKILL.md), including `templates/SPEC.md`, `templates/plan.md`, `templates/review-checklist.md`, and the on-demand `references/*.md`), then run from the repository root:
+Edit only the canonical sources under `skills/` ([`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md) and [`skills/plan-code-review-workflow/`](skills/plan-code-review-workflow/SKILL.md), including `templates/SPEC.md`, `templates/plan.md`, and the on-demand `references/*.md`), then run from the repository root:
 
 ```sh
 python scripts/sync_skills.py

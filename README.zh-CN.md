@@ -137,7 +137,7 @@ Windows 专用实进程测试使用与 sshd 匹配的外层 `cmd.exe /c`、`powe
 
 ### 总控 Skill 自动发现与维护
 
-只编辑 `skills/` 下的主文件（[`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md) 与 [`skills/plan-code-review-workflow/`](skills/plan-code-review-workflow/SKILL.md) 及其 `templates/SPEC.md`、`templates/plan.md`、`templates/review-checklist.md` 和按需读取的 `references/*.md`），然后在仓库根目录执行：
+只编辑 `skills/` 下的主文件（[`skills/agent-hub-orchestrator/SKILL.md`](skills/agent-hub-orchestrator/SKILL.md) 与 [`skills/plan-code-review-workflow/`](skills/plan-code-review-workflow/SKILL.md) 及其 `templates/SPEC.md`、`templates/plan.md` 和按需读取的 `references/*.md`），然后在仓库根目录执行：
 
 ```sh
 python scripts/sync_skills.py
