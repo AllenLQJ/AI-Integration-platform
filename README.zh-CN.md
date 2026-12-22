@@ -188,7 +188,7 @@ request_id 应为稳定且唯一的请求键。相同键和内容只执行一次
 
 返回 `state`、`events`、`next_seq`、`has_more`、`timed_out`。MCP 工具默认返回精简页：用 `event_count` 和 `last_message`（≤500 字符）代替 `events`，轮询不会把执行器的工具输出复制进总控上下文；需要完整事件页时传 `include_events=true`。HTTP `/rpc` 始终返回完整页。
 
-长任务请在后台 shell 运行 `python -m agent_hub wait <task_id>[,<task_id>...] --timeout 秒数` 代替轮询：等待期间不消耗总控上下文；全部终态退出码 0，需人工介入 3，超时 2。等待订阅额度恢复用 `python -m agent_hub wait-quota <执行器>`（见 `docs/quota.md`）。
+长任务请在后台 shell 运行 `python -m agent_hub wait <task_id>[,<task_id>...] --timeout 秒数` 代替轮询：等待期间不消耗总控上下文；全部终态退出码 0，需人工介入 3，超时 2。等待订阅额度恢复用 `python -m agent_hub wait-quota <执行器>`（见 `docs/quota.md`）。批次条目的沙箱验收、跨家族送审和合入 stage 用 `python -m agent_hub deliver` 一条命令完成（见 `docs/deliver.md`）。
 
 MCP `get_result` 同样默认用 `artifacts.diff_stat`（每个文件的增删行数与 `diff_bytes`）代替 `artifacts.diff`；需要全文时传 `include_diff=true`，或在 `artifacts.workspace` 中执行 `git diff <baseline>`。`timed_out=true` 只表示本次等待到期，不会取消或重发任务；任务自身期限到期则是 `state="timed_out"`，这时等待返回 `timed_out=false`。
 

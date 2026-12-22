@@ -264,8 +264,6 @@ class Codex(CLI):
         result['readonly_sandbox'] = self.readonly_sandbox
         result['network_access'] = self.network_access
         result['web_search'] = self.web_search
-        if self.model is not None:
-            result['model'] = self.model
         if self.reasoning_effort is not None:
             result['reasoning_effort'] = self.reasoning_effort
         return result

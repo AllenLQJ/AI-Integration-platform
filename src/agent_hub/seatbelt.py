@@ -620,6 +620,71 @@ def build_seatbelt_profile(
     return '\n'.join(lines) + '\n'
 
 
+# Below the home directory. Never readable by acceptance commands, whatever a manifest allows.
+SENSITIVE_HOME_PATHS = (
+    '.ssh', '.aws', '.gnupg', '.azure', '.kube', '.docker', '.config', '.netrc', '.npmrc', '.pypirc',
+    '.git-credentials', '.claude', '.claude.json', '.codex', '.gemini', '.agent-hub', '.zsh_history', '.bash_history',
+    'Library/Keychains', 'Library/Application Support', 'Library/Cookies', 'Library/Messages', 'Library/Mail',
+)
+
+
+def sensitive_read_conflict(path):
+    """Name of the sensitive home path that *path* is inside of or would expose, or None."""
+    home = os.path.realpath(Path.home())
+    for name in SENSITIVE_HOME_PATHS:
+        for candidate in _path_variants(path):
+            for target in _path_variants(os.path.join(home, name)):
+                if os.path.commonpath([candidate.lower(), target.lower()]) in {candidate.lower(), target.lower()}:
+                    return name
+    return None
+
+
+def build_acceptance_profile(*, writable, readable=(), loopback=False):
+    """Deny-by-default profile for running a repository's own commands without trusting them.
+
+    Reads: the system and toolchains outside the home directory, plus *writable* and *readable*.
+    Other people's temp files, volumes and the home directory stay hidden, and the sensitive
+    home paths are denied last so no allowance can reopen them. Writes: *writable* only.
+    No network unless *loopback*, no other processes, no keychain, LaunchServices or Apple events.
+    """
+    home = _path_variants(Path.home())
+    allowed = _unique_variants([*writable, *readable])
+    parents = {str(parent) for path in allowed for parent in Path(path).parents}
+
+    def rules(kind, paths):
+        return ' '.join(f'({kind} {_sbpl_quote(path)})' for path in paths)
+
+    lines = [
+        '(version 1)',
+        '(deny default)',
+        '(allow process-exec process-fork)',
+        '(allow signal (target same-sandbox))',
+        '(allow process-info* (target same-sandbox))',
+        '(allow sysctl-read)',
+        '(allow pseudo-tty)',
+        '(allow ipc-posix-sem ipc-posix-shm*)',
+        '(allow mach-lookup (global-name "com.apple.system.opendirectoryd.libinfo")'
+        ' (global-name "com.apple.system.logger") (global-name "com.apple.system.notification_center"))',
+        '(allow file-read* file-test-existence)',
+        '(deny file-read* ' + rules('subpath', [
+            *home, *_unique_variants(['/tmp', '/var/tmp', '/var/folders', '/Volumes', '/Library/Keychains'])]) + ')',
+        '(allow file-read-metadata ' + rules('literal', sorted(parents)) + ')',
+        '(allow file-read* ' + rules('subpath', allowed) + ')',
+        '(allow file-write* ' + rules('subpath', _unique_variants(writable)) + ' (literal "/dev/zero") '
+        + ' '.join(DEFAULT_DEVICE_RULES) + ')',
+        '(allow file-ioctl (literal "/dev/ptmx") (regex #"^/dev/tty.*"))',
+    ]
+    if loopback:
+        # Outbound must be matched on the remote end only: an unbound socket's local end also matches
+        # "localhost:*" and would open every address. Sockets such as docker or ssh-agent stay closed.
+        sockets = rules('subpath', _unique_variants(writable))
+        lines += [f'(allow network-outbound (remote ip "localhost:*") (remote unix-socket {sockets}))',
+                  f'(allow network-bind network-inbound (local ip "localhost:*") (local unix-socket {sockets}))']
+    lines.append('(deny file-read* file-write* ' + rules('subpath', _unique_variants(
+        os.path.join(h, name) for h in home for name in SENSITIVE_HOME_PATHS)) + ')')
+    return '\n'.join(lines) + '\n'
+
+
 def wrap_command(argv, profile, *, sandbox_exec=SANDBOX_EXEC):
     """Wrap *argv* with ``/usr/bin/sandbox-exec -p <profile> -- <argv...>``."""
     return [sandbox_exec, '-p', profile, '--', *argv]

@@ -9,15 +9,17 @@
 - **开工前**：基线干净、相关检查能跑、必跑套件存在。已有失败单独列出，分不清新旧失败就停。
 - **建暂存分支**：`git branch stage/<batch> <基线SHA>`。
 
-## 单条目循环（B = `stage/<batch>` 当前头，C = 候选提交）
+## 单条目循环
 
-1. **派发**：先写意图 checkpoint（含完整请求参数），再 `submit_task(mode="edit_worktree", base_ref="stage/<batch>", request_id="<batch>:<item>:dev:<round>", ...)`。不传 Hub `acceptance`（批次不用服务自动返工），不预排后续任务。
-2. **等待**：后台 `<hub-python> -m agent_hub wait <task_id> --timeout <秒>`。
-3. **候选核对**（C 须等于任务分支末端）：`git merge-base --is-ancestor B C`；`git rev-list --merges B..C` 为空；`git diff --name-status B C` 只落在允许路径；仓库没有 `refs/replace/*` 和 `info/grafts`；任务工作区干净。碰受保护路径就停，等用户拍板。空差异不算已实现。
-4. **检查**：在 Hub 的 `clones/`、`worktrees/` 之外 `git worktree add --detach <dir> C`，`git rev-parse HEAD` 必须等于 C；跑相关测试（及 lint），记命令、退出码、用例数、跳过项；跑完检出仍须干净（测试往仓库里写文件算失败）。执行器自报只作参考。
-5. **审核**（按 `SKILL.md`「谁审」）：审核任务以 `<dir>` 为 `cwd`，这样看到的就是 C。跨家族按模型算，不按 CLI 算（`antigravity_claude` 属 Claude 家族）。审核前后总控核对 `<dir>` 的 HEAD 仍为 C、`git status --porcelain` 为空。结论分通过、需修改、证据不足；证据不足时补证据再审，不算返工。提示词的范围和格式见 `checklists.md`。
-6. **返工**：把核实成立的阻塞意见汇总一次。小的由总控直接改（见下文「总控自己写代码时」），大的 `submit_task(..., base_ref=C, relation="rework", related_task_id=...)`。新候选重走第 3–5 步。次数用完仍不过，按预授权撤下。
-7. **合入**：所有证据指向同一个 C 时，`git update-ref refs/heads/stage/<batch> C B`。旧值不是 B 就失败，即版本漂移，停。成功后写结果 checkpoint。合入前确认 stage 不是符号引用，`update-ref` 加 `--no-deref`。
+验收、送审、合入由 `<hub-python> -m agent_hub deliver` 一条命令完成；清单格式、沙箱规则和限制见 Agent Hub 仓库的 `docs/deliver.md`。
+
+1. **冻结清单**：派发前把条目写成 JSON（`base` = stage 当前头、`allow`、`protect`、`checks`、核心条目的 `reviewers`），运行 `deliver init <清单.json>`。`protect` 至少包含验收脚本、锁定的测试和依赖锁文件。之后要改就 `--replace`，并在 checkpoint 写明原因。
+2. **派发**：先写意图 checkpoint（含完整请求参数），再 `submit_task(mode="edit_worktree", base_ref="stage/<batch>", request_id="<batch>:<item>:dev:<round>", ...)`。验收命令写进提示词，让执行器先自测。不传 Hub `acceptance`（批次不用服务自动返工），不预排后续任务。
+3. **推进**：紧接着后台运行 `deliver run <batch> <item> --task <task_id> --land --timeout <秒> --controller-id … --controller-epoch …`。它等任务结束，核对候选，在沙箱里验收，核心条目派跨家族审核并等结论（没额度会自己等），最后快进 stage。总控只读它输出的一页结论。
+4. **按退出码处理**：0 写结果 checkpoint，做下一项；1 返工；2 重跑同一条命令；3 看原因：越界或碰受保护路径停下问用户，冲突则从新 stage 头返工，审核结论无效就重看审核任务后再决定。
+5. **返工**：把核实成立的阻塞意见汇总一次。小的由总控直接改（见「总控自己写代码时」），大的 `submit_task(..., base_ref=<候选 SHA>, relation="rework", related_task_id=...)`，再对新任务跑第 3 步。清单的 `base` 不变。次数用完仍不过，按预授权撤下。
+
+审核意见由总控判断：`deliver` 不做自动返工。认为 FAIL 不成立时，把理由写进 checkpoint，改清单的 `review_focus` 说明后 `init --replace` 重审，不手工合入。
 
 ## 额度用完时
 
@@ -32,8 +34,7 @@
 
 ## 并行
 
-- 非核心条目可以并行开发，**合入一律串行**：后合入的条目在临时检出里 `git cherry-pick <原基线>..C` 到当前 stage 头得到 C′，核对 C′ 与 C 的 `git patch-id --stable` 一致，重跑第 3–4 步再合入。有冲突就停，不沿用原审核结论。
-- **核心条目在最终 SHA 上终审**：可以先合入已核对的非核心条目，再把核心候选接到 stage 头，在接好的 SHA 上跑全量和终审；终审通过到合入之间不合入其他条目，审完不再变基。
+- 条目可以并行开发，每条各跑一个 `deliver run`；同一 stage 的验收、送审和合入由它排队。stage 已前进时它会接到新头并重新验收、重新送审，所以先让非核心条目合入，核心条目最后跑，少审一次。
 - `stage/`、`review/` 等总控命名空间的新增、可达删除和**快进**不会让在跑任务 `merge_blocked`；非快进移动仍会阻断。
 
 ## checkpoint 与恢复
@@ -52,11 +53,11 @@
 
 ## 总控自己写代码时
 
-在 Hub 的 `clones/`、`worktrees/` 之外从 stage 头建 detached 工作区（返工则从候选 C 建），每个条目一个提交；`scripts/batch.py candidate` 只认 Hub 任务，总控的提交按第 3、4 步手工核对，再用 `batch.py land --commit <SHA>` 合入；开批前同样用 `claim_controller(task_id=<work_item_id>)` 取得工作项租约，核心条目派审核时用 `relation="review"` 且不填 `related_task_id`（被审提交没有 Hub 任务），首个审核任务用于记 checkpoint。其余步骤同上。
+在 Hub 的 `clones/`、`worktrees/` 之外从 stage 头建 detached 工作区（返工则从候选建），提交后用 `deliver run <batch> <item> --commit <SHA> --land`；核心条目在清单里填 `authors: ["claude"]`（按自己的模型家族）。开批前同样用 `claim_controller(task_id=<work_item_id>)` 取得工作项租约。审核任务由它派发，checkpoint 记在首个任务上。
 
 ## 停止条件
 
-缺测试；版本漂移（含 `update-ref` 失败）；结果不明；超预算（派发前按最坏情况预留，查不到用量不能按零算）；需要用户拍板（受保护路径、新依赖）；剩下的条目都在等用户；等额度超过批次时限。**真实越界**（误推送、改 `main`、越界写、凭据暴露）立即停批并报告。
+缺测试；stage 被外部改动；结果不明；超预算（派发前按最坏情况预留，查不到用量不能按零算）；需要用户拍板（受保护路径、新依赖）；剩下的条目都在等用户；等额度超过批次时限。**真实越界**（误推送、改 `main`、越界写、凭据暴露）立即停批并报告。
 
 ## 批末
 
@@ -65,6 +66,6 @@
 ## 护栏（第一档）
 
 - **执行环境**：Codex 有 OS 沙箱且禁网，Antigravity 没有（见 `executors.md`），执行器的 hooks 也不可依赖。所以第一档的保护主要来自下面两条，加上总控在线核对。
-- **引用与改动范围**：`ref_integrity` 发现 `main` 等非本任务分支被改就隔离并阻断合并；总控在第 3 步核对祖先、改动路径和受保护路径，越界即停。
+- **引用与改动范围**：`ref_integrity` 发现 `main` 等非本任务分支被改就隔离并阻断合并；`deliver` 核对祖先、改动路径和受保护路径，越界即停。
 - **推送**：仓库级 `.git/hooks/pre-push` 默认拒绝推送，用户推送用 `ALLOW_PUSH=1 git push`。在其他仓库跑批次前同样安装。
 - **第二档（容器工作区）**：需要离线无人值守、处理外部不可信输入、需要写入范围和禁网的硬保证，或第一档出现越界时再启用。

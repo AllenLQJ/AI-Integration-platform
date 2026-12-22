@@ -185,7 +185,7 @@ Use a stable, unique `request_id`. The same key/content executes once; changed c
 
 Responses include `state`, `events`, `next_seq`, `has_more`, and `timed_out`. The MCP tool returns a compact page by default: `events` is replaced by `event_count` and `last_message` (≤500 characters), so polling does not copy executor tool output into the controller context; pass `include_events=true` for the full page. HTTP `/rpc` always returns the full page.
 
-For long tasks, run `python -m agent_hub wait <task_id>[,<task_id>...] --timeout SECONDS` in a background shell instead of polling: it blocks without consuming controller context and exits 0 when every task is terminal, 3 when one needs the user, and 2 on timeout. To wait for subscription quota instead, use `python -m agent_hub wait-quota <executor>` (see `docs/quota.md`).
+For long tasks, run `python -m agent_hub wait <task_id>[,<task_id>...] --timeout SECONDS` in a background shell instead of polling: it blocks without consuming controller context and exits 0 when every task is terminal, 3 when one needs the user, and 2 on timeout. To wait for subscription quota instead, use `python -m agent_hub wait-quota <executor>` (see `docs/quota.md`). `python -m agent_hub deliver` takes a finished batch item through sandboxed acceptance, cross-family review and landing on its stage branch (see `docs/deliver.md`).
 
 MCP `get_result` likewise replaces `artifacts.diff` with `artifacts.diff_stat` (per-file added/removed lines, `diff_bytes`) by default; pass `include_diff=true`, or run `git diff <baseline>` in `artifacts.workspace`, for the full text. `timed_out=true` means this wait expired; it does not cancel/resend the task. A task deadline instead produces `state="timed_out"` with the wait's `timed_out=false`.
 

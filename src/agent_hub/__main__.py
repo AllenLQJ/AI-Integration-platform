@@ -65,8 +65,12 @@ def status(client):
 
 
 def main():
+    if sys.argv[1:2] == ['deliver']:
+        from .deliver import main as deliver
+        raise SystemExit(deliver(sys.argv[2:]))
     parser = argparse.ArgumentParser(description='Local Agent Hub')
-    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota'])
+    parser.add_argument('command', choices=['mcp', 'daemon', 'status', 'stop', 'restart', 'rpc', 'show', 'plugins', 'check-config', 'dashboard', 'prune', 'clear-quarantine', 'wait', 'wait-quota', 'deliver'],
+                        help='deliver：批次条目的沙箱验收、送审与合入，用法见 agent-hub deliver -h')
     parser.add_argument('tool', nargs='*', metavar='TARGET',
                         help='rpc 工具名；show/clear-quarantine 的目标；wait 的一个或多个 task_id，wait-quota 的一个或多个执行器或额度池（空格或逗号分隔）')
     parser.add_argument('--arguments', default='{}', help='rpc 参数 JSON 对象；用 - 从 stdin 读取')

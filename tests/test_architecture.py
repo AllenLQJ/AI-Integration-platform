@@ -76,7 +76,6 @@ FORBIDDEN_ADAPTER_MODULES = frozenset({
 })
 
 STDLIB_ONLY_SCRIPTS = (
-    'scripts/batch.py',
     'scripts/check.py',
     'scripts/sync_skills.py',
 )
@@ -101,6 +100,8 @@ ALLOWED_DYNAMIC_COMMANDS: dict[tuple[str, str], str] = {
         '使用经 SUPPORTED_RUNTIMES 白名单与 shutil.which 解析的容器运行时（docker）执行 info / image inspect 预检（非 git）',
     ('src/agent_hub/container.py', 'stop_container'):
         '使用已校验的容器运行时（docker）在身份校验后执行 kill / rm -f 重试清理任务容器（非 git）',
+    ('src/agent_hub/deliver.py', '_run_sandboxed'):
+        '经 wrap_command 在默认拒绝的 seatbelt 策略内运行清单里的验收命令；沙箱起不来就判失败（非宿主 git）',
     ('src/agent_hub/orca_board.py', '_orca'):
         '调用 ORCA_CLI_COMMAND 环境变量指向的 orca CLI（非 git）',
     ('src/agent_hub/processes.py', 'spawn_process'):

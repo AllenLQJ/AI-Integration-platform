@@ -36,7 +36,7 @@
 - 静态检查：`python -m ruff check src scripts tests`（架构约束见 `tests/test_architecture.py`：宿主 git 与动态命令须走白名单/登记）
 - 完整 CI 等价验证：`python scripts/check.py <SHA>`（在仓库外建 detached worktree 核对 SHA，依次执行 `scripts/sync_skills.py --check`、`ruff check`、`unittest` 全量、`node --test tests/frontend/*.mjs` 并检查检出干净）
 - Skill 同步：`python scripts/sync_skills.py`（修改 `skills/` 后必须运行；`python scripts/sync_skills.py --check` 仅校验）
-- 批次推进助手：`python scripts/batch.py`（提供 `candidate` 候选验收与 `land` CAS 快进 `stage` 分支，标准库实现）
+- 批次条目推进：`python -m agent_hub deliver`（沙箱验收、核心送审、合入 `stage`，见 `docs/deliver.md`）
 - 实测探针（不在 CI）：`scripts/probe_codex_sandbox.py --sandbox-only`、`scripts/probe_exec_guard.py --run`；可选 hook：`scripts/install_hooks.py`
 
 ## 4. 文档入口
@@ -45,10 +45,10 @@
 - `docs/architecture/`：核心架构索引（`docs/architecture/README.md`、`docs/architecture/task-state-machine.md`、`docs/architecture/controller-lease.md`、`docs/architecture/batch-flow.md`）
 - `docs/runtime-hardening.md`：运行时环境变量、SQLite 并发、插件白名单、进程/Git 加固
 - `docs/dashboard.md`：本机只读看板使用、Orca 自动打开与实时/任务链视图说明
-- `docs/container-isolation.md`、`docs/quota.md`：容器隔离与订阅额度预检
+- `docs/container-isolation.md`、`docs/quota.md`、`docs/deliver.md`：容器隔离、订阅额度预检、批次验收与合入
 - `skills/plan-code-review-workflow/`：多模型协作流程（含 `skills/plan-code-review-workflow/SKILL.md`、`skills/plan-code-review-workflow/references/executors.md`、`skills/plan-code-review-workflow/references/batch-mode.md`）
 
 ## 5. 核心模块的审核要求
 
-- **核心模块范围**：`src/agent_hub/store.py`、`src/agent_hub/service.py`、`src/agent_hub/verification.py`、`src/agent_hub/workspaces.py`、`src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/git_guard.py`、`src/agent_hub/container.py`、`src/agent_hub/quick_check.py` 及鉴权/权限/沙箱/密钥相关改动。
+- **核心模块范围**：`src/agent_hub/store.py`、`src/agent_hub/service.py`、`src/agent_hub/verification.py`、`src/agent_hub/workspaces.py`、`src/agent_hub/processes.py`、`src/agent_hub/seatbelt.py`、`src/agent_hub/git_guard.py`、`src/agent_hub/container.py`、`src/agent_hub/quick_check.py`、`src/agent_hub/deliver.py` 及鉴权/权限/沙箱/密钥相关改动。
 - **验证与终审**：涉及核心模块的改动，合并前必须完成本机完整全量验证（`scripts/check.py`），并由与作者不同的模型家族完整审一次（默认 `codex`（Astra）；它是作者时换其他家族），之后只复审修复部分；未解决的 `P0`/`P1` 阻塞合并。流程见 `skills/plan-code-review-workflow/SKILL.md`。

@@ -187,7 +187,10 @@ class CLI:
 
     def diagnose(self):
         with self.pinned_executable() as resolved:
-            return self._diagnose(resolved)
+            result = self._diagnose(resolved)
+        if isinstance(getattr(self, 'model', None), str):
+            result['model'] = self.model
+        return result
 
     def _diagnose(self, resolved):
         cfg = getattr(self, 'container_isolation', None)
