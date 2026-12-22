@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from pathlib import Path
 from .config import data_dir, private_dir
 from .models import TERMINAL, HubError
+from .quota import QUOTA_POOLS
 
 # Variables that belong to the agent session which happened to start the daemon. The
 # daemon outlives that session: it must not keep the session's tokens, and hosts such
@@ -504,13 +505,13 @@ def wait_for_quota(client, targets, timeout_seconds, clock=time.monotonic, wall_
             quotas = {t: {'state': 'unknown', 'reason': 'hub_unavailable'} for t in targets}
         else:
             quotas = {t: _quota_for_target(agents, t) for t in targets}
-            missing = [t for t in targets if t not in agents and quotas[t] is None]
+            missing = [t for t in targets if t not in agents and t not in QUOTA_POOLS]
             if missing:
                 raise HubError('INVALID_ARGUMENT', '未知的执行器或额度池：' + ', '.join(missing))
-            if any(q is None for q in quotas.values()):
-                return 'unreadable', quotas  # quota checks are off or the executor has no pool
-        if any(q['state'] in {'normal', 'tight'} or q.get('switchable') for q in quotas.values()):
+        if any(q and (q['state'] in {'normal', 'tight'} or q.get('switchable')) for q in quotas.values()):
             return 'ready', quotas
+        if any(q is None for q in quotas.values()):
+            return 'unreadable', quotas  # quota checks are off or the executor has no pool
         now = clock()
         for target, quota in quotas.items():
             if quota['state'] == 'unknown':

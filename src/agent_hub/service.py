@@ -149,7 +149,8 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                             # The next dispatch would switch accounts instead of being refused.
                             with self.lock:
                                 plan, _ = self.quota_manager.plan_switch(pool, self._used_local_pools())
-                                if plan is not None and not self._provider_has_active_tasks(plan.provider):
+                                if (plan is not None and plan.provider not in self._switching_providers
+                                        and not self._provider_has_active_tasks(plan.provider)):
                                     quota = dict(quota, switchable=True)
                         agents[name]['quota'] = quota
             return agents if verbose else {name: self._compact_diagnosis(info) for name, info in agents.items()}

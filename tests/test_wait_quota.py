@@ -90,6 +90,10 @@ class WaitForQuotaTest(unittest.TestCase):
         self.assertEqual(FakeHub(lambda t: agents).wait(['agy'], 60)[0], 'ready')
         self.assertEqual(FakeHub(lambda t: agents).wait(['codex'], 60)[0], 'timeout')
         self.assertEqual(FakeHub(lambda t: agents).wait(['muse'], 60), ('unreadable', {'muse': None}))
+        self.assertEqual(FakeHub(lambda t: agents).wait(['muse', 'claude'], 60)[0], 'ready')
+        off = FakeHub(lambda t: {'codex': {}})
+        self.assertEqual(off.wait(['codex'], 60)[0], 'unreadable')
+        self.assertEqual(off.wait(['antigravity_gemini'], 60)[0], 'unreadable')
         with self.assertRaises(HubError) as ctx:
             FakeHub(lambda t: agents).wait(['codx'], 60)
         self.assertEqual(ctx.exception.code, 'INVALID_ARGUMENT')
