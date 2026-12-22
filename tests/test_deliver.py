@@ -230,6 +230,19 @@ class DeliverTest(unittest.TestCase):
         self.assertTrue(self.run_item(task_id=task_id)['landed'])
         self.assertEqual((self.stage(), self.hub.dispatches), (landed, 2))
 
+    def test_task_dispatched_from_a_stage_that_moved_after_the_manifest_was_frozen(self):
+        self.init({'id': 'j', 'base': self.base, 'allow': ['other.sh'], 'checks': ['true']})
+        _, second = self.task('c', {'other.sh': 'true\n'})
+        self.run_item('j', commit=second)
+        task_id, commit = self.task('a', {'greet.sh': 'echo hi\n'}, base=second)
+        report = self.run_item(task_id=task_id)
+        self.assertEqual((report['landed'], self.stage(), report['paths']), (True, commit, ['greet.sh']), report)
+        outside, _ = self.task('d', {'greet.sh': 'echo hi\n# 2\n', 'other.sh': 'false\n'}, base=commit)
+        self.assertIn('other.sh', self.run_item(task_id=outside)['reason'])
+        self.init(replace=True, base=commit)
+        stale, _ = self.task('e', {'greet.sh': 'echo hi\n# 3\n'}, base=second)
+        self.assertIn('base', self.run_item(task_id=stale)['reason'])
+
     def test_crash_after_landing_does_not_land_twice(self):
         other = {'id': 'j', 'base': self.base, 'allow': ['other.sh'], 'checks': ['true']}
         self.init(other)
@@ -510,7 +523,11 @@ class ManifestTest(unittest.TestCase):
         self.assertIsNone(sensitive_read_conflict(home / '.cargo'))
         self.assertIsNone(sensitive_read_conflict(self.dir))
 
-    def test_paths_moved_by_the_environment_are_sensitive_too(self):
+    def test_moved_credentials_and_unknown_models_are_not_trusted(self):
+        with mock.patch.dict(os.environ, {'KUBECONFIG': '/opt/creds/a:/opt/creds/b'}):
+            self.assertTrue(sensitive_read_conflict('/opt/creds/b'))
+        self.assertEqual(deliver.model_family('renamed-model', AGENTS['codex']), None)
+        self.assertEqual(deliver.model_family(None, AGENTS['codex']), 'gpt')
         with mock.patch.dict(os.environ, {'CODEX_HOME': str(self.dir / 'codex')}):
             self.assertTrue(sensitive_read_conflict(self.dir / 'codex' / 'auth.json'))
             self.assertTrue(sensitive_read_conflict(self.dir))

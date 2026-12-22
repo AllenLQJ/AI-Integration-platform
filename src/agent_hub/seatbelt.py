@@ -639,7 +639,7 @@ ACCEPTANCE_READ_ROOTS = ('/System', '/usr', '/bin', '/sbin', '/opt', '/nix', '/L
 
 def _sensitive_paths():
     home = os.path.realpath(Path.home())
-    moved = [os.environ.get(name) or '' for name in SENSITIVE_PATH_VARIABLES]
+    moved = [path for name in SENSITIVE_PATH_VARIABLES for path in os.environ.get(name, '').split(os.pathsep)]
     return [os.path.join(home, name) for name in SENSITIVE_HOME_PATHS] + [p for p in moved if os.path.isabs(p)]
 
 

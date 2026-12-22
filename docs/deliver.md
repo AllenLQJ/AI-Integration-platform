@@ -21,7 +21,7 @@ python -m agent_hub deliver run <批次> <条目> (--task <ID> | --commit <40 �
 
 | 字段 | 说明 |
 | :-- | :-- |
-| `base` | 派发时用的 stage 提交，须一直在 stage 的历史上 |
+| `base` | 冻结清单时的 stage 头，候选和 stage 都须包含它。之后 stage 前进再派发也可以，候选的改动从它与 stage 的分叉点算起 |
 | `allow` / `protect` | 允许改动的路径 / 命中就停下的路径（验收脚本、依赖锁文件）。以 `/` 结尾表示目录，否则须完全一致 |
 | `checks` | 至少一条，任意 shell 命令，在同一份检出里依次执行，任一非零即失败 |
 | `check_timeout` | 单条命令的秒数，默认 1800 |

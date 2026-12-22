@@ -209,8 +209,6 @@ def rebase_onto(repo, base, stage_head, candidate):
     drivers = run_safe_git(repo, 'config', '--get-regexp', r'^merge\..*\.driver$')
     if drivers.returncode != 1:
         raise Stop('needs_controller', '仓库配置了 merge 驱动，拒绝自动合并')
-    if not _is_ancestor(repo, base, stage_head):
-        raise Stop('needs_controller', '条目 base 不在 stage 上')
     merged = run_safe_git(repo, 'merge-tree', '--write-tree', '--no-messages', '--name-only',
                           f'--merge-base={base}', stage_head, candidate, timeout=120)
     if merged.returncode == 1:
@@ -333,9 +331,9 @@ def run_acceptance(repo, commit, item, log_path, deadline):
 
 def model_family(model, info):
     """Family of a model name; without one, only what the executor's own CLI implies."""
-    text = str(model or '').lower()
-    return (next((family for key, family in _FAMILIES if key in text), None)
-            or _POOL_FAMILY.get((info.get('quota') or {}).get('pool')))
+    if model:
+        return next((family for key, family in _FAMILIES if key in str(model).lower()), None)
+    return _POOL_FAMILY.get((info.get('quota') or {}).get('pool'))
 
 
 REVIEW_PROMPT = '''代码审核（只读）。你与作者不是同一模型家族。当前目录检出的提交应为 {commit}，先用 git rev-parse HEAD 核对。
@@ -464,10 +462,15 @@ class Delivery:
         for commit, record in self.state['records'].items():
             if record['source'] == source and self.proven(record) and _is_ancestor(self.repo, commit, head):
                 return head, commit, True
-        check_range(self.repo, self.item['base'], source, self.item)
+        # Other items may have landed between freezing the manifest and dispatching this one: what the
+        # candidate already shares with the stage is not its own change.
+        fork = run_safe_git(self.repo, 'merge-base', head, source).stdout.strip()
+        if not fork or not _is_ancestor(self.repo, self.item['base'], fork):
+            raise Stop('needs_controller', '候选或 stage 不包含条目的 base')
+        check_range(self.repo, fork, source, self.item)
         target = source
         if not _is_ancestor(self.repo, head, source):
-            target = rebase_onto(self.repo, self.item['base'], head, source)
+            target = rebase_onto(self.repo, fork, head, source)
             _git(self.repo, 'update-ref', f'refs/heads/review/{self.manifest["batch"]}/{self.item_id}-{target[:12]}',
                  target)
         paths = check_range(self.repo, head, target, self.item)
