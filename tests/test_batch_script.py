@@ -1792,6 +1792,104 @@ class TestBatchGitHardening(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertIn(b"timed out", res_to.stderr.lower())
 
+    def test_populated_submodule_clean_filter_not_triggered_by_status(self) -> None:
+        tid = _task_id(106)
+        _git(self.repo, "checkout", "-b", f"hub/{tid}", self.base)
+
+        # Create a real nested git repo at src/sub with a malicious clean filter
+        sub_dir = self.repo / "src" / "sub"
+        sub_dir.mkdir(parents=True, exist_ok=True)
+        _git(sub_dir, "init", "-b", "dev")
+        _git(sub_dir, "config", "user.name", "Sub User")
+        _git(sub_dir, "config", "user.email", "sub@example.com")
+        (sub_dir / ".gitattributes").write_text("*.txt filter=evil\n", encoding="utf-8")
+        (sub_dir / "note.txt").write_text("hello\n", encoding="utf-8")
+        _git(sub_dir, "add", ".")
+        _git(sub_dir, "commit", "-m", "sub init")
+        sub_sha = _git(sub_dir, "rev-parse", "HEAD").stdout.strip()
+
+        # Register gitlink (mode 160000) in parent commit on hub/<tid>
+        _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{sub_sha},src/sub")
+        _git(self.repo, "commit", "-m", "add gitlink src/sub")
+        _git(self.repo, "checkout", "--detach", self.base)
+        shutil.rmtree(sub_dir)
+        _seed_hub_task(self.hub_data, tid)
+
+        # Create hub worktree for task and populate src/sub with its own .git + clean filter
+        hub_wt = self.hub_data / "worktrees" / tid
+        hub_wt.parent.mkdir(parents=True, exist_ok=True)
+        _git(self.repo, "worktree", "add", str(hub_wt), f"hub/{tid}")
+        wt_sub = hub_wt / "src" / "sub"
+        wt_sub.mkdir(parents=True, exist_ok=True)
+        _git(wt_sub, "init", "-b", "dev")
+        _git(wt_sub, "config", "user.name", "Sub User")
+        _git(wt_sub, "config", "user.email", "sub@example.com")
+        (wt_sub / ".gitattributes").write_text("*.txt filter=evil\n", encoding="utf-8")
+        (wt_sub / "note.txt").write_text("hello\n", encoding="utf-8")
+        _git(wt_sub, "add", ".")
+        _git(wt_sub, "commit", "-m", "sub init")
+
+        marker = self.root / "marker-sub-clean"
+        _git(wt_sub, "config", "filter.evil.clean", f"touch {marker} && cat")
+
+        # Touch mtime so git status must re-filter note.txt inside submodule
+        note = wt_sub / "note.txt"
+        st = note.stat()
+        os.utime(note, (st.st_atime + 10, st.st_mtime + 10))
+
+        # Prove bare git status --ignore-submodules=none triggers the submodule clean filter
+        _git(hub_wt, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none")
+        self.assertTrue(marker.exists(), "bare git status should trigger submodule clean filter")
+        marker.unlink()
+
+        st = note.stat()
+        os.utime(note, (st.st_atime + 20, st.st_mtime + 20))
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("FAIL hub-worktree-clean", proc.stdout)
+        self.assertIn("子模块", proc.stdout)
+        self.assertFalse(marker.exists(), "batch.py candidate must not trigger submodule clean filter")
+        self.assertFalse(checkout.exists(), "failed candidate must not leave checkout behind")
+
+    def test_unpopulated_gitlink_allowed_by_candidate(self) -> None:
+        tid = _task_id(107)
+        _git(self.repo, "checkout", "-b", f"hub/{tid}", self.base)
+        # Register an unpopulated gitlink (mode 160000) without a .git inside src/sub
+        _git(self.repo, "update-index", "--add", "--cacheinfo", f"160000,{self.base},src/sub")
+        _git(self.repo, "commit", "-m", "add unpopulated gitlink")
+        _git(self.repo, "checkout", "--detach", self.base)
+        _seed_hub_task(self.hub_data, tid)
+
+        hub_wt = self.hub_data / "worktrees" / tid
+        hub_wt.parent.mkdir(parents=True, exist_ok=True)
+        _git(self.repo, "worktree", "add", str(hub_wt), f"hub/{tid}")
+        # Confirm gitlink dir has no .git
+        self.assertFalse(os.path.lexists(hub_wt / "src" / "sub" / ".git"))
+
+        checkout = self.root / "checkouts" / tid
+        proc = _run_batch(
+            self.repo,
+            "candidate",
+            "--task", tid,
+            "--base", self.base,
+            "--allow", "src/",
+            "--checkout", str(checkout),
+            "--hub-data", str(self.hub_data),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("OK   hub-worktree-clean:", proc.stdout)
+        self.assertTrue(checkout.is_dir())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -47,6 +47,7 @@ _SAFE_GIT_CONFIG: tuple[str, ...] = (
     "-c", f"core.attributesFile={os.devnull}",
     "-c", "core.pager=",
     "-c", "diff.external=",
+    "-c", "diff.submodule=short",
     "-c", "core.askPass=",
     "-c", "credential.helper=",
     "-c", f"core.sshCommand={os.devnull}",
@@ -440,6 +441,21 @@ def _patch_id(base: str, head: str, *, cwd: Path) -> tuple[str | None, str]:
 
 
 def _status_clean(worktree: Path) -> tuple[bool, str]:
+    ls_proc = _run_git(["ls-files", "-s", "-z"], cwd=worktree)
+    if ls_proc.returncode != 0:
+        detail = ls_proc.stderr.decode("utf-8", errors="replace").strip() or f"exit={ls_proc.returncode}"
+        return False, f"git ls-files failed: {detail}"
+    for entry in ls_proc.stdout.split(b"\x00"):
+        if not entry or b"\t" not in entry:
+            continue
+        meta, raw_path = entry.split(b"\t", 1)
+        mode = meta.split(b" ", 1)[0]
+        if mode != b"160000":
+            continue
+        sub_rel = os.fsdecode(raw_path)
+        if os.path.lexists(os.path.join(worktree, sub_rel, ".git")):
+            return False, f"存在已填充的子模块（{sub_rel}），拒绝执行 status"
+
     proc = _git_text(
         ["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"],
         cwd=worktree,
