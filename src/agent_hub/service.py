@@ -290,7 +290,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             pending = signal
         if not self._quota_switch_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             if pending.plan is None:
-                return fn(None, None)
+                raise HubError('QUOTA_SWITCHING', '正在切换 Antigravity 账号，尚未复核完；请稍后用同一 request_id 重试')
             outcome = {'reason': 'timeout'}
         else:
             try:

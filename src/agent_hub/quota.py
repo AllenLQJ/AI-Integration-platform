@@ -543,6 +543,11 @@ class QuotaManager:
                 local.value = prev
         return self.source.select_account(account_id)
 
+    def _wait_timed_out_locked(self) -> tuple[None, str]:
+        # Same rule as a failed read: the reading that needed a refresh must not be used any more.
+        self._good_snapshot = None
+        return None, 'timeout'
+
     def _refresh(self, *, force: bool = False, pool: str | None = None,
                  deadline: float | None = None) -> tuple[Snapshot | None, str | None]:
         """Single-flight refresh with epoch fencing. Never raises; total wait bounded."""
@@ -566,16 +571,12 @@ class QuotaManager:
                     while self._inflight and self._generation == start_gen and not self._closed:
                         remaining = effective_deadline - time.monotonic()
                         if remaining <= 0:
-                            if not force and self._is_good_valid_locked(self.clock(), pool) and self._good_epoch >= target_epoch:
-                                return self._good_snapshot, None
-                            return None, 'timeout'
+                            return self._wait_timed_out_locked()
                         self._cond.wait(timeout=remaining)
                     if self._closed:
                         return None, 'source_unavailable'
                     if self._inflight:
-                        if not force and self._is_good_valid_locked(self.clock(), pool) and self._good_epoch >= target_epoch:
-                            return self._good_snapshot, None
-                        return None, 'timeout'
+                        return self._wait_timed_out_locked()
                     if (inflight_epoch >= target_epoch
                             and self._last_completed_epoch == inflight_epoch
                             and self._epoch == inflight_epoch):
@@ -584,9 +585,7 @@ class QuotaManager:
                     target_epoch = max(target_epoch, self._epoch)
                     continue
                 if effective_deadline - time.monotonic() <= 0:
-                    if not force and self._is_good_valid_locked(self.clock(), pool) and self._good_epoch >= target_epoch:
-                        return self._good_snapshot, None
-                    return None, 'timeout'
+                    return self._wait_timed_out_locked()
                 read_epoch = self._epoch
                 self._inflight = True
                 self._inflight_epoch = read_epoch

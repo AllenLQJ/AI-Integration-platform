@@ -74,7 +74,7 @@ Agent Hub 可在派发本机任务前读取订阅剩余额度，在额度紧张�
 4. 只要当前账号另一个“本机已有配置执行器在用的池”不是 `exhausted`（含 `unknown`），候选账号该池为 `exhausted` 就不切。
 5. 本机当前没有占槽的 Antigravity 任务（`running`、`waiting_for_user`、`cancelling`，按适配器 `quota_provider='antigravity'` 统计，不受 `model` 缺失或 `quota_pool=null` 覆盖影响）。若存在占槽任务，直接返回 `QUOTA_EXHAUSTED` 并提示等待它们结束后重试。
 
-切换在释放全部锁后串行执行，拿到切换锁后会重新做一遍全部校验（租约、占槽、额度）；切换期间提交的 Antigravity 任务会等切换和复核结束再判定；切换期间调度器暂停启动所有 `quota_provider='antigravity'` 的排队任务（其他执行器照常派发），结束后清除标记并唤醒调度器。切换成功后立即作废缓存并重新读取复核。Orca 在切换后的几秒内状态为 `fetching`（还没有新读数），Hub 每秒重读一次，最多等 15 秒；平时遇到 `fetching` 也不会按正常缓存时间保留：
+切换在释放全部锁后串行执行，拿到切换锁后会重新做一遍全部校验（租约、占槽、额度）；切换期间提交的 Antigravity 任务会等切换和复核结束再判定（等待超过派发时限则报 `QUOTA_SWITCHING`，不建任务，可用同一 `request_id` 重试）；切换期间调度器暂停启动所有 `quota_provider='antigravity'` 的排队任务（其他执行器照常派发），结束后清除标记并唤醒调度器。切换成功后立即作废缓存并重新读取复核。Orca 在切换后的几秒内状态为 `fetching`（还没有新读数），Hub 每秒重读一次，最多等 15 秒；平时遇到 `fetching` 也不会按正常缓存时间保留：
 
 - 新账号目标池 `< block_percent` 且未让另一个在用池变为 `exhausted`：继续派发，并在新任务上记录 `system` 事件（对外仅使用“账号 1”“账号 2”等顺序编号，不记录邮箱或 `accountId`）。
 - 仍 `exhausted`，或另一个在用的池因此变成 `exhausted`：切回原账号一次并确认切回，返回 `QUOTA_EXHAUSTED`，冷却生效。

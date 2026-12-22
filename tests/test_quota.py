@@ -865,6 +865,23 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
         self.assertEqual(src.select_calls, [])
         self.assertEqual(svc._switching_providers, set())
 
+    def test_submit_that_cannot_wait_for_the_switch_is_refused_and_retryable(self):
+        src = FakeQuotaSource(Snapshot(checked_at=self.now[0], reason='timeout'), clock=lambda: self.now[0])
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({'agy_g': FakeAdapter('antigravity_gemini')}, quota_manager=qm)
+        wid = self._create_wi(svc)
+        with svc.lock:
+            svc._switching_providers.add('antigravity')
+        svc._quota_switch_lock.acquire()
+        with mock.patch('agent_hub.service.QUOTA_FLOW_MAX_SECONDS', 0.2), self.assertRaises(HubError) as ctx:
+            self._submit_async(svc, wid, 'req-late')()
+        self.assertEqual(ctx.exception.code, 'QUOTA_SWITCHING')
+        self.assertIsNone(svc.store.by_request('req-late'))
+        with svc.lock:
+            svc._switching_providers.clear()
+        svc._quota_switch_lock.release()
+        self._wait_terminal(svc, self._submit_async(svc, wid, 'req-late')()['id'])
+
     def test_submit_during_an_unverified_switch_waits_for_the_rollback(self):
         active, selecting, resume = [1], threading.Event(), threading.Event()
 
@@ -1414,6 +1431,29 @@ class QuotaReworkRegressionTest(unittest.TestCase):
         self.now[0] += 41
         src.set_payload(_orca_payload(self.now[0], codex_used=99))
         self.assertEqual(qm.refresh_for_pool('codex')['state'], 'exhausted')
+
+    def test_timed_out_wait_for_a_reread_drops_the_old_reading(self):
+        started, finish = threading.Event(), threading.Event()
+        self.addCleanup(finish.set)
+
+        def on_read(call):
+            if call == 2:
+                started.set()
+                finish.wait(10)
+
+        src = FakeQuotaSource(_orca_payload(self.now[0], codex_used=99), clock=lambda: self.now[0], on_read=on_read)
+        qm = QuotaManager(src, clock=lambda: self.now[0])
+        self.assertEqual(qm.refresh_for_pool('codex')['state'], 'exhausted')
+        self.now[0] += 16
+        reader = threading.Thread(target=qm.refresh_for_pool, args=('codex',), daemon=True)
+        reader.start()
+        self.assertTrue(started.wait(5))
+        result = qm.refresh_for_pool('codex', deadline=time.monotonic() + 0.1)
+        self.assertEqual((result['state'], result['reason']), ('unknown', 'timeout'))
+        self.assertEqual(qm.peek('codex')['state'], 'unknown')
+        finish.set()
+        reader.join(5)
+        self.assertEqual(qm.peek('codex')['state'], 'exhausted')
 
     def test_unreadable_pool_is_reread_after_the_failure_ttl(self):
         broken = _orca_payload(self.now[0])
