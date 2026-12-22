@@ -904,6 +904,7 @@ def container_permission_policy(config, mode, *, base_policy=None):
         'allows_write': mode == 'edit_worktree',
         'allows_commands': allows_commands,
         'os_sandbox': True,
+        'network_isolated': config.network == 'none',
         'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
         'scope_note': f'{hardening_note} {mount_note} {extra_note} {net_note}',
     }

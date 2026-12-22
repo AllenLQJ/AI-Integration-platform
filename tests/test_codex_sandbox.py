@@ -659,6 +659,101 @@ class CodexSandboxTests(unittest.TestCase):
             self.assertIn('--tmpfs /tmp', adapter.permission_policy('edit_worktree')['scope_note'])
             self.assertIn('不挂载宿主机任务独占 TMPDIR', adapter.permission_policy('edit_worktree')['scope_note'])
 
+    def test_web_search_default_preserves_command_and_disabled_adds_flags_and_network_isolated_truth_table(self):
+        from agent_hub.config import adapters as load_adapters
+
+        expected_disabled_features = (
+            'browser_use',
+            'browser_use_external',
+            'in_app_browser',
+            'computer_use',
+            'image_generation',
+            'plugins',
+            'remote_plugin',
+        )
+        with tempfile.TemporaryDirectory() as td:
+            _, wt, _, _ = _make_git_worktree(td)
+            # 1. Default web_search="default": command line unchanged (no web_search / browser_use flags), network_isolated=False
+            default_adapter = Codex('codex')
+            self.assertEqual(default_adapter.web_search, 'default')
+            for mode in ('read_only', 'edit_worktree'):
+                cmd = default_adapter.command({'mode': mode, 'workspace': str(wt), 'prompt': 'p'})
+                self.assertNotIn('web_search="disabled"', cmd)
+                for feat in expected_disabled_features:
+                    self.assertNotIn(f'features.{feat}=false', cmd)
+                self.assertFalse(default_adapter.permission_policy(mode)['network_isolated'])
+
+            # 2. web_search="disabled": command line includes -c web_search="disabled" and all 7 features.<x>=false
+            disabled_adapter = Codex('codex', web_search='disabled')
+            for mode in ('read_only', 'edit_worktree'):
+                cmd = disabled_adapter.command({'mode': mode, 'workspace': str(wt), 'prompt': 'p'})
+                self.assertIn('web_search="disabled"', cmd)
+                for feat in expected_disabled_features:
+                    self.assertIn(f'features.{feat}=false', cmd)
+
+            # 3. Full truth table for network_isolated consistent with command()
+            combos = [
+                # (sandbox_mode, readonly_sandbox, network_access, web_search, exp_ro, exp_edit)
+                ('workspace-write', 'enabled', False, 'default', False, False),
+                ('workspace-write', 'enabled', True, 'default', False, False),
+                ('workspace-write', 'enabled', False, 'disabled', True, True),
+                ('workspace-write', 'enabled', True, 'disabled', True, False),
+                ('danger-full-access', 'enabled', False, 'disabled', True, False),
+                ('danger-full-access', 'disabled', False, 'disabled', False, False),
+                ('danger-full-access', 'enabled', False, 'default', False, False),
+            ]
+            for s_mode, ro_sb, net_acc, ws, exp_ro, exp_edit in combos:
+                with self.subTest(sandbox_mode=s_mode, readonly_sandbox=ro_sb, network_access=net_acc, web_search=ws):
+                    adapter = Codex(
+                        'codex',
+                        sandbox_mode=s_mode,
+                        readonly_sandbox=ro_sb,
+                        network_access=net_acc,
+                        web_search=ws,
+                    )
+                    ro_pol = adapter.permission_policy('read_only')
+                    edit_pol = adapter.permission_policy('edit_worktree')
+                    self.assertIs(ro_pol['network_isolated'], exp_ro)
+                    self.assertIs(edit_pol['network_isolated'], exp_edit)
+
+                    ro_cmd = adapter.command({'mode': 'read_only', 'workspace': str(wt), 'prompt': 'p'})
+                    edit_cmd = adapter.command({'mode': 'edit_worktree', 'workspace': str(wt), 'prompt': 'p'})
+                    if exp_ro:
+                        self.assertIn('permissions.hub_readonly.network.enabled=false', ro_cmd)
+                        self.assertIn('web_search="disabled"', ro_cmd)
+                    if exp_edit:
+                        self.assertIn('permissions.hub_ws.network.enabled=false', edit_cmd)
+                        self.assertIn('web_search="disabled"', edit_cmd)
+
+            # 4. Invalid web_search values fail with INVALID_CONFIG (direct & via config.adapters)
+            for bad in ('enabled', 'off', '', True, 0):
+                with self.subTest(bad=bad), self.assertRaises(HubError) as ctx:
+                    Codex('codex', web_search=bad)
+                self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+
+            # Top-level or non-codex web_search rejected by config.adapters
+            cfg_dir = Path(td) / 'cfg-bad-owner'
+            cfg_dir.mkdir()
+            (cfg_dir / 'config.json').write_text(
+                json.dumps({'agents': {'antigravity': {'executable': 'agy', 'web_search': 'disabled'}}}),
+                encoding='utf-8',
+            )
+            with self.assertRaises(HubError) as ctx:
+                load_adapters(cfg_dir)
+            self.assertEqual(ctx.exception.code, 'INVALID_CONFIG')
+
+            # Valid config.adapters loading passes web_search="disabled" through
+            cfg_ok = Path(td) / 'cfg-ok'
+            cfg_ok.mkdir()
+            (cfg_ok / 'config.json').write_text(
+                json.dumps({'agents': {'codex': {'executable': 'codex', 'web_search': 'disabled'}}}),
+                encoding='utf-8',
+            )
+            loaded = load_adapters(cfg_ok)
+            self.assertEqual(loaded['codex'].web_search, 'disabled')
+            self.assertTrue(loaded['codex'].permission_policy('edit_worktree')['network_isolated'])
+            self.assertTrue(loaded['codex'].permission_policy('read_only')['network_isolated'])
+
 
 if __name__ == '__main__':
     unittest.main()

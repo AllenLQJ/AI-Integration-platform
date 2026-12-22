@@ -87,8 +87,9 @@ class Muse:
             'allows_write': True,
             'allows_commands': True,
             'os_sandbox': False,
+            'network_isolated': False,
             'workspace': 'remote_and_connected_devices',
-            'scope_note': 'Gadget Link 仅出站（register_device=False）；远端动作取决于 Muse 云 VM 及已授权设备权限',
+            'scope_note': 'Gadget Link 仅出站（register_device=False）；远端动作取决于 Muse 云 VM 及已授权设备权限，未做网络隔离',
         }
 
     def diagnose(self):

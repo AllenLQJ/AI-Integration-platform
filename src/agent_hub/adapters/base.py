@@ -174,7 +174,7 @@ class CLI:
         self.executable_spec = str(value)
 
     def permission_policy(self, mode):
-        base = {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None}
+        base = {'enforced_by': 'unknown', 'enforced': False, 'allows_write': None, 'network_isolated': False}
         cfg = getattr(self, 'container_isolation', None)
         if cfg is not None:
             return container_permission_policy(cfg, mode, base_policy=base)

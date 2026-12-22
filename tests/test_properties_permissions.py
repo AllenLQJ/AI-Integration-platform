@@ -38,6 +38,8 @@ _NON_SANDBOX_ENFORCERS = frozenset({
 def _build_test_agents_config(
     codex_sandbox_mode: str,
     codex_readonly_sandbox: str,
+    codex_network_access: bool,
+    codex_web_search: str,
     agy_os_sandbox: str,
     remote_mode: str,
 ) -> dict:
@@ -47,6 +49,8 @@ def _build_test_agents_config(
                 'executable': 'codex',
                 'sandbox_mode': codex_sandbox_mode,
                 'readonly_sandbox': codex_readonly_sandbox,
+                'network_access': codex_network_access,
+                'web_search': codex_web_search,
             },
             'claude': {'executable': 'claude'},
             'antigravity': {
@@ -85,19 +89,26 @@ _CODEX_MODES = st.sampled_from([
 
 
 class PermissionPolicyPropertyTests(unittest.TestCase):
-    @settings(max_examples=36, deadline=None, derandomize=True, database=None)
+    @settings(max_examples=48, deadline=None, derandomize=True, database=None)
     @given(
         codex_cfg=_CODEX_MODES,
+        codex_network_access=st.booleans(),
+        codex_web_search=st.sampled_from(['default', 'disabled']),
         agy_os_sandbox=st.sampled_from(['seatbelt', 'off']),
         remote_mode=st.sampled_from(['read_only', 'edit_worktree', 'delegate']),
         mode=st.sampled_from(_MODES),
     )
     def test_permission_policy_invariants_across_adapters_and_modes(
-        self, codex_cfg, agy_os_sandbox, remote_mode, mode
+        self, codex_cfg, codex_network_access, codex_web_search, agy_os_sandbox, remote_mode, mode
     ):
         codex_sandbox_mode, codex_readonly_sandbox = codex_cfg
         cfg = _build_test_agents_config(
-            codex_sandbox_mode, codex_readonly_sandbox, agy_os_sandbox, remote_mode
+            codex_sandbox_mode,
+            codex_readonly_sandbox,
+            codex_network_access,
+            codex_web_search,
+            agy_os_sandbox,
+            remote_mode,
         )
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, 'config.json').write_text(json.dumps(cfg), encoding='utf-8')
@@ -143,6 +154,18 @@ class PermissionPolicyPropertyTests(unittest.TestCase):
                     note = policy.get('scope_note', '')
                     self.assertIsInstance(note, str)
                     self.assertTrue(note.strip())
+
+            # Invariant 4: network_isolated is False (or absent) unless OS sandbox is enforced and network is isolated.
+            net_iso = policy.get('network_isolated')
+            if net_iso is True:
+                self.assertTrue(os_sandbox)
+                self.assertTrue(enforced)
+                self.assertEqual(name, 'codex')
+                self.assertEqual(codex_web_search, 'disabled')
+                if mode == 'edit_worktree':
+                    self.assertFalse(codex_network_access)
+            elif name in {'claude', 'antigravity', 'muse', 'remote-node'}:
+                self.assertIs(net_iso, False)
 
 
 if __name__ == '__main__':

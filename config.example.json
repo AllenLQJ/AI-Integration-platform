@@ -52,7 +52,8 @@
       "reasoning_effort": "medium",
       "sandbox_mode": "workspace-write",
       "readonly_sandbox": "enabled",
-      "network_access": false
+      "network_access": false,
+      "web_search": "default"
     },
     "codex_sol": {
       "enabled": true,

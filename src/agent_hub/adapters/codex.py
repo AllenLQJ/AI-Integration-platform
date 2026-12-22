@@ -14,6 +14,16 @@ _READONLY_PROMPT_CONSTRAINT = (
     'OS 沙箱未强制执行，请严格遵守只读约束。'
 )
 
+_CODEX_WEB_SEARCH_DISABLED_FEATURES = (
+    'browser_use',
+    'browser_use_external',
+    'in_app_browser',
+    'computer_use',
+    'image_generation',
+    'plugins',
+    'remote_plugin',
+)
+
 
 def _toml_inline_table(mapping):
     return '{' + ', '.join(f'{json.dumps(k)}={json.dumps(v)}' for k, v in mapping.items()) + '}'
@@ -143,52 +153,73 @@ class Codex(CLI):
             return 'danger-full-access' if self._unsandboxed_readonly() else 'read-only'
         return self.sandbox_mode
 
+    def _effective_network_isolated(self, mode):
+        effective = self._effective_sandbox_mode(mode)
+        if self.web_search != 'disabled':
+            return False
+        if effective == 'read-only':
+            return True
+        if effective == 'workspace-write':
+            return not self.network_access
+        return False
+
+    def _web_search_note(self):
+        if self.web_search == 'disabled':
+            return '已禁用内置 web_search 及浏览器/插件类联网特性（web_search=disabled）'
+        return '内置 web_search 等工具不受命令沙箱约束（web_search=default，network_isolated=False）'
+
     def permission_policy(self, mode):
         effective = self._effective_sandbox_mode(mode)
+        network_isolated = self._effective_network_isolated(mode)
         workspace = 'git_worktree' if mode == 'edit_worktree' else 'original'
         guard_note = ' ' + self._exec_guard_note()
+        web_note = self._web_search_note()
         if effective == 'danger-full-access':
             if mode == 'read_only':
                 scope_note = (
-                    '无沙箱 read_only：CLI 使用 danger-full-access，写入限制未强制；'
+                    '无沙箱 read_only：CLI 使用 danger-full-access，写入与网络限制未强制；'
+                    f'{web_note}；'
                     '只读约束仅由提示词约束，执行器拥有与用户终端相同的权限，仅用于可信代码'
                 )
             elif mode == 'edit_worktree':
-                scope_note = '无沙箱：执行器拥有与用户终端相同的权限，仅用于可信代码'
+                scope_note = f'无沙箱：执行器拥有与用户终端相同的权限（{web_note}），仅用于可信代码'
             else:
                 scope_note = (
-                    f'无沙箱 {mode}：CLI 使用 danger-full-access，写入限制未强制；'
+                    f'无沙箱 {mode}：CLI 使用 danger-full-access，写入与网络限制未强制（{web_note}）；'
                     '执行器拥有与用户终端相同的权限，仅用于可信代码'
                 )
             return {'enforced_by': 'none', 'enforced': False,
                     'allows_file_read': True, 'allows_write': True,
                     'allows_commands': True, 'os_sandbox': False,
+                    'network_isolated': False,
                     'workspace': workspace,
                     'scope_note': scope_note + guard_note}
         if effective == 'read-only':
             return {'enforced_by': 'codex_sandbox', 'enforced': True,
                     'allows_file_read': True, 'allows_write': False,
                     'allows_commands': True, 'os_sandbox': True,
+                    'network_isolated': network_isolated,
                     'workspace': workspace,
                     'scope_note': ('由 Codex 沙箱执行（hub_readonly 只读权限配置）：工作区与 .git 不可写，'
-                                   '仅任务独占 TMPDIR 可写（不放行系统 /tmp 与共享临时目录），网络关闭；'
+                                   f'仅任务独占 TMPDIR 可写（不放行系统 /tmp 与共享临时目录），命令网络关闭，{web_note}；'
                                    '只读模式下测试若需写 cwd 会失败；'
                                    '已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读' + guard_note)}
-        network_note = '网络已开启（network_access=true）' if self.network_access else '网络默认关闭'
+        network_note = '命令网络已开启（network_access=true）' if self.network_access else '命令网络默认关闭'
         return {'enforced_by': 'codex_sandbox', 'enforced': True,
                 'allows_file_read': True, 'allows_write': True,
                 'allows_commands': True, 'os_sandbox': True,
+                'network_isolated': network_isolated,
                 'workspace': workspace,
                 'scope_note': (f'由 Codex 沙箱执行（hub_ws 权限配置）：仅工作区、任务独占 TMPDIR、'
                                f'worktree git dir 与 git common dir（已排除 hooks/config/info 及其他 worktrees）可写，'
-                               f'不放行系统 /tmp 与共享临时目录，{network_note}；'
+                               f'不放行系统 /tmp 与共享临时目录，{network_note}，{web_note}；'
                                f'已知限制：:root=read 下用户可读的 ~/.ssh、~/.codex 等凭据对任务可读；'
                                f'剩余风险：<common>/objects 与 <common>/refs 仍可写'
                                f'（由 Hub ref_integrity 拦截不可归因分支变更，并由宿主侧安全 git 兜底）' + guard_note)}
 
     def __init__(self, executable, env=None, windows_sandbox='mxc', model=None, reasoning_effort=None,
                  sandbox_mode='workspace-write', readonly_sandbox='enabled', network_access=False, *,
-                 env_passthrough=None, git_guard_dir=None):
+                 web_search='default', env_passthrough=None, git_guard_dir=None):
         super().__init__(executable, env, env_passthrough=env_passthrough, git_guard_dir=git_guard_dir)
         if windows_sandbox not in {'mxc', 'elevated', 'unelevated'}:
             raise ValueError('unsupported Windows sandbox')
@@ -201,6 +232,8 @@ class Codex(CLI):
                            'Codex readonly_sandbox=disabled 仅在 sandbox_mode=danger-full-access 下合法')
         if type(network_access) is not bool:
             raise HubError('INVALID_CONFIG', 'Codex network_access 必须为布尔值')
+        if not isinstance(web_search, str) or web_search not in {'default', 'disabled'}:
+            raise HubError('INVALID_CONFIG', 'Codex web_search 必须为 default 或 disabled')
         if model is not None:
             if (not isinstance(model, str) or not model or model != model.strip()
                     or model.startswith('-')
@@ -217,6 +250,7 @@ class Codex(CLI):
         self.sandbox_mode = sandbox_mode
         self.readonly_sandbox = readonly_sandbox
         self.network_access = network_access
+        self.web_search = web_search
 
     def _unsandboxed_readonly(self):
         return self.readonly_sandbox == 'disabled'
@@ -226,6 +260,7 @@ class Codex(CLI):
         result['sandbox_mode'] = self.sandbox_mode
         result['readonly_sandbox'] = self.readonly_sandbox
         result['network_access'] = self.network_access
+        result['web_search'] = self.web_search
         if self.model is not None:
             result['model'] = self.model
         if self.reasoning_effort is not None:
@@ -321,6 +356,10 @@ class Codex(CLI):
         args += ['--ignore-user-config', '--ignore-rules', '--skip-git-repo-check', '--json',
                  '-c', 'sandbox_mode=' + json.dumps(policy), '-c', 'approval_policy="never"',
                  '-c', 'features.apps=false']
+        if self.web_search == 'disabled':
+            args += ['-c', 'web_search="disabled"']
+            for feature in _CODEX_WEB_SEARCH_DISABLED_FEATURES:
+                args += ['-c', f'features.{feature}=false']
         if policy == 'workspace-write':
             args += self._workspace_write_sandbox_args(task)
         elif policy == 'read-only':

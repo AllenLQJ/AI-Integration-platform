@@ -205,8 +205,8 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
 
 ## Codex OS Sandbox (`codex.py`)
 
-`Codex` defaults to `sandbox_mode: "workspace-write"`, `readonly_sandbox: "enabled"`, and
-`network_access: false` (verified against `codex-cli 0.179.0`):
+`Codex` defaults to `sandbox_mode: "workspace-write"`, `readonly_sandbox: "enabled"`,
+`network_access: false`, and `web_search: "default"` (verified against `codex-cli 0.179.0`):
 
 - **Per-task exclusive `TMPDIR` (both sandboxed modes)**:
   - Neither `edit_worktree` nor `read_only` grants write access to system `/tmp`,
@@ -234,6 +234,16 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
       worktrees stay read-only.
   - Network access is disabled by default (`-c permissions.hub_ws.network.enabled=false`)
     and can be opted in with `network_access: true`.
+  - **Built-in `web_search` and `network_isolated`**: Codex's built-in `web_search` and
+    browser/plugin tools are not constrained by the command sandbox. Each Codex instance
+    supports an optional `web_search` setting: `"default"` (default; command line unchanged,
+    `permission_policy.network_isolated = False`) or `"disabled"` (invalid values fail with
+    `INVALID_CONFIG`). When `web_search: "disabled"`, Hub appends `-c web_search="disabled"`
+    and `-c features.<x>=false` for `browser_use`, `browser_use_external`, `in_app_browser`,
+    `computer_use`, `image_generation`, `plugins`, and `remote_plugin`. `network_isolated`
+    is reported as `True` **only** when `web_search == "disabled"`, the mode's OS sandbox is
+    enforced, and command network is disabled (`read_only` with `readonly_sandbox="enabled"`,
+    or `edit_worktree` with `sandbox_mode="workspace-write"` and `network_access=False`).
   - **Local sockets are blocked too**: with network disabled, tests that bind `127.0.0.1`
     fail with `PermissionError`. Measured on this repository on macOS (2026-12-21): 92
     errors/failures in the suite with network off, 14 with it on (process inspection,

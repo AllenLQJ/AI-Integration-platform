@@ -243,6 +243,8 @@ class AntigravityTests(unittest.TestCase):
         self.assertFalse(policy_edit['enforced'])
         self.assertFalse(policy_ro['os_sandbox'])
         self.assertFalse(policy_edit['os_sandbox'])
+        self.assertIs(policy_ro['network_isolated'], False)
+        self.assertIs(policy_edit['network_isolated'], False)
         self.assertIn('os_sandbox=off', policy_ro['scope_note'])
         self.assertIn('absolute paths', policy_ro['scope_note'])
         self.assertIn('os_sandbox=off', policy_edit['scope_note'])
@@ -262,6 +264,8 @@ class AntigravityTests(unittest.TestCase):
         self.assertFalse(policy_edit['enforced'])
         self.assertFalse(policy_ro['os_sandbox'])
         self.assertFalse(policy_edit['os_sandbox'])
+        self.assertIs(policy_ro['network_isolated'], False)
+        self.assertIs(policy_edit['network_isolated'], False)
         self.assertEqual(policy_ro['enforced_by'], 'antigravity_disposable_worktree_without_os_sandbox')
         self.assertIn('non-macOS platform (linux)', policy_ro['scope_note'])
         self.assertIn('absolute paths', policy_ro['scope_note'])
@@ -286,6 +290,10 @@ class AntigravityTests(unittest.TestCase):
         self.assertNotIn('--model', argv)
         self.assertFalse(policy['enforced'])
         self.assertFalse(policy['os_sandbox'])
+        self.assertIs(policy['network_isolated'], False)
+        with mock.patch('agent_hub.adapters.antigravity.seatbelt_available', return_value=True):
+            self.assertIs(self.adapter.permission_policy('read_only')['network_isolated'], False)
+            self.assertIs(self.adapter.permission_policy('edit_worktree')['network_isolated'], False)
 
     @unittest.skipIf(os.name == 'nt', 'Seatbelt 仅在 macOS 上使用；POSIX 权限与路径断言不适用于 Windows')
     def test_run_sets_per_task_tmpdir_in_env_and_profile(self):

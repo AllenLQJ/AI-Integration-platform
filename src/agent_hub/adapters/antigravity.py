@@ -220,8 +220,9 @@ class Antigravity(CLI):
                 'allows_write': None,
                 'allows_commands': None,
                 'os_sandbox': False,
+                'network_isolated': False,
                 'workspace': 'original',
-                'scope_note': 'delegate print mode; Hub does not enforce tool permissions. ' + self._exec_guard_note(),
+                'scope_note': 'delegate print mode; Hub does not enforce tool or network permissions. ' + self._exec_guard_note(),
             }
         active = self.seatbelt_active()
         if mode == 'read_only':
@@ -233,10 +234,12 @@ class Antigravity(CLI):
                     'allows_write': False,
                     'allows_commands': True,
                     'os_sandbox': True,
+                    'network_isolated': False,
                     'workspace': 'original',
                     'scope_note': (
                         'read_only runs in a disposable git worktree (or copy) wrapped in '
-                        'macOS Seatbelt (sandbox-exec): workspace writes are denied; agy runtime '
+                        'macOS Seatbelt (sandbox-exec): workspace writes are denied; outbound network '
+                        'remains allowed (network_isolated=False); agy runtime '
                         'writes are limited to ~/.gemini/antigravity-cli/{brain,presence,log} and '
                         'jetbox_summaries_proto.pb (plus -journal/-wal/-shm and .*.tmp); '
                         'settings.json, bin/, and every other path under that directory stay denied; '
@@ -252,10 +255,11 @@ class Antigravity(CLI):
                 'allows_write': True,
                 'allows_commands': True,
                 'os_sandbox': False,
+                'network_isolated': False,
                 'workspace': 'original',
                 'scope_note': (
                     'read_only runs in a disposable git worktree (or copy) with '
-                    '--dangerously-skip-permissions without OS sandbox; write restrictions '
+                    '--dangerously-skip-permissions without OS sandbox; write and network restrictions '
                     'are NOT enforced and the process can still write to the original '
                     'repository or other paths via absolute paths ('
                     + self._seatbelt_disabled_reason() + '). '
@@ -270,10 +274,12 @@ class Antigravity(CLI):
                 'allows_write': True,
                 'allows_commands': True,
                 'os_sandbox': True,
+                'network_isolated': False,
                 'workspace': 'git_worktree',
                 'scope_note': (
                     'edit_worktree runs in a Hub git worktree wrapped in macOS Seatbelt '
-                    '(sandbox-exec): writes are restricted to the worktree, per-task TMPDIR, '
+                    '(sandbox-exec): outbound network remains allowed (network_isolated=False); '
+                    'writes are restricted to the worktree, per-task TMPDIR, '
                     'required devices, task branch git metadata/objects, and agy runtime paths '
                     '~/.gemini/antigravity-cli/{brain,presence,log} plus jetbox_summaries_proto.pb '
                     '(and -journal/-wal/-shm and .*.tmp); settings.json, bin/, and every other path '
@@ -290,10 +296,11 @@ class Antigravity(CLI):
             'allows_write': True,
             'allows_commands': True,
             'os_sandbox': False,
+            'network_isolated': False,
             'workspace': 'git_worktree',
             'scope_note': (
                 'edit_worktree runs in a Hub git worktree with --dangerously-skip-permissions '
-                'without OS sandbox; write scope restrictions are NOT enforced and the process '
+                'without OS sandbox; write scope and network restrictions are NOT enforced and the process '
                 'can still write to the original repository or other paths via absolute paths ('
                 + self._seatbelt_disabled_reason() + '). '
                 + _AGY_SHARED_STATE_LIMIT + ' ' + self._exec_guard_note()

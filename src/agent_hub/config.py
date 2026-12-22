@@ -103,6 +103,7 @@ _SANDBOX_KEY_OWNERS = {
     'sandbox_mode': 'codex',
     'readonly_sandbox': 'codex',
     'network_access': 'codex',
+    'web_search': 'codex',
     'os_sandbox': 'antigravity',
 }
 
@@ -170,9 +171,10 @@ def _build_codex(name, item, root, git_guard_dir=None):
     network_access = item.get('network_access', False)
     if type(network_access) is not bool:
         raise HubError('INVALID_CONFIG', 'Codex network_access 必须为布尔值')
+    web_search = item.get('web_search', 'default')
     return Codex(_executable(item, 'Codex'), item.get('env'), item.get('windows_sandbox', 'mxc'),
                  item.get('model'), item.get('reasoning_effort'), sandbox_mode,
-                 readonly_sandbox, network_access=network_access,
+                 readonly_sandbox, network_access=network_access, web_search=web_search,
                  env_passthrough=_env_passthrough(name, item), git_guard_dir=git_guard_dir)
 
 

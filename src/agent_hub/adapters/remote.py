@@ -46,8 +46,9 @@ class Remote:
     def permission_policy(self, mode):
         return {'enforced_by': 'remote_hub_and_executor', 'enforced': False,
                 'workspace': 'remote_machine', 'remote_mode': self.mode, 'os_sandbox': False,
+                'network_isolated': False,
                 'allows_write': self.mode in {'edit_worktree', 'delegate'},
-                'scope_note': '权限与工作区由目标机执行器控制；本机 cwd 不上传，不自动同步文件'}
+                'scope_note': '权限与工作区由目标机执行器控制；本机 cwd 不上传，不自动同步文件，未确认网络隔离'}
 
     def diagnose(self):
         # list_agents 不递归请求另一 Hub，允许两机互相配置而不形成诊断循环。

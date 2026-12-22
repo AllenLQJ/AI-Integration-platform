@@ -842,21 +842,24 @@ class ContainerDenylistAndConfigTests(unittest.TestCase):
         self.assertEqual(edit_pol['enforced_by'], 'container')
         self.assertTrue(edit_pol['enforced'])
         self.assertTrue(edit_pol['os_sandbox'])
+        self.assertIs(edit_pol['network_isolated'], True)
         self.assertTrue(edit_pol['allows_write'])
         self.assertIn('network=none', edit_pol['scope_note'])
         self.assertIn('无法工作', edit_pol['scope_note'])
         self.assertIn(str(self.home / '.codex'), edit_pol['scope_note'])
 
         self.assertEqual(ro_pol['enforced_by'], 'container')
+        self.assertIs(ro_pol['network_isolated'], True)
         self.assertFalse(ro_pol['allows_write'])
         self.assertIn('只读（ro）', ro_pol['scope_note'])
 
-        # Claude preserves allows_commands=False
+        # Claude preserves allows_commands=False; bridge network reports network_isolated=False
         claude = Claude('claude')
         claude.container_isolation = ContainerConfig(runtime='docker', image='claude:test', network='bridge')
         claude_pol = claude.permission_policy('edit_worktree')
         self.assertEqual(claude_pol['enforced_by'], 'container')
         self.assertFalse(claude_pol['allows_commands'])
+        self.assertIs(claude_pol['network_isolated'], False)
         self.assertIn('network=bridge', claude_pol['scope_note'])
 
         # diagnose() reports CONTAINER_UNAVAILABLE when runtime missing

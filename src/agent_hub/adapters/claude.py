@@ -12,8 +12,9 @@ class Claude(CLI):
                 'allows_file_read': mode != 'text_only',
                 'allows_write': mode == 'edit_worktree',
                 'allows_commands': False, 'os_sandbox': False,
+                'network_isolated': False,
                 'workspace': 'git_worktree' if mode == 'edit_worktree' else 'original',
-                'scope_note': '工具白名单由 CLI 执行；worktree 不是文件系统沙箱'}
+                'scope_note': '工具白名单由 CLI 执行；worktree 不是文件系统沙箱，且未做网络隔离'}
 
     def diagnose(self):
         result = super().diagnose()
