@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,14 @@ def _git(args: list[str], cwd: Path) -> str:
         text=True,
     )
     return proc.stdout.strip()
+
+
+def _seed_succeeded_task(hub_data: Path, task_id: str) -> None:
+    """Record a succeeded task so `batch.py candidate` (hub-task-state) accepts it."""
+    hub_data.mkdir(parents=True, exist_ok=True)
+    with contextlib.closing(sqlite3.connect(hub_data / "tasks.db")) as conn, conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, state TEXT NOT NULL, data TEXT NOT NULL)")
+        conn.execute("INSERT OR REPLACE INTO tasks VALUES (?, 'succeeded', '{}')", (task_id,))
 
 
 def _init_temp_repo(base_dir: Path) -> tuple[Path, str]:
@@ -319,6 +328,8 @@ class _FakeHubClient:
         raise AssertionError(f"Unexpected tool call: {tool} {args}")
 
     def _create_dev_branch_commit(self, task_id: str, *, base_ref: str | None = None) -> None:
+        for name in ("fake-hub", "fake-hub-data"):
+            _seed_succeeded_task(self.repo_path.parent / name, task_id)
         orig_branch = _git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=self.repo_path)
         checkout_cmd = ["-c", "core.hooksPath=/dev/null", "checkout", "-b", f"hub/{task_id}"]
         if base_ref:
