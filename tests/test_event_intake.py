@@ -1870,7 +1870,7 @@ class TestEventIntake(unittest.TestCase):
         def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
             return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
 
-        # Attempt 1: dev RPC sent, response lost -> dev_task_id not saved, but dev_dispatch_started=True
+        # Attempt 1: dev RPC sent, response lost -> dev_task_id not saved, but run_base_sha is already locked
         with self.assertRaises(OSError):
             ei.run_event(
                 self.store,
@@ -1887,7 +1887,6 @@ class TestEventIntake(unittest.TestCase):
 
         after_lost = self.store.get_event(event_id)
         self.assertIsNone(after_lost["dev_task_id"])
-        self.assertTrue(after_lost["dev_dispatch_started"])
         self.assertEqual(after_lost["run_base_sha"], self.base_sha)
 
         # Advance trunk to get a different base SHA
@@ -1897,7 +1896,7 @@ class TestEventIntake(unittest.TestCase):
         other_base = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
 
         calls_before = len(fake_client.calls)
-        # Attempt 2: changing --base after dev dispatch started MUST be rejected with BASE_SHA_MISMATCH
+        # Attempt 2: changing --base after run_base_sha locked MUST be rejected with BASE_SHA_MISMATCH
         with self.assertRaises(ei.IntakeError) as ctx:
             ei.run_event(
                 self.store,
@@ -1912,6 +1911,7 @@ class TestEventIntake(unittest.TestCase):
                 wait_fn=fake_wait,
             )
         self.assertEqual(ctx.exception.code, "BASE_SHA_MISMATCH")
+        self.assertIn("--base", ctx.exception.message)
         self.assertEqual([name for name, _ in fake_client.calls[calls_before:]], ["list_agents"])
         still_locked = self.store.get_event(event_id)
         self.assertEqual(still_locked["run_base_sha"], self.base_sha)
@@ -1934,6 +1934,110 @@ class TestEventIntake(unittest.TestCase):
         self.assertEqual(meta["review_base_sha"], self.base_sha)
         self.assertEqual(meta["review_candidate_sha"], meta["head_sha"])
         self.assertEqual(meta["base_sha"], self.base_sha)
+
+    def test_p1_2_pre_dispatch_failure_locks_base_and_resumes_without_base(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Fail before dev dispatch then change base"},
+            self.config,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        dev_tid = "d7" * 16
+        rev_tid = "e7" * 16
+        fail_once = {"flag": True}
+
+        def fail_create_wi() -> None:
+            if fail_once["flag"]:
+                fail_once["flag"] = False
+                raise RuntimeError("transient create_work_item failure")
+
+        fake_client = _FakeHubClient(
+            self.repo_path,
+            dev_tid,
+            rev_tid,
+            on_create_work_item=fail_create_wi,
+        )
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        # Attempt 1: claimed with base A, fails in create_work_item before dev dispatch
+        with self.assertRaises(RuntimeError):
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-pre-dispatch",
+                base_ref=self.base_sha,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+
+        after_fail = self.store.get_event(event_id)
+        self.assertEqual(after_fail["status"], "failed")
+        self.assertEqual(after_fail["run_base_sha"], self.base_sha)
+        self.assertIsNone(after_fail["work_item_id"])
+        self.assertIsNone(after_fail["dev_task_id"])
+
+        # Advance trunk to base B
+        (self.repo_path / "README.md").write_text("base B\n", encoding="utf-8")
+        _git(["add", "README.md"], cwd=self.repo_path)
+        _git(["commit", "-m", "advance to base B"], cwd=self.repo_path)
+        base_b = _git(["rev-parse", "HEAD"], cwd=self.repo_path)
+        self.assertNotEqual(base_b, self.base_sha)
+
+        calls_before = len(fake_client.calls)
+        # Attempt 2: retrying with --base B MUST be rejected with BASE_SHA_MISMATCH
+        with self.assertRaises(ei.IntakeError) as ctx:
+            ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / "draft-pre-dispatch",
+                base_ref=base_b,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+        self.assertEqual(ctx.exception.code, "BASE_SHA_MISMATCH")
+        self.assertIn("重新导入", ctx.exception.message)
+        self.assertEqual([name for name, _ in fake_client.calls[calls_before:]], ["list_agents"])
+        after_mismatch = self.store.get_event(event_id)
+        self.assertEqual(after_mismatch["status"], "failed")
+        self.assertEqual(after_mismatch["last_error_code"], "BASE_SHA_MISMATCH")
+        self.assertEqual(after_mismatch["run_base_sha"], self.base_sha)
+
+        # Attempt 3: retrying WITHOUT --base resumes cleanly and binds dev, candidate, review, and metadata all to base A
+        result = ei.run_event(
+            self.store,
+            self.config,
+            event_id,
+            enable_flag=True,
+            dry_run=False,
+            output_dir=self.tmp_dir / "draft-pre-dispatch",
+            base_ref=None,
+            hub_data_dir=self.tmp_dir / "fake-hub",
+            client_factory=lambda _p: fake_client,
+            wait_fn=fake_wait,
+        )
+        dev_call = next(args for name, args in fake_client.calls if name == "submit_task" and args.get("relation") == "development")
+        rev_call = next(args for name, args in fake_client.calls if name == "submit_task" and args.get("relation") == "review")
+        self.assertEqual(dev_call["base_ref"], self.base_sha)
+        self.assertIn(self.base_sha, rev_call["prompt"])
+        self.assertNotIn(base_b, rev_call["prompt"])
+        meta = json.loads(Path(result["draft"]["metadata_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(meta["base_sha"], self.base_sha)
+        self.assertEqual(meta["review_base_sha"], self.base_sha)
+        self.assertEqual(meta["review_candidate_sha"], meta["head_sha"])
+        # Candidate commit's parent must be base A (not base B)
+        parent_sha = _git(["rev-parse", f"{meta['head_sha']}^"], cwd=self.repo_path)
+        self.assertEqual(parent_sha, self.base_sha)
 
     def test_p1_3_legacy_db_migration_and_reopen_idempotency(self) -> None:
         legacy_dir = self.tmp_dir / "legacy-state"
@@ -2038,15 +2142,17 @@ class TestEventIntake(unittest.TestCase):
             )
             rows = [
                 # 1. failed with review_task_id and NULL review_candidate_sha -> MUST migrate
-                ("evt-null-cand", "failed", "rev-1", "/tmp/co", None, "req-1", None),
+                ("evt-null-cand", "failed", "rev-1", "/tmp/co", None, "req-1", "REVIEW_TASK_FAILED"),
                 # 2. failed with review_request_id and empty-string review_candidate_sha -> MUST migrate
                 ("evt-empty-cand", "failed", None, "/tmp/co", "", "req-2", None),
                 # 3. failed with review_task_id and candidate_sha present, but review_base_sha missing -> MUST migrate
-                ("evt-no-base", "failed", "rev-3", "/tmp/co", "a" * 40, "req-3", None),
+                ("evt-no-base", "failed", "rev-3", "/tmp/co", "a" * 40, "req-3", "OSError"),
                 # 4. completed with review_task_id and NULL candidate_sha -> MUST NOT be modified
                 ("evt-completed", "completed", "rev-4", "/tmp/co", None, "req-4", None),
                 # 5. rejected with review_task_id and NULL candidate_sha -> MUST NOT be modified
                 ("evt-rejected", "rejected", "rev-5", "/tmp/co", None, "req-5", None),
+                # 6. already needs_manual (e.g. CANDIDATE_SHA_MISMATCH) -> MUST NOT overwrite last_error_code
+                ("evt-existing-manual", "needs_manual", "rev-6", "/tmp/co", "b" * 40, "req-6", "CANDIDATE_SHA_MISMATCH"),
             ]
             for eid, status, rev_tid, rev_co, rev_cand, rev_req, err_code in rows:
                 conn.execute(
@@ -2083,7 +2189,12 @@ class TestEventIntake(unittest.TestCase):
 
         # Open store -> triggers migration
         migrated_store = ei.IntakeStore(legacy_dir)
-        for eid in ("evt-null-cand", "evt-empty-cand", "evt-no-base"):
+        expected_prev_err = {
+            "evt-null-cand": "REVIEW_TASK_FAILED",
+            "evt-empty-cand": None,
+            "evt-no-base": "OSError",
+        }
+        for eid, prev_err in expected_prev_err.items():
             ev = migrated_store.get_event(eid)
             self.assertEqual(ev["status"], "needs_manual")
             self.assertEqual(ev["last_error_code"], "LEGACY_REVIEW_UNBOUND")
@@ -2092,17 +2203,21 @@ class TestEventIntake(unittest.TestCase):
             self.assertIsNone(ev["review_base_sha"])
             audits = [a for a in migrated_store.list_audit_logs(eid) if a["action"] == "legacy_review_unbound_migrated"]
             self.assertEqual(len(audits), 1)
+            self.assertEqual(audits[0]["details"]["previous_error_code"], prev_err)
 
         # Original fields preserved
         self.assertEqual(migrated_store.get_event("evt-null-cand")["review_task_id"], "rev-1")
         self.assertEqual(migrated_store.get_event("evt-no-base")["review_candidate_sha"], "a" * 40)
 
-        # completed and rejected unaffected
+        # completed, rejected, and already-needs_manual records unaffected
         self.assertEqual(migrated_store.get_event("evt-completed")["status"], "completed")
         self.assertIsNone(migrated_store.get_event("evt-completed")["last_error_code"])
         self.assertEqual(migrated_store.get_event("evt-rejected")["status"], "rejected")
+        self.assertEqual(migrated_store.get_event("evt-existing-manual")["status"], "needs_manual")
+        self.assertEqual(migrated_store.get_event("evt-existing-manual")["last_error_code"], "CANDIDATE_SHA_MISMATCH")
         self.assertEqual(migrated_store.list_audit_logs("evt-completed"), [])
         self.assertEqual(migrated_store.list_audit_logs("evt-rejected"), [])
+        self.assertEqual(migrated_store.list_audit_logs("evt-existing-manual"), [])
 
         # Reopening DB multiple times must NOT write duplicate audit records
         reopened = ei.IntakeStore(legacy_dir)

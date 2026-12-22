@@ -654,7 +654,6 @@ class IntakeStore:
                     controller_id TEXT,
                     controller_epoch INTEGER,
                     run_base_sha TEXT,
-                    dev_dispatch_started INTEGER NOT NULL DEFAULT 0,
                     dev_task_id TEXT,
                     review_task_id TEXT,
                     review_checkout_dir TEXT,
@@ -696,7 +695,6 @@ class IntakeStore:
                 ("controller_id", "TEXT"),
                 ("controller_epoch", "INTEGER"),
                 ("run_base_sha", "TEXT"),
-                ("dev_dispatch_started", "INTEGER NOT NULL DEFAULT 0"),
                 ("review_checkout_dir", "TEXT"),
                 ("review_candidate_sha", "TEXT"),
                 ("review_base_sha", "TEXT"),
@@ -712,7 +710,7 @@ class IntakeStore:
                 SELECT id, status, review_task_id, review_request_id,
                        review_candidate_sha, review_base_sha, last_error_code
                 FROM events
-                WHERE status NOT IN ('completed', 'rejected')
+                WHERE status NOT IN ('completed', 'rejected', 'needs_manual')
                   AND (
                       (review_task_id IS NOT NULL AND review_task_id != '')
                       OR (review_request_id IS NOT NULL AND review_request_id != '')
@@ -721,7 +719,6 @@ class IntakeStore:
                       review_candidate_sha IS NULL OR review_candidate_sha = ''
                       OR review_base_sha IS NULL OR review_base_sha = ''
                   )
-                  AND NOT (status = 'needs_manual' AND last_error_code = 'LEGACY_REVIEW_UNBOUND')
                 """
             ).fetchall()
             if legacy_rows:
@@ -729,6 +726,7 @@ class IntakeStore:
                 for row in legacy_rows:
                     details = {
                         "previous_status": row["status"],
+                        "previous_error_code": row["last_error_code"],
                         "review_task_id": row["review_task_id"],
                         "review_request_id": row["review_request_id"],
                         "review_candidate_sha": row["review_candidate_sha"],
@@ -805,7 +803,6 @@ class IntakeStore:
             "controller_id": row["controller_id"],
             "controller_epoch": row["controller_epoch"],
             "run_base_sha": row["run_base_sha"],
-            "dev_dispatch_started": bool(row["dev_dispatch_started"]),
             "dev_task_id": row["dev_task_id"],
             "review_task_id": row["review_task_id"],
             "review_checkout_dir": row["review_checkout_dir"],
@@ -1266,7 +1263,6 @@ class IntakeStore:
         controller_id: str | None = None,
         controller_epoch: int | None = None,
         run_base_sha: str | None = None,
-        dev_dispatch_started: bool | None = None,
         dev_task_id: str | None = None,
         review_task_id: str | None = None,
         review_checkout_dir: str | None = None,
@@ -1278,7 +1274,6 @@ class IntakeStore:
         now_ts: float | None = None,
     ) -> dict[str, Any]:
         ts = time.time() if now_ts is None else now_ts
-        dev_started_val = None if dev_dispatch_started is None else (1 if dev_dispatch_started else 0)
         with self._connect() as conn:
             conn.execute(
                 """
@@ -1288,10 +1283,6 @@ class IntakeStore:
                     controller_id = COALESCE(?, controller_id),
                     controller_epoch = COALESCE(?, controller_epoch),
                     run_base_sha = COALESCE(NULLIF(run_base_sha, ''), ?),
-                    dev_dispatch_started = CASE
-                        WHEN dev_dispatch_started = 1 THEN 1
-                        ELSE COALESCE(?, dev_dispatch_started)
-                    END,
                     dev_task_id = COALESCE(NULLIF(dev_task_id, ''), ?),
                     review_task_id = COALESCE(NULLIF(review_task_id, ''), ?),
                     review_checkout_dir = COALESCE(NULLIF(review_checkout_dir, ''), ?),
@@ -1309,7 +1300,6 @@ class IntakeStore:
                     controller_id,
                     controller_epoch,
                     run_base_sha,
-                    dev_started_val,
                     dev_task_id,
                     review_task_id,
                     review_checkout_dir,
@@ -2104,7 +2094,6 @@ def run_event(
         base_sha = str(persisted_run_base_sha)
 
     work_item_id: str | None = claimed_event.get("work_item_id")
-    dev_dispatch_started: bool = bool(claimed_event.get("dev_dispatch_started"))
     dev_task_id: str | None = claimed_event.get("dev_task_id")
     review_task_id: str | None = claimed_event.get("review_task_id")
     persisted_review_checkout_dir: str | None = claimed_event.get("review_checkout_dir")
@@ -2125,7 +2114,6 @@ def run_event(
             controller_id=lease_controller_id if lease_controller_epoch is not None else None,
             controller_epoch=lease_controller_epoch,
             run_base_sha=persisted_run_base_sha or base_sha,
-            dev_dispatch_started=dev_dispatch_started or None,
             dev_task_id=dev_task_id,
             review_task_id=review_task_id,
             review_checkout_dir=persisted_review_checkout_dir,
@@ -2207,23 +2195,22 @@ def run_event(
                 f"拒绝复用旧审核参数/结论，已标记为 needs_manual",
             )
 
-        # Guard C (P1-2): once dev dispatch stage was entered (or dev_task_id exists), base_ref cannot change
-        if (dev_task_id or dev_dispatch_started) and persisted_run_base_sha and base_sha != persisted_run_base_sha:
+        # Guard C (P1-2): once run_base_sha is persisted, base cannot change at any stage
+        if persisted_run_base_sha and base_sha != persisted_run_base_sha:
             _mark_failed("BASE_SHA_MISMATCH")
             store.record_audit(
                 "run_blocked_base_sha_mismatch",
                 event_id=event_id,
                 details={
                     "dev_task_id": dev_task_id,
-                    "dev_dispatch_started": dev_dispatch_started,
                     "persisted_run_base_sha": persisted_run_base_sha,
                     "requested_base_sha": base_sha,
                 },
             )
             raise IntakeError(
                 "BASE_SHA_MISMATCH",
-                f"事件 {event_id} 已进入开发派发阶段，拒绝更换基线"
-                f"（原 run_base_sha={persisted_run_base_sha}，当前={base_sha}）",
+                f"事件 {event_id} 已锁定基线 {persisted_run_base_sha}，拒绝更换为 {base_sha}；"
+                f"不带 --base 可用原基线继续，要换基线需重新导入为新事件",
             )
         # 1. Create work item (stable request_id, reuse persisted stage on retry)
         if not work_item_id:
@@ -2309,19 +2296,6 @@ def run_event(
 
         # 3. Dispatch dev task (edit_worktree) with controller lease, base_ref, and stable request_id
         if not dev_task_id:
-            if not dev_dispatch_started:
-                store.update_run_result(
-                    event_id,
-                    status="running",
-                    work_item_id=work_item_id,
-                    controller_id=lease_controller_id,
-                    controller_epoch=lease_controller_epoch,
-                    run_base_sha=base_sha,
-                    dev_dispatch_started=True,
-                )
-                dev_dispatch_started = True
-                if not persisted_run_base_sha:
-                    persisted_run_base_sha = base_sha
             try:
                 dev_resp = work_item.dispatch(
                     request_id=f"intake-dev-{event_id}",
@@ -2344,7 +2318,6 @@ def run_event(
                 controller_id=lease_controller_id,
                 controller_epoch=lease_controller_epoch,
                 run_base_sha=base_sha,
-                dev_dispatch_started=True,
                 dev_task_id=dev_task_id,
             )
             store.record_audit(
