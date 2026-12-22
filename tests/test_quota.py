@@ -776,6 +776,43 @@ class QuotaServiceIntegrationTest(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 'CONTROLLER_STALE')
         self.assertEqual(src.select_calls, [])
 
+    def test_request_waiting_behind_a_successful_switch_is_dispatched(self):
+        active = [1]
+
+        def do_select(_account_id):
+            active[0] = 2
+            return True, None
+
+        src = FakeQuotaSource(
+            lambda _: _orca_payload(self.now[0], acc1_gemini=97, acc1_claude=20, acc2_gemini=15, acc2_claude=30,
+                                    active_account=active[0]),
+            clock=lambda: self.now[0], select_fn=do_select)
+        qm = QuotaManager(src, options={'auto_switch': True}, clock=lambda: self.now[0])
+        svc = self._make_service({'agy_g': FakeAdapter('antigravity_gemini')}, quota_manager=qm)
+        wid = self._create_wi(svc)
+
+        def submit(request_id):
+            return svc.call('submit_task', {
+                'request_id': request_id, 'agent': 'agy_g', 'prompt': request_id,
+                'cwd': str(self.ws), 'mode': 'read_only', 'work_item_id': wid})
+
+        original = svc._perform_quota_switch
+        overtaken = []
+
+        def overtaken_switch(signal, **kwargs):
+            # Both requests saw the exhausted account; the other one switches first.
+            if not overtaken:
+                overtaken.append(None)
+                overtaken[0] = submit('req-first')
+            return original(signal, **kwargs)
+
+        svc._perform_quota_switch = overtaken_switch
+        second = submit('req-second')
+        self.assertNotEqual(second['id'], overtaken[0]['id'])
+        self.assertEqual(src.select_calls, [FAKE_ACCOUNT_ID_2], 'the account is switched once')
+        for task in (overtaken[0], second):
+            self._wait_terminal(svc, task['id'])
+
     def test_auto_switch_success_cooldown_and_privacy_redaction(self):
         active = [1]
 

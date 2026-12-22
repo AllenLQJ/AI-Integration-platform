@@ -308,6 +308,10 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             outcome = self._perform_quota_switch(signal, deadline=deadline)
             if outcome.get('ok'):
                 return fn(False, outcome)
+            if (outcome.get('reason') in {'active_tasks', 'cooldown'}
+                    and self.quota_manager.peek(signal.plan.pool).get('state') in {'normal', 'tight'}):
+                # A concurrent request switched the account while this one waited: just dispatch.
+                return fn(False, None)
             with self.lock:
                 fresh = self.quota_manager.peek(signal.plan.pool)
                 status = fresh if fresh.get('state') == 'exhausted' else signal.quota_status
