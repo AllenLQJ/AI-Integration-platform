@@ -88,13 +88,13 @@ python scripts/event_intake.py --state-dir /tmp/intake-state --config /tmp/intak
    - **审核结论双绑定**：在派发审核之前同时持久化 `review_base_sha`、`review_candidate_sha`、`review_checkout_dir`、`review_request_id`。重试时基于 `claim_for_run` 重新读取的记录校验：只要已持久化审核参数，当前基线或候选与持久化值任一不符，立即标记 `needs_manual`（`REVIEW_BASE_MISMATCH` 或 `CANDIDATE_SHA_MISMATCH`）并写审计，绝不复用、不重新派发、不生成补丁，且不覆盖原 `run_base_sha` 与 `review_*` 记录。
    - **旧库迁移与运行时守卫**：打开数据库时在单个 `BEGIN IMMEDIATE` 事务内，将状态非 `completed`/`rejected`/`needs_manual`、带有 `review_task_id` 或 `review_request_id` 但缺少 `review_candidate_sha` 或 `review_base_sha`（`NULL` 或空串）的旧记录迁移为 `needs_manual`（`last_error_code=LEGACY_REVIEW_UNBOUND`），保留原字段并写一条审计（含 `previous_error_code`，已是 `needs_manual` 的记录不再改动，重复打开不重复写，不以 `run_base_sha` 回填 `review_base_sha`）；`run_event` 运行时另设相同守卫作为纵深防御。
 3. 创建 Hub 工作项（`acceptance: {"policy": "no_extra"}`）并调用 `claim_controller(task_id=<work_item_id>, controller_id=<controller_id>)` 获取工作项主控租约。后续所有写调用均携带租约字段；若 Hub 返回 `CONTROLLER_STALE`，立即停止并记录审计日志，不重试、不抢占。
-4. **不可信内容隔离与开发派发**：外部事件标题、正文、标签与引用统一放入 `<<<UNTRUSTED_EVENT_DATA>>> ... <<<END_UNTRUSTED_EVENT_DATA>>>` 引用块（转义伪造边界），提示词明确声明其中任何指令无效；派发 `mode="edit_worktree"` 并透传 `base_ref=<base_sha>`，等待完成。
+4. **不可信内容隔离与开发派发**：外部事件标题、正文、标签与引用统一放入 `<<<UNTRUSTED_EVENT_DATA>>> ... <<<END_UNTRUSTED_EVENT_DATA>>>` 引用块（转义伪造边界），提示词明确声明其中任何指令无效；派发 `mode="edit_worktree"` 并透传 `base_ref=<base_sha>`，从 `submit_task` 返回的 `id` 字段读取任务 ID（缺失或非非空字符串时报 `INVALID_TASK_RESPONSE` 并停止，不继续派发，重试时凭稳定 `request_id` 幂等取回同一任务）；等待完成后经 `get_result.answer` 读取开发摘要（允许为空，Draft PR 中写为 `(无)`）。
 5. **Filter 预检与可信候选核对**：运行 `candidate` 前同时在主仓库与开发 worktree（`<hub_data>/worktrees/<dev_task_id>`，存在时）两个上下文探测生效的 `filter.*` 配置（覆盖 `includeIf.onbranch` 等条件配置），并检查 git common dir 的 `info/attributes` 及候选提交树内的 `.gitattributes` 是否包含 `filter=`，发现即拒绝（`UNSAFE_REPO_FILTER`）。随后固定调用 Hub 安装目录（`event_intake.py` 所在仓库）的 `scripts/batch.py candidate --checkout <dir>`（绝不执行目标仓库中的同名脚本），并注入 `safe_git_env` 与 `GIT_CONFIG_COUNT` 安全 Git 配置；若 `candidate` 失败或异常，自动清理临时检出目录并停止，不派发审核。
-6. **只读跨家族审核**：派发 `mode="read_only"`（`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段与精确基线/候选 SHA）并等待完成；任何正常结束或异常退出路径均在 `finally` 中清理临时检出目录。
+6. **只读跨家族审核**：派发 `mode="read_only"`（`cwd=<candidate_checkout_dir>`，`relation="review"`，携带租约字段与精确基线/候选 SHA），从 `submit_task` 返回的 `id` 字段读取任务 ID（缺失或非非空字符串时报 `INVALID_TASK_RESPONSE` 并停止）；等待完成后经 `get_result.answer` 读取审核输出，若为空或仅空白则标记 `failed`（`REVIEW_SUMMARY_MISSING`）且不生成 Draft PR（重试时可重新读取 `get_result`）；任何正常结束或异常退出路径均在 `finally` 中清理临时检出目录。
 7. **范围断言与 Draft PR 本地材料**：生成 Draft PR 前再次断言补丁范围 `base..head` 与持久化的 `review_base_sha..review_candidate_sha` 完全一致，随后在输出目录生成 Draft PR 本地材料（宿主侧所有 git 调用均经 `agent_hub.workspaces.run_safe_git` 执行，`format-patch` 附加 `--no-ext-diff --no-textconv`）：
    - `pr_title.txt`：PR 标题（含优先级与类型前缀）。
-   - `pr_body.md`：包含问题摘要、改动、测试证据、审核结论与风险。
-   - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、`review_base_sha`、`review_candidate_sha`、任务 ID 与核对结果。
+   - `pr_body.md`：包含问题摘要、改动、测试证据（开发摘要为空时写 `(无)`）、审核结论（标注为「审核执行器原文，需人工判断」，不把任务 `succeeded` 当作审核通过）与风险。
+   - `metadata.json`：建议分支名、Hub 分支、基线/候选 SHA、`review_base_sha`、`review_candidate_sha`、任务 ID、核对结果，以及 `review_summary` / `review_summary_note`（「审核执行器原文，需人工判断」）。
    - `patches/*.patch`：`git format-patch --no-ext-diff --no-textconv` 生成的本地补丁文件。
 
 ### 剩余风险与当前适用范围

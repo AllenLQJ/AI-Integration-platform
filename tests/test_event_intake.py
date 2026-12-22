@@ -26,7 +26,11 @@ for _p in (str(SCRIPTS_DIR), str(SRC_DIR)):
 
 import event_intake as ei
 
+from agent_hub.adapters.command import Command
+from agent_hub.client import wait_for_tasks
 from agent_hub.models import HubError
+from agent_hub.plugins import PluginContext
+from agent_hub.service import Service
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -165,12 +169,20 @@ class _FakeHubClient:
         fail_after_dev_submit: bool = False,
         fail_after_review_submit: bool = False,
         on_create_work_item: Any = None,
+        dev_answer: str = "已修复空 frontmatter 解析并补充测试，unittest 全部通过。",
+        review_answer: str = "跨家族审核通过：无 P0/P1 问题，边界条件覆盖充分。",
+        dev_submit_override: Any = None,
+        review_submit_override: Any = None,
     ) -> None:
         self.repo_path = repo_path
         self.dev_task_id = dev_task_id
         self.review_task_id = review_task_id
         self.stale_on_relation = stale_on_relation
         self.dev_commit_relpath = dev_commit_relpath
+        self.dev_answer = dev_answer
+        self.review_answer = review_answer
+        self.dev_submit_override = dev_submit_override
+        self.review_submit_override = review_submit_override
         self.agent_permissions = (
             agent_permissions
             if agent_permissions is not None
@@ -194,6 +206,7 @@ class _FakeHubClient:
         self.on_create_work_item = on_create_work_item
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self._tasks: dict[str, dict[str, Any]] = {}
+        self._results: dict[str, dict[str, Any]] = {}
         self._leases: dict[str, tuple[str, int]] = {}
         self._idempotent_results: dict[tuple[str, str], dict[str, Any]] = {}
         self._idempotent_digests: dict[tuple[str, str], str] = {}
@@ -285,17 +298,25 @@ class _FakeHubClient:
                     f"request_id {args.get('request_id')!r} replayed with different request digest",
                 )
             if relation == "development":
+                if self.dev_submit_override is not None:
+                    override = self.dev_submit_override
+                    self.dev_submit_override = None
+                    return dict(override) if isinstance(override, dict) else override
                 if req_key in self._idempotent_results:
                     return dict(self._idempotent_results[req_key])
                 task_id = self.dev_task_id
                 self.dev_tasks_created += 1
                 self._create_dev_branch_commit(task_id, base_ref=args.get("base_ref"))
                 self._tasks[task_id] = {
-                    "task_id": task_id,
+                    "id": task_id,
                     "state": "succeeded",
-                    "summary": "已修复空 frontmatter 解析并补充测试，unittest 全部通过。",
                 }
-                res = {"task_id": task_id, "state": "queued"}
+                self._results[task_id] = {
+                    "ready": True,
+                    "state": "succeeded",
+                    "answer": self.dev_answer,
+                }
+                res = {"id": task_id, "state": "queued"}
                 self._idempotent_digests[req_key] = req_digest
                 self._idempotent_results[req_key] = res
                 if self.fail_after_dev_submit:
@@ -303,6 +324,10 @@ class _FakeHubClient:
                     raise OSError("simulated RPC response lost after submit_task")
                 return dict(res)
             if relation == "review":
+                if self.review_submit_override is not None:
+                    override = self.review_submit_override
+                    self.review_submit_override = None
+                    return dict(override) if isinstance(override, dict) else override
                 if req_key in self._idempotent_results:
                     return dict(self._idempotent_results[req_key])
                 cwd_path = Path(args["cwd"])
@@ -312,11 +337,15 @@ class _FakeHubClient:
                 task_id = self.review_task_id
                 self.review_tasks_created += 1
                 self._tasks[task_id] = {
-                    "task_id": task_id,
+                    "id": task_id,
                     "state": "succeeded",
-                    "summary": "跨家族审核通过：无 P0/P1 问题，边界条件覆盖充分。",
                 }
-                res = {"task_id": task_id, "state": "queued"}
+                self._results[task_id] = {
+                    "ready": True,
+                    "state": "succeeded",
+                    "answer": self.review_answer,
+                }
+                res = {"id": task_id, "state": "queued"}
                 self._idempotent_digests[req_key] = req_digest
                 self._idempotent_results[req_key] = res
                 if self.fail_after_review_submit:
@@ -324,7 +353,9 @@ class _FakeHubClient:
                     raise OSError("simulated RPC response lost after review submit_task")
                 return dict(res)
         if tool == "get_task":
-            return self._tasks[args["task_id"]]
+            return dict(self._tasks[args["task_id"]])
+        if tool == "get_result":
+            return dict(self._results[args["task_id"]])
         raise AssertionError(f"Unexpected tool call: {tool} {args}")
 
     def _create_dev_branch_commit(self, task_id: str, *, base_ref: str | None = None) -> None:
@@ -678,9 +709,9 @@ class TestEventIntake(unittest.TestCase):
                 "create_work_item",
                 "claim_controller",
                 "submit_task",
-                "get_task",
+                "get_result",
                 "submit_task",
-                "get_task",
+                "get_result",
             ],
         )
         wi_args = fake_client.calls[1][1]
@@ -725,6 +756,9 @@ class TestEventIntake(unittest.TestCase):
         for section in ("## 问题摘要", "## 改动", "## 测试证据", "## 审核结论", "## 风险"):
             self.assertIn(section, body_text)
         self.assertIn("跨家族审核通过", body_text)
+        self.assertIn("审核执行器原文，需人工判断", body_text)
+        self.assertEqual(meta["review_summary_note"], "审核执行器原文，需人工判断")
+        self.assertIn("跨家族审核通过", meta["review_summary"])
         self.assertTrue(meta["branch_name"].startswith(f"fix/{event_id}-"))
         self.assertEqual(meta["dev_task_id"], dev_task_id)
         self.assertEqual(meta["review_task_id"], review_task_id)
@@ -2352,6 +2386,276 @@ class TestEventIntake(unittest.TestCase):
         ok_attrs, attrs_reason = ei._check_repo_git_filters(self.repo_path, dev_tid, hub_data_dir=hub_data)
         self.assertFalse(ok_attrs)
         self.assertIn("info/attributes", attrs_reason)
+
+    def test_invalid_task_response_stops_without_further_dispatch_and_retries_idempotently(self) -> None:
+        # 1. Dev submit_task returns invalid id (legacy task_id key / blank / non-string) -> INVALID_TASK_RESPONSE
+        for bad_idx, (case_tag, bad_resp) in enumerate(
+            (
+                ("legacy-key", {"task_id": "legacy-only", "state": "queued"}),
+                ("blank-id", {"id": "   ", "state": "queued"}),
+                ("non-str-id", {"id": 123, "state": "queued"}),
+                ("missing-id", {"state": "queued"}),
+            )
+        ):
+            res = self.store.ingest_event(
+                {
+                    "source": "github_issue",
+                    "repo": str(self.repo_path),
+                    "title": f"Invalid dev id {case_tag}",
+                },
+                self.config,
+                now_ts=5000.0 + bad_idx * 10.0,
+            )
+            event_id = res["event"]["id"]
+            self.store.approve_event(event_id, self.config, actor="alice")
+            fake_client = _FakeHubClient(
+                self.repo_path,
+                f"a{bad_idx}" * 16,
+                f"b{bad_idx}" * 16,
+                dev_submit_override=bad_resp,
+            )
+
+            def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+                return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=self.tmp_dir / f"draft-bad-dev-{bad_idx}",
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p, _c=fake_client: _c,
+                    wait_fn=fake_wait,
+                )
+            self.assertEqual(ctx.exception.code, "INVALID_TASK_RESPONSE")
+            ev_after = self.store.get_event(event_id)
+            self.assertEqual(ev_after["status"], "failed")
+            self.assertEqual(ev_after["last_error_code"], "INVALID_TASK_RESPONSE")
+            self.assertIsNone(ev_after["dev_task_id"])
+            # Must NOT proceed to get_result or review dispatch
+            self.assertEqual(
+                [name for name, _ in fake_client.calls],
+                ["list_agents", "create_work_item", "claim_controller", "submit_task"],
+            )
+
+            # Retry with same stable request_id succeeds once valid `id` is returned
+            result = ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=self.tmp_dir / f"draft-bad-dev-{bad_idx}",
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p, _c=fake_client: _c,
+                wait_fn=fake_wait,
+            )
+            self.assertEqual(result["dev_task_id"], f"a{bad_idx}" * 16)
+            dev_calls = [
+                args for name, args in fake_client.calls if name == "submit_task" and args.get("relation") == "development"
+            ]
+            self.assertEqual(len(dev_calls), 2)
+            self.assertEqual(dev_calls[0]["request_id"], dev_calls[1]["request_id"])
+
+        # 2. Review submit_task returns invalid id -> INVALID_TASK_RESPONSE, no Draft PR generated
+        res_rev = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Invalid review id case"},
+            self.config,
+            now_ts=5100.0,
+        )
+        rev_eid = res_rev["event"]["id"]
+        self.store.approve_event(rev_eid, self.config, actor="alice")
+        rev_out = self.tmp_dir / "draft-bad-rev"
+        fake_rev_client = _FakeHubClient(
+            self.repo_path,
+            "c9" * 16,
+            "d9" * 16,
+            review_submit_override={"task_id": "legacy-only", "state": "queued"},
+        )
+
+        def fake_wait_ok(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        with self.assertRaises(ei.IntakeError) as ctx_rev:
+            ei.run_event(
+                self.store,
+                self.config,
+                rev_eid,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=rev_out,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_rev_client,
+                wait_fn=fake_wait_ok,
+            )
+        self.assertEqual(ctx_rev.exception.code, "INVALID_TASK_RESPONSE")
+        ev_rev = self.store.get_event(rev_eid)
+        self.assertEqual(ev_rev["status"], "failed")
+        self.assertEqual(ev_rev["last_error_code"], "INVALID_TASK_RESPONSE")
+        self.assertIsNone(ev_rev["review_task_id"])
+        self.assertFalse((rev_out / "pr_body.md").exists())
+
+    def test_review_missing_answer_fails_without_draft_pr_and_dev_empty_answer_allowed(self) -> None:
+        # 1. Empty or whitespace-only review answer -> REVIEW_SUMMARY_MISSING, no Draft PR, retryable
+        for idx, (case_tag, blank_answer) in enumerate((("empty", ""), ("whitespace", "   \n\t  "))):
+            res = self.store.ingest_event(
+                {
+                    "source": "github_issue",
+                    "repo": str(self.repo_path),
+                    "title": f"Missing review answer {case_tag}",
+                },
+                self.config,
+                now_ts=6000.0 + idx * 10.0,
+            )
+            event_id = res["event"]["id"]
+            self.store.approve_event(event_id, self.config, actor="alice")
+            out_dir = self.tmp_dir / f"draft-missing-rev-{idx}"
+            dev_tid = f"7{idx}" * 16
+            rev_tid = f"8{idx}" * 16
+            fake_client = _FakeHubClient(
+                self.repo_path,
+                dev_tid,
+                rev_tid,
+                dev_answer="",
+                review_answer=blank_answer,
+            )
+
+            def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+                return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p, _c=fake_client: _c,
+                    wait_fn=fake_wait,
+                )
+            self.assertEqual(ctx.exception.code, "REVIEW_SUMMARY_MISSING")
+            ev_failed = self.store.get_event(event_id)
+            self.assertEqual(ev_failed["status"], "failed")
+            self.assertEqual(ev_failed["last_error_code"], "REVIEW_SUMMARY_MISSING")
+            self.assertEqual(ev_failed["review_task_id"], rev_tid)
+            self.assertFalse((out_dir / "pr_body.md").exists())
+            self.assertFalse((out_dir / "metadata.json").exists())
+
+            # Populate review answer in get_result; retry re-reads without dispatching a second review task
+            fake_client._results[rev_tid]["answer"] = "审核原文：未发现 P0/P1，有一处 P2 建议。"
+            # Simulate clean checkout registration on retry if git worktree remove was blocked by outer git_guard
+            with mock.patch.object(
+                ei,
+                "_run_batch_candidate",
+                return_value=(
+                    {
+                        "ran": True,
+                        "ok": True,
+                        "returncode": 0,
+                        "candidate_sha": ev_failed["review_candidate_sha"],
+                        "checkout_dir": ev_failed["review_checkout_dir"],
+                        "stdout": "",
+                        "stderr": "",
+                    },
+                    Path(ev_failed["review_checkout_dir"]),
+                    None,
+                ),
+            ):
+                result = ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p, _c=fake_client: _c,
+                    wait_fn=fake_wait,
+                )
+
+            self.assertEqual(result["review_task_id"], rev_tid)
+            self.assertEqual(fake_client.review_tasks_created, 1)
+            body_text = (out_dir / "pr_body.md").read_text(encoding="utf-8")
+            meta = json.loads((out_dir / "metadata.json").read_text(encoding="utf-8"))
+            # Dev empty answer allowed and rendered as "(无)"
+            self.assertIn(f"- **开发任务 (`{dev_tid}`) 摘要**:\n\n(无)\n", body_text)
+            # Review output labeled as raw executor text requiring human judgment
+            self.assertIn("审核执行器原文，需人工判断", body_text)
+            self.assertIn("审核原文：未发现 P0/P1，有一处 P2 建议。", body_text)
+            self.assertEqual(meta["review_summary_note"], "审核执行器原文，需人工判断")
+            self.assertEqual(meta["review_summary"], "审核原文：未发现 P0/P1，有一处 P2 建议。")
+
+    def test_real_hub_service_contract_id_and_answer(self) -> None:
+        hub_data = self.tmp_dir / "real-hub-data"
+        expected_answer = "真实 Hub 审核输出：发现 1 个 P2 建议，需人工判断。"
+        cmd_adapter = Command(
+            {
+                "executable": sys.executable,
+                "args": ["-c", f"import json; print(json.dumps({{'answer': {expected_answer!r}}}))"],
+                "result_format": "json",
+                "modes": ["delegate"],
+            },
+            PluginContext("cmd", hub_data / "plugins" / "cmd"),
+        )
+        service = Service(hub_data, {"cmd": cmd_adapter})
+        try:
+            agents = service.call("list_agents", {})
+            self.assertIn("cmd", agents)
+            self.assertIn("permissions", agents["cmd"])
+
+            wi = service.call(
+                "create_work_item",
+                {"request_id": "contract-wi-1", "title": "contract check", "acceptance": {"policy": "no_extra"}},
+            )
+            self.assertIsInstance(wi.get("work_item_id"), str)
+            self.assertTrue(wi["work_item_id"])
+
+            claim = service.call(
+                "claim_controller",
+                {"request_id": "contract-claim-1", "task_id": wi["work_item_id"], "controller_id": "event-intake"},
+            )
+            self.assertEqual(claim["controller_id"], "event-intake")
+            self.assertEqual(claim["controller_epoch"], 1)
+
+            submit_resp = service.call(
+                "submit_task",
+                {
+                    "request_id": "contract-task-1",
+                    "agent": "cmd",
+                    "prompt": "return contract answer",
+                    "cwd": str(self.repo_path),
+                    "mode": "delegate",
+                    "work_item_id": wi["work_item_id"],
+                    "relation": "development",
+                    "controller_id": claim["controller_id"],
+                    "controller_epoch": claim["controller_epoch"],
+                },
+            )
+            self.assertIn("id", submit_resp)
+            self.assertNotIn("task_id", submit_resp)
+            task_id = ei._extract_task_id(submit_resp, stage="contract")
+            self.assertEqual(task_id, submit_resp["id"])
+
+            outcome, statuses = wait_for_tasks(service, [task_id], 15)
+            self.assertEqual(outcome, "done")
+            self.assertEqual(statuses[0]["task_id"], task_id)
+            self.assertEqual(statuses[0]["state"], "succeeded")
+
+            task_info = service.call("get_task", {"task_id": task_id})
+            self.assertEqual(task_info["id"], task_id)
+            self.assertNotIn("summary", task_info)
+            self.assertNotIn("answer", task_info)
+
+            result_resp = service.call("get_result", {"task_id": task_id})
+            self.assertTrue(result_resp["ready"])
+            self.assertEqual(ei._extract_task_answer(result_resp), expected_answer)
+        finally:
+            service.close()
 
 
 if __name__ == "__main__":

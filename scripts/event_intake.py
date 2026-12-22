@@ -1738,10 +1738,11 @@ def _generate_draft_pr_materials(
         f"## 测试证据\n"
         f"- **batch.py candidate 核对**: {candidate_status}\n"
         f"- **开发任务 (`{dev_task_id}`) 摘要**:\n\n"
-        f"{dev_summary or '(无摘要)'}\n\n"
+        f"{dev_summary or '(无)'}\n\n"
         f"## 审核结论\n"
-        f"- **审核执行器**: `{review_agent}`（任务 `{review_task_id}`）\n\n"
-        f"{review_summary or '(无审核摘要)'}\n\n"
+        f"- **审核执行器**: `{review_agent}`（任务 `{review_task_id}`）\n"
+        f"- **说明**: 审核执行器原文，需人工判断（任务 `succeeded` 仅表示执行完成，不代表审核通过）。\n\n"
+        f"{review_summary}\n\n"
         f"## 风险\n"
         + "\n".join(f"- {item}" for item in risks)
         + "\n"
@@ -1766,6 +1767,8 @@ def _generate_draft_pr_materials(
         "dev_task_id": dev_task_id,
         "review_task_id": review_task_id,
         "review_agent": review_agent,
+        "review_summary_note": "审核执行器原文，需人工判断",
+        "review_summary": review_summary,
         "pr_title": pr_title,
         "candidate_check": candidate_result,
         "patch_files": patch_files,
@@ -1795,13 +1798,25 @@ def _default_wait_fn(client: Any, task_ids: list[str], timeout_seconds: int) -> 
     return wait_for_tasks(client, task_ids, timeout_seconds)
 
 
-def _extract_task_summary(task_info: Any) -> str:
-    if not isinstance(task_info, dict):
+def _extract_task_id(task_resp: Any, *, stage: str = "") -> str:
+    """Extract required non-empty string `id` from a Hub submit_task response."""
+    task_id = task_resp.get("id") if isinstance(task_resp, dict) else None
+    if not isinstance(task_id, str) or not task_id.strip():
+        stage_note = f"（阶段 {stage}）" if stage else ""
+        raise IntakeError(
+            "INVALID_TASK_RESPONSE",
+            f"submit_task{stage_note} 返回缺少合法非空字符串字段 id: {task_resp!r}",
+        )
+    return task_id
+
+
+def _extract_task_answer(result_resp: Any) -> str:
+    """Extract trimmed `answer` text from a Hub get_result response."""
+    if not isinstance(result_resp, dict):
         return ""
-    for key in ("summary", "result", "output", "message", "final_message"):
-        val = task_info.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
+    val = result_resp.get("answer")
+    if isinstance(val, str) and val.strip():
+        return val.strip()
     return ""
 
 
@@ -2310,7 +2325,16 @@ def run_event(
                 if _is_controller_stale(exc):
                     _stop_on_controller_stale("dispatch_dev", exc)
                 raise
-            dev_task_id = dev_resp["task_id"]
+            try:
+                dev_task_id = _extract_task_id(dev_resp, stage="dispatch_dev")
+            except IntakeError as exc:
+                _mark_failed(exc.code)
+                store.record_audit(
+                    "run_failed",
+                    event_id=event_id,
+                    details={"stage": "dispatch_dev", "error_code": exc.code, "response": dev_resp},
+                )
+                raise
             store.update_run_result(
                 event_id,
                 status="running",
@@ -2336,8 +2360,6 @@ def run_event(
         # 4. Wait for dev task
         outcome, statuses = waiter(client, [dev_task_id], chosen_timeout)
         dev_state = statuses[0].get("state") if statuses else None
-        dev_info = client.call("get_task", {"task_id": dev_task_id})
-        dev_summary = _extract_task_summary(dev_info)
         store.record_audit(
             "dev_completed",
             event_id=event_id,
@@ -2350,6 +2372,8 @@ def run_event(
                 "DEV_TASK_FAILED",
                 f"开发任务 {dev_task_id} 未成功完成 (outcome={outcome}, state={dev_state})",
             )
+        dev_result = client.call("get_result", {"task_id": dev_task_id})
+        dev_summary = _extract_task_answer(dev_result)
 
         # 5 & 6 & 7. Filter check + Candidate check + read_only review (guaranteed checkout cleanup on all paths)
         filter_ok, filter_reason = _check_repo_git_filters(repo_path, dev_task_id, hub_data_dir=chosen_hub_data)
@@ -2509,7 +2533,16 @@ def run_event(
                     if _is_controller_stale(exc):
                         _stop_on_controller_stale("dispatch_review", exc)
                     raise
-                review_task_id = review_resp["task_id"]
+                try:
+                    review_task_id = _extract_task_id(review_resp, stage="dispatch_review")
+                except IntakeError as exc:
+                    _mark_failed(exc.code)
+                    store.record_audit(
+                        "run_failed",
+                        event_id=event_id,
+                        details={"stage": "dispatch_review", "error_code": exc.code, "response": review_resp},
+                    )
+                    raise
                 store.update_run_result(
                     event_id,
                     status="running",
@@ -2544,8 +2577,6 @@ def run_event(
             # 7. Wait for review task
             rev_outcome, rev_statuses = waiter(client, [review_task_id], chosen_timeout)
             rev_state = rev_statuses[0].get("state") if rev_statuses else None
-            rev_info = client.call("get_task", {"task_id": review_task_id})
-            rev_summary = _extract_task_summary(rev_info)
             store.record_audit(
                 "review_completed",
                 event_id=event_id,
@@ -2557,6 +2588,23 @@ def run_event(
                 raise IntakeError(
                     "REVIEW_TASK_FAILED",
                     f"审核任务 {review_task_id} 未成功完成 (outcome={rev_outcome}, state={rev_state})",
+                )
+            rev_result = client.call("get_result", {"task_id": review_task_id})
+            rev_summary = _extract_task_answer(rev_result)
+            if not rev_summary:
+                _mark_failed("REVIEW_SUMMARY_MISSING")
+                store.record_audit(
+                    "run_failed",
+                    event_id=event_id,
+                    details={
+                        "stage": "review_result",
+                        "review_task_id": review_task_id,
+                        "error_code": "REVIEW_SUMMARY_MISSING",
+                    },
+                )
+                raise IntakeError(
+                    "REVIEW_SUMMARY_MISSING",
+                    f"审核任务 {review_task_id} 的 get_result.answer 为空，拒绝生成 Draft PR（可重试重新读取）",
                 )
         finally:
             _cleanup_candidate_checkout(repo_path, checkout_dir, tmp_parent)
