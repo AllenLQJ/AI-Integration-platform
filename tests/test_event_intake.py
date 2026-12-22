@@ -2669,9 +2669,9 @@ class TestEventIntake(unittest.TestCase):
         out_dir = self.tmp_dir / "draft-same-event"
         (out_dir / "patches").mkdir(parents=True)
         (out_dir / "pr_title.txt").write_text("OLD TITLE\n", encoding="utf-8")
-        (out_dir / "pr_body.md").write_text("OLD BODY\n", encoding="utf-8")
+        (out_dir / "pr_body.md").write_text("HAND-EDITED PR BODY\n", encoding="utf-8")
         (out_dir / "metadata.json").write_text(json.dumps({"event_id": event_id}), encoding="utf-8")
-        (out_dir / "patches" / "9999-stale.patch").write_text("stale patch content\n", encoding="utf-8")
+        (out_dir / "patches" / "my-notes.patch").write_text("user custom patch notes\n", encoding="utf-8")
 
         fake_client = _FakeHubClient(self.repo_path, "e1" * 16, "f1" * 16)
 
@@ -2691,7 +2691,7 @@ class TestEventIntake(unittest.TestCase):
         )
 
         self.assertEqual(self.store.get_event(event_id)["status"], "completed")
-        self.assertFalse((out_dir / "patches" / "9999-stale.patch").exists())
+        self.assertFalse((out_dir / "patches" / "my-notes.patch").exists())
         actual_patches = sorted(out_dir.joinpath("patches").glob("*.patch"))
         self.assertEqual(len(actual_patches), 1)
         expected_patch_paths = [str(p.resolve()) for p in actual_patches]
@@ -2701,8 +2701,22 @@ class TestEventIntake(unittest.TestCase):
         self.assertEqual(meta["patch_files"], expected_patch_paths)
         self.assertEqual(result["draft"]["patch_files"], expected_patch_paths)
         self.assertNotIn("OLD TITLE", (out_dir / "pr_title.txt").read_text(encoding="utf-8"))
-        # No staging or backup leftovers
-        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+
+        # Previous same-event dir must be preserved as a visible sibling backup (never auto-deleted)
+        backup_str = result.get("previous_output_backup")
+        self.assertIsNotNone(backup_str)
+        self.assertEqual(backup_str, result["draft"].get("previous_output_backup"))
+        backup_dir = Path(backup_str)
+        self.assertTrue(backup_dir.is_dir())
+        self.assertEqual(backup_dir.parent, out_dir.parent.resolve())
+        self.assertTrue(backup_dir.name.startswith(f"{out_dir.name}.bak-"))
+        self.assertEqual((backup_dir / "patches" / "my-notes.patch").read_text(encoding="utf-8"), "user custom patch notes\n")
+        self.assertEqual((backup_dir / "pr_body.md").read_text(encoding="utf-8"), "HAND-EDITED PR BODY\n")
+        audit_entries = [e for e in self.store.list_audit_logs(event_id) if e["action"] == "draft_pr_generated"]
+        self.assertEqual(audit_entries[-1]["details"].get("previous_output_backup"), backup_str)
+
+        # No staging leftovers
+        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith(".draft-staging-")]
         self.assertEqual(leftovers, [])
 
     def test_draft_pr_format_patch_failure_marks_failed_and_retry_succeeds(self) -> None:
@@ -3013,8 +3027,182 @@ class TestEventIntake(unittest.TestCase):
         # Previous directory must be fully restored
         self.assertEqual((out_dir / "pr_title.txt").read_text(encoding="utf-8"), "PREVIOUS TITLE\n")
         self.assertEqual((out_dir / "patches" / "0001-prev.patch").read_text(encoding="utf-8"), "previous patch\n")
-        leftovers = [p.name for p in out_dir.parent.iterdir() if p.name.startswith((".draft-staging-", ".draft-backup-"))]
+        leftovers = [
+            p.name
+            for p in out_dir.parent.iterdir()
+            if p.name.startswith(".draft-staging-") or p.name.startswith(f"{out_dir.name}.bak-")
+        ]
         self.assertEqual(leftovers, [])
+
+    def test_draft_pr_publish_and_restore_both_fail_reports_backup_path(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Publish and restore both fail"},
+            self.config,
+            now_ts=7450.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+
+        out_dir = self.tmp_dir / "draft-restore-fail"
+        (out_dir / "patches").mkdir(parents=True)
+        (out_dir / "pr_title.txt").write_text("KEEP OLD TITLE\n", encoding="utf-8")
+        (out_dir / "metadata.json").write_text(json.dumps({"event_id": event_id}), encoding="utf-8")
+        (out_dir / "patches" / "0001-old.patch").write_text("keep old patch\n", encoding="utf-8")
+
+        fake_client = _FakeHubClient(self.repo_path, "e6" * 16, "f6" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_rename = os.rename
+        rename_calls = 0
+
+        def fail_publish_and_restore(src: Any, dst: Any) -> None:
+            nonlocal rename_calls
+            rename_calls += 1
+            if rename_calls == 2:
+                raise OSError("simulated publish failure")
+            if rename_calls == 3:
+                raise OSError("simulated restore failure")
+            real_rename(src, dst)
+
+        with mock.patch.object(ei.os, "rename", side_effect=fail_publish_and_restore):
+            with self.assertRaises(ei.IntakeError) as ctx:
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        self.assertEqual(ctx.exception.code, "DRAFT_GENERATION_FAILED")
+        self.assertNotIn("已恢复旧目录", ctx.exception.message)
+        backups = [p for p in out_dir.parent.iterdir() if p.name.startswith(f"{out_dir.name}.bak-")]
+        self.assertEqual(len(backups), 1)
+        backup_dir = backups[0]
+        self.assertIn(str(backup_dir.resolve()), ctx.exception.message)
+        self.assertEqual((backup_dir / "pr_title.txt").read_text(encoding="utf-8"), "KEEP OLD TITLE\n")
+        self.assertEqual((backup_dir / "patches" / "0001-old.patch").read_text(encoding="utf-8"), "keep old patch\n")
+
+    def test_completed_write_failure_marks_failed_and_retry_succeeds_without_redispatch(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Completed write fails once"},
+            self.config,
+            now_ts=7500.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+        out_dir = self.tmp_dir / "draft-completed-fail"
+        fake_client = _FakeHubClient(self.repo_path, "e7" * 16, "f7" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_update = self.store.update_run_result
+        failed_once = False
+
+        def fail_first_completed(*args: Any, **kwargs: Any) -> Any:
+            nonlocal failed_once
+            if kwargs.get("status") == "completed" and not failed_once:
+                failed_once = True
+                raise sqlite3.OperationalError("database is locked")
+            return real_update(*args, **kwargs)
+
+        with mock.patch.object(self.store, "update_run_result", side_effect=fail_first_completed):
+            with self.assertRaises(sqlite3.OperationalError):
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        ev_failed = self.store.get_event(event_id)
+        self.assertEqual(ev_failed["status"], "failed")
+        self.assertEqual(fake_client.dev_tasks_created, 1)
+        self.assertEqual(fake_client.review_tasks_created, 1)
+
+        # Retry succeeds without dispatching duplicate dev or review tasks
+        with mock.patch.object(
+            ei,
+            "_run_batch_candidate",
+            return_value=(
+                {
+                    "ran": True,
+                    "ok": True,
+                    "returncode": 0,
+                    "candidate_sha": ev_failed["review_candidate_sha"],
+                    "checkout_dir": ev_failed["review_checkout_dir"],
+                    "stdout": "",
+                    "stderr": "",
+                },
+                Path(ev_failed["review_checkout_dir"]),
+                None,
+            ),
+        ):
+            result = ei.run_event(
+                self.store,
+                self.config,
+                event_id,
+                enable_flag=True,
+                dry_run=False,
+                output_dir=out_dir,
+                hub_data_dir=self.tmp_dir / "fake-hub",
+                client_factory=lambda _p: fake_client,
+                wait_fn=fake_wait,
+            )
+
+        self.assertEqual(self.store.get_event(event_id)["status"], "completed")
+        self.assertEqual(fake_client.dev_tasks_created, 1)
+        self.assertEqual(fake_client.review_tasks_created, 1)
+        self.assertIsNotNone(result.get("previous_output_backup"))
+
+    def test_audit_write_failure_after_completed_keeps_completed(self) -> None:
+        res = self.store.ingest_event(
+            {"source": "github_issue", "repo": str(self.repo_path), "title": "Audit fails after completed"},
+            self.config,
+            now_ts=7600.0,
+        )
+        event_id = res["event"]["id"]
+        self.store.approve_event(event_id, self.config, actor="alice")
+        out_dir = self.tmp_dir / "draft-audit-fail"
+        fake_client = _FakeHubClient(self.repo_path, "e8" * 16, "f8" * 16)
+
+        def fake_wait(_client: Any, task_ids: list[str], _timeout: int) -> tuple[str, list[dict[str, Any]]]:
+            return "done", [{"task_id": tid, "state": "succeeded", "needs_user": False} for tid in task_ids]
+
+        real_record_audit = self.store.record_audit
+
+        def fail_draft_audit(action: str, *args: Any, **kwargs: Any) -> Any:
+            if action == "draft_pr_generated":
+                raise OSError("simulated audit write failure")
+            return real_record_audit(action, *args, **kwargs)
+
+        with mock.patch.object(self.store, "record_audit", side_effect=fail_draft_audit):
+            with self.assertRaises(OSError):
+                ei.run_event(
+                    self.store,
+                    self.config,
+                    event_id,
+                    enable_flag=True,
+                    dry_run=False,
+                    output_dir=out_dir,
+                    hub_data_dir=self.tmp_dir / "fake-hub",
+                    client_factory=lambda _p: fake_client,
+                    wait_fn=fake_wait,
+                )
+
+        self.assertEqual(self.store.get_event(event_id)["status"], "completed")
 
 
 if __name__ == "__main__":

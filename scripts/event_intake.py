@@ -1748,15 +1748,19 @@ def _validate_output_dir(output_dir: Path, event_id: str) -> str:
     return "same_event"
 
 
-def _publish_draft_dir(staging_dir: Path, output_dir: Path, event_id: str) -> None:
-    """Publish staging_dir to output_dir on the same filesystem, preserving/restoring same-event output on failure."""
+def _publish_draft_dir(staging_dir: Path, output_dir: Path, event_id: str) -> Path | None:
+    """Publish staging_dir to output_dir on the same filesystem.
+
+    Returns the preserved visible sibling backup path when replacing an existing same-event
+    directory (backups are never auto-deleted), or None otherwise.
+    """
     state = _validate_output_dir(output_dir, event_id)
     if state == "missing":
         try:
             os.rename(staging_dir, output_dir)
         except OSError as exc:
             raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败: {exc}") from exc
-        return
+        return None
 
     if state == "empty":
         try:
@@ -1769,14 +1773,25 @@ def _publish_draft_dir(staging_dir: Path, output_dir: Path, event_id: str) -> No
         try:
             os.rename(staging_dir, output_dir)
         except BaseException as exc:
+            restored = False
+            restore_err: OSError | None = None
             try:
                 output_dir.mkdir(exist_ok=True)
-            except OSError:
-                pass
-            raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败: {exc}") from exc
-        return
+                restored = True
+            except OSError as r_exc:
+                restore_err = r_exc
+            if not isinstance(exc, OSError):
+                raise
+            if restored:
+                raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败（已恢复空目录）: {exc}") from exc
+            raise IntakeError(
+                "DRAFT_GENERATION_FAILED",
+                f"发布 Draft PR 目录失败（恢复空目录失败: {restore_err}）: {exc}",
+            ) from exc
+        return None
 
-    backup_dir = output_dir.parent / f".draft-backup-{event_id}-{uuid.uuid4().hex[:8]}"
+    utc_stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup_dir = output_dir.parent / f"{output_dir.name}.bak-{utc_stamp}-{uuid.uuid4().hex[:8]}"
     try:
         os.rename(output_dir, backup_dir)
     except OSError as exc:
@@ -1784,13 +1799,25 @@ def _publish_draft_dir(staging_dir: Path, output_dir: Path, event_id: str) -> No
     try:
         os.rename(staging_dir, output_dir)
     except BaseException as exc:
+        restored = False
+        restore_err: OSError | None = None
         if backup_dir.exists() and not output_dir.exists():
             try:
                 os.rename(backup_dir, output_dir)
-            except OSError:
-                pass
-        raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败（已恢复旧目录）: {exc}") from exc
-    shutil.rmtree(backup_dir, ignore_errors=True)
+                restored = True
+            except OSError as r_exc:
+                restore_err = r_exc
+        if not isinstance(exc, OSError):
+            raise
+        if restored:
+            raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败（已恢复旧目录）: {exc}") from exc
+        detail = (
+            f"（恢复旧目录失败: {restore_err}，旧目录保留在备份路径: {backup_dir}）"
+            if restore_err is not None
+            else f"（未能恢复旧目录，旧目录保留在备份路径: {backup_dir}）"
+        )
+        raise IntakeError("DRAFT_GENERATION_FAILED", f"发布 Draft PR 目录失败{detail}: {exc}") from exc
+    return backup_dir
 
 
 def _generate_draft_pr_materials(
@@ -1973,11 +2000,12 @@ def _generate_draft_pr_materials(
             encoding="utf-8",
         )
 
-        _publish_draft_dir(staging_dir, final_output_dir, event["id"])
+        backup_dir = _publish_draft_dir(staging_dir, final_output_dir, event["id"])
         published = True
 
         return {
             "output_dir": str(final_output_dir),
+            "previous_output_backup": str(backup_dir) if backup_dir is not None else None,
             "branch_name": branch_name,
             "pr_title_file": str(final_output_dir / "pr_title.txt"),
             "pr_body_file": str(final_output_dir / "pr_body.md"),
@@ -2339,10 +2367,12 @@ def run_event(
     lease_controller_id: str = claimed_event.get("controller_id") or chosen_controller_id
     lease_controller_epoch: int | None = claimed_event.get("controller_epoch")
     status_finalized = False
+    needs_manual_pending = False
+    pending_failed_code: str | None = None
 
     def _mark_failed(error_code: str | None = None) -> None:
-        nonlocal status_finalized
-        status_finalized = True
+        nonlocal status_finalized, pending_failed_code
+        pending_failed_code = error_code
         store.update_run_result(
             event_id,
             status="failed",
@@ -2358,15 +2388,24 @@ def run_event(
             review_request_id=persisted_review_request_id,
             last_error_code=error_code,
         )
+        status_finalized = True
 
     def _mark_needs_manual(error_code: str) -> None:
-        nonlocal status_finalized
+        nonlocal status_finalized, needs_manual_pending
+        needs_manual_pending = True
+        try:
+            store.update_run_result(
+                event_id,
+                status="needs_manual",
+                last_error_code=error_code,
+            )
+        except Exception as exc:
+            raise IntakeError(
+                error_code,
+                f"事件 {event_id} 需要人工介入 ({error_code})，但写入 needs_manual 状态失败"
+                f"（事件保持原状，未降级为可自动重试）: {exc}",
+            ) from exc
         status_finalized = True
-        store.update_run_result(
-            event_id,
-            status="needs_manual",
-            last_error_code=error_code,
-        )
 
     def _stop_on_controller_stale(stage: str, exc: BaseException) -> None:
         _mark_failed("CONTROLLER_STALE")
@@ -2908,7 +2947,6 @@ def run_event(
                 details={"stage": "draft_pr", "error_code": exc.code, "error": exc.message},
             )
             raise
-        status_finalized = True
         store.update_run_result(
             event_id,
             status="completed",
@@ -2920,6 +2958,7 @@ def run_event(
             review_task_id=review_task_id,
             draft_dir=draft["output_dir"],
         )
+        status_finalized = True
         store.record_audit("draft_pr_generated", event_id=event_id, details=draft)
         return {
             "dry_run": False,
@@ -2931,11 +2970,15 @@ def run_event(
             "review_task_id": review_task_id,
             "candidate_check": candidate_result,
             "draft": draft,
+            "previous_output_backup": draft["previous_output_backup"],
         }
     except BaseException as exc:
-        if not status_finalized:
-            err_code = getattr(exc, "code", None) or type(exc).__name__
-            _mark_failed(str(err_code))
+        if not status_finalized and not needs_manual_pending:
+            err_code = pending_failed_code or getattr(exc, "code", None) or type(exc).__name__
+            try:
+                _mark_failed(str(err_code))
+            except Exception:
+                pass
         raise
 
 
@@ -3068,10 +3111,12 @@ def _cmd_run(args: argparse.Namespace, store: IntakeStore, config: dict[str, Any
             label = step.get("tool") or step.get("script") or step["step"]
             print(f"  {idx}. {step['step']} ({label})")
         return 0
+    backup = result.get("previous_output_backup")
+    backup_part = f" backup={backup}" if backup else ""
     print(
         f"COMPLETED {result['event_id']} wi={result['work_item_id']} "
         f"dev={result['dev_task_id']} review={result['review_task_id']} "
-        f"draft={result['draft']['output_dir']}"
+        f"draft={result['draft']['output_dir']}{backup_part}"
     )
     return 0
 
