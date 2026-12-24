@@ -247,6 +247,7 @@ function overview(data, dial, trend) {
   dial.replaceChildren(gauge, h('b', {}, used, h('small', {}, ' / ' + limit)),
     h('small', {}, '全局槽位' + (queued ? ' +' + queued : '')));
   dial.title = '全局槽位 ' + used + '/' + limit + ' · 排队 ' + (queued || 0);
+  trend.title = '当前筛选范围内各时段的并发峰值，包含仍占用槽位的人工等待时间';
   const values = data.peaks;
   if (!values?.length) { trend.textContent = '暂无并发记录'; return; }
   const peak = Math.max(...values);
@@ -262,7 +263,7 @@ function overview(data, dial, trend) {
   fill.setAttribute('d', d + ' V50 H0 Z');
   fill.setAttribute('class', 'lv-shade');
   line.append(fill, path);
-  trend.replaceChildren(h('div', {}, h('b', {}, '并发变化'),
+  trend.replaceChildren(h('div', {}, h('b', {}, '槽位并发'),
     (data.peaks_limited ? '部分记录 · ' : '') + '近 ' + data.hours + ' 小时　峰值 ' + peak), line,
     h('div', {}, [0,1,2,3,4].map(i => h('span', {}, clock(data.generated_at - (4-i)*900*data.hours, false)))));
 }

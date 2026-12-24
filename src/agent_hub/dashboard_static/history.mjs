@@ -173,10 +173,15 @@ function dailyChart(stats, daily, rate) {
     bars.append(bar);
   }
   const dates = el('div','hs-axis');
-  daily.forEach(({date},i) => {
-    if (!(i % Math.ceil(daily.length / 4)) || i === daily.length-1)
-      dates.append(el('span','',date.slice(5).replace('-', '/')));
-  });
+  const last = daily.length - 1;
+  const ticks = Math.min(5, daily.length);
+  for (let i = 0; i < ticks; i++) {
+    const index = Math.round(i * last / Math.max(1, ticks - 1));
+    const label = el('span','',daily[index].date.slice(5).replace('-', '/'));
+    label.style.gridColumn = String(index + 1);
+    dates.append(label);
+  }
+  graph.style.setProperty('--days', String(daily.length || 1));
   graph.append(caption,bars,dates);
   $('hs-chart').replaceChildren(dial,graph);
 }
