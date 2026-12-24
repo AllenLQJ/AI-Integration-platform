@@ -10,6 +10,7 @@ from datetime import datetime
 from urllib.parse import urlsplit
 from pathlib import Path
 from .config import data_dir, private_dir
+from .launch_agent import start_if_installed
 from .models import TERMINAL, HubError
 from .quota import QUOTA_POOLS
 
@@ -81,7 +82,10 @@ class Client:
             raise TimeoutError('health check timed out')
         private_dir(self.root)
         argv = [sys.executable, '-m', 'agent_hub', 'daemon', '--data-dir', str(self.root)]
-        if os.name == 'nt':
+        budget = 8 if ensure_deadline is None else max(.001, ensure_deadline - time.monotonic())
+        if start_if_installed(self.root, budget):
+            pass  # launchd owns this worker. Wait for the same /health check below.
+        elif os.name == 'nt':
             # WMI creates the daemon outside the MCP client's kill-on-close Job Object.
             # DETACHED_PROCESS alone still inherits that job and is insufficient.
             import pythoncom
