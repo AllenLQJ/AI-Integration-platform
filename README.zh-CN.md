@@ -4,7 +4,7 @@
 
 本地 Agent Hub：通过统一 MCP 接口协调 Codex、Claude Code、Muse 和 Antigravity CLI。独立后台执行任务，SQLite 保存状态、事件和结果。代码编辑任务可使用隔离的 Git worktree，并返回差异供审阅。edit_worktree 收集的 diff 与未跟踪文本摘录合计默认最多 1 MiB（UTF-8，`Workspaces.MAX_ARTIFACT_BYTES`）；超限时设置 `artifact_truncated` 与 `artifact_omitted`，不会把不完整 diff 当作完整变更。省略路径列表（如 artifact_omitted、changed_files）属于预算外元数据，整个结果 JSON 不设上限。
 
-Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/AllenLQJ/AI-Integration-platform/commit/9fdd68f31001c246d061a869e1042facfbfb8db6)，并于 [10 月 10 日完成 Windows 第一版验收](https://github.com/AllenLQJ/AI-Integration-platform/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d)。
+Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/AllenLQJ/agent-hub/commit/9fdd68f31001c246d061a869e1042facfbfb8db6)，并于 [10 月 10 日完成 Windows 第一版验收](https://github.com/AllenLQJ/agent-hub/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d)。
 
 **Python 3.10+ · Windows / macOS · 服务版本 0.3.1 · 20 个 MCP 工具**
 
@@ -163,7 +163,7 @@ Codex 和 Claude Code 可连接 Hub 作为总控。已下线的执行器名称�
 Claude Code 可以作为总控连接同一服务，例如保存下述本机 MCP 配置（换成自己的 Python 绝对路径）：
 
 ```json
-{"mcpServers":{"agent_hub":{"command":"D:/path/to/AI-Integration-platform/.venv/Scripts/python.exe","args":["-m","agent_hub","mcp"],"env":{"PYTHONUTF8":"1"}}}}
+{"mcpServers":{"agent_hub":{"command":"D:/path/to/agent-hub/.venv/Scripts/python.exe","args":["-m","agent_hub","mcp"],"env":{"PYTHONUTF8":"1"}}}}
 ```
 
 使用 `claude --strict-mcp-config --mcp-config <配置文件绝对路径>` 启动。总控必须加载 Hub MCP；不要套用执行器的空 MCP 配置或 `--safe-mode`。本机 Claude / DeepSeek API 模式在测试时使用 `ENABLE_TOOL_SEARCH=false` 禁用动态工具发现，再明确允许相应 Hub 工具，才产生真实调用。此环境变量可仅对启动终端设置：`$env:ENABLE_TOOL_SEARCH='false'`。遵循客户端正常的工具授权流程，无需改变全局权限。

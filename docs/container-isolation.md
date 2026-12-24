@@ -90,7 +90,7 @@
 docker info >/dev/null && docker pull alpine:3.20
 
 # 2. 验证「该成功的成功」：read_only / edit_worktree 挂载、只读根文件系统、uid/gid 与无凭据泄露
-PY=/Users/allen/Projects/AI-Integration-platform/.venv/bin/python
+PY=/Users/allen/Projects/agent-hub/.venv/bin/python
 TMP_WS=$(mktemp -d /tmp/hub-container-accept-XXXXXX)
 git -C "$TMP_WS" init -q && echo "hi" > "$TMP_WS/a.txt"
 

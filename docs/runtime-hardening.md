@@ -52,7 +52,7 @@ and verifies every canonical skill file in the wheel.
 - All 42 source Python modules compile; `pip check` reports no broken requirements.
 - Wheel build succeeds and includes the skill with matching content and dependency metadata.
 - Independent read-only code review found no actionable new issues.
-- Implementation and hardening changes landed in [PR #21](https://github.com/AllenLQJ/AI-Integration-platform/pull/21) (`codex/hub-runtime-hardening`).
+- Implementation and hardening changes landed in [PR #21](https://github.com/AllenLQJ/agent-hub/pull/21) (`codex/hub-runtime-hardening`).
 
 ## Workspace Git Hardening
 
