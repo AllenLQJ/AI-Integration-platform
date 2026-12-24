@@ -373,13 +373,14 @@ test('capacity groups models by provider and renders shared windows only once', 
     {...base, name: 'antigravity_claude', quota: {pool: 'antigravity_claude_gpt', state: 'unknown'}},
   ]}});
   const panel = p.get('lv-capacity');
-  assert.equal(panel.children.length, 1);
-  const group = panel.children[0];
+  assert.equal(panel.children.length, 2);
+  const [heading, group] = panel.children;
+  assert.equal(heading.textContent, '执行器模型调用名并发槽位额度已用距重置');
   assert.match(group.textContent, /neonantigravity1\/5hydrogenantigravity_hydrogen1\/5/);
   assert.match(group.textContent, /Claude\/GPT · 额度未知/);
-  const meters = group.children.find(row => row.className === 'lv-pool').children[1].children;
+  const meters = group.children.find(row => row.className === 'lv-pools').children.slice(0, 2);
   assert.deepEqual(meters.map(row => row.children[1].firstChild.style.width), ['2%', '93%']);
-  assert.match(meters[1].textContent, /每周紧张93%/);
+  assert.match(meters[1].textContent, /Gemini 周紧张93%/);
 });
 
 test('zero usage with no reset stays distinct from an unavailable reading', async t => {
@@ -388,7 +389,9 @@ test('zero usage with no reset stays distinct from an unavailable reading', asyn
   const p = await openView(t, {capacity: {global: {used: 0, limit: 10, queued: 0}, agents: [
     {name: 'antigravity_claude', provider: 'antigravity', modes: [], used: 0, limit: 2, quota},
   ]}});
-  assert.match(p.get('lv-capacity').textContent, /Claude\/GPT 已用5 小时0%暂无重置时间/);
+  const row = p.get('lv-capacity').children[1].children[2].firstChild;
+  assert.equal(row.textContent, 'Claude/GPT 5h0%—');
+  assert.equal(row.children.at(-1).attrs.title, '暂无重置时间');
 });
 
 test('quota countdown handles minutes, days, missing and expired resets', () => {
@@ -405,7 +408,7 @@ test('refresh coalesces pending reads, and capacity uses the global pool, not fi
   ]};
   const p = await openView(t, {capacity: pool});
   assert.equal(p.get('lv-counts').textContent, '运行中0排队0需处理0');
-  const capacity = p.get('lv-capacity-btn'), slots = capacity.children.at(-1);
+  const capacity = p.get('lv-capacity-btn'), slots = capacity.children[1];
   assert.equal(capacity.textContent, '全局槽位 2/10 · 排队 3');
   assert.equal(slots.children.length, 10);
   assert.equal(slots.children.filter(s => s.className === 'used').length, 2);
@@ -476,4 +479,24 @@ test('history return restores this tab’s controller while new launches overrid
     await p.reply();
     await opened;
   }
+});
+
+test('capacity keeps a manual collapse across refresh and colors slots by provider', async t => {
+  const agents = ['antigravity', 'codex', 'muse'].map(name => ({name, used: 1, limit: 2, modes: []}));
+  const capacity = {global: {used: 3, limit: 10}, agents};
+  const p = await openView(t, {capacity});
+  const btn = p.get('lv-capacity-btn'), panel = p.get('lv-capacity');
+  assert.deepEqual(btn.children[1].children.slice(0, 3).map(el => el.attrs['data-provider']),
+    ['antigravity', 'codex', 'muse']);
+  assert.equal(panel.children.length, 4);
+  btn.click();
+  assert.equal(panel.hidden, true);
+  assert.equal(btn.attrs['aria-expanded'], 'false');
+  p.tick();
+  await p.reply({capacity: {...capacity, global: {used: 4, limit: 10}}});
+  assert.equal(panel.hidden, true);
+  assert.equal(btn.textContent, '全局槽位 4/10');
+  btn.click();
+  assert.equal(panel.hidden, false);
+  assert.equal(btn.attrs['aria-expanded'], 'true');
 });

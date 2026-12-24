@@ -220,19 +220,20 @@ function quotaRows(quota) {
   const summary = quotaLabel(quota);
   if (summary.level === 'unknown' && !quota.windows?.length) return [h('div', {class: 'lv-quota-unknown'}, label + ' · ' + summary.text)];
   const windows = quota.windows?.length ? quota.windows : [quota];
-  const cells = windows.map(w => {
+  return windows.map(w => {
     const minutes = w.window_minutes;
-    const period = minutes === 10080 ? '每周' : minutes === 1440 ? '每天'
-      : !minutes ? '额度' : minutes % 60 ? minutes + ' 分钟' : minutes / 60 + ' 小时';
+    const period = minutes === 10080 ? '周' : minutes === 1440 ? '日'
+      : !minutes ? '' : minutes % 60 ? minutes + 'm' : minutes / 60 + 'h';
     const meter = h('div', {class: 'lv-meter', 'aria-hidden': 'true'}, h('i'));
     meter.firstChild.style.width = Math.min(100, Math.max(0, w.used_percent)) + '%';
     const warning = {tight: '紧张', exhausted: '已拦截'}[w.state] || '';
     const reset = resetLabel(w.resets_at);
+    const compact = reset.replace('后重置', '').replace(' 天', 'd').replace(' 小时', 'h').replace(' 分钟', 'm');
     return h('div', {class: 'lv-quota ' + w.state, title: quotaLabel({...quota, ...w}).text},
-      h('span', {}, period), meter, h('b', {}, warning, Math.round(w.used_percent) + '%'),
-      h('time', {}, reset === '—' ? '暂无重置时间' : reset.replaceAll(' ', '').replace('分钟', '分')));
+      h('span', {}, label + ' ' + period), meter,
+      h('b', {}, warning && h('span', {class: 'sr-only'}, warning), Math.round(w.used_percent) + '%'),
+      h('time', {title: reset === '—' ? '暂无重置时间' : reset}, compact));
   });
-  return [h('div', {class: 'lv-pool'}, h('span', {}, label + ' 已用'), h('div', {class: 'lv-windows'}, ...cells))];
 }
 
 function capacityPanel(capacity) {
@@ -244,28 +245,37 @@ function capacityPanel(capacity) {
     if (agent.quota) pools.set(agent.quota.pool || agent.name, agent.quota);
     const modes = agent.modes.map(m => MODES[m] || m).join(' · ') +
       (typeof agent.os_sandbox === 'boolean' ? ` · ${agent.os_sandbox ? '沙箱开' : '无沙箱'}` : '');
-    const solo = key === 'muse' && !agent.model && agent.name === key;
-    rows.push(h('div', {class: 'lv-cap-row', title: modes},
-      solo ? h('h3', {}, 'Muse') : h('b', {}, agent.model || agent.name),
-      h('span', {class: 'lv-faint'}, (agent.model || solo) && agent.name, h('span', {class: 'sr-only'}, modes)),
-      slotBar(agent),
-      h('strong', {class: agent.used ? 'occupied' : null}, agent.used, h('small', {}, '/' + agent.limit),
-        agent.queued ? h('small', {}, ' +' + agent.queued) : null)));
+    rows.push(h('div', {class: 'lv-cap-row', title: [agent.model, agent.name, modes].filter(Boolean).join(' · ')},
+      h('span', {class: 'lv-model'}, agent.model || ''),
+      h('span', {class: 'lv-alias'}, agent.name, h('span', {class: 'sr-only'}, modes)),
+      h('span', {class: 'lv-units'}, slotBar(agent),
+        h('strong', {class: agent.used ? 'occupied' : null}, agent.used, h('small', {}, '/' + agent.limit),
+          agent.queued ? h('small', {title: '排队'}, ' +' + agent.queued) : null))));
   }
-  return Array.from(groups, ([key, {rows, pools}], index) =>
+  if (!groups.size) return [];
+  const heading = h('div', {class: 'lv-cap-heading'}, h('span', {}, '执行器'),
+    h('div', {class: 'lv-cap-row'}, h('span', {}, '模型'), h('span', {}, '调用名'), h('span', {}, '并发槽位')),
+    h('div', {class: 'lv-pools'}, '额度已用', h('span', {}, '距重置')));
+  return [heading, ...Array.from(groups, ([key, {rows, pools}]) =>
     h('div', {class: 'lv-provider', 'data-provider': key},
-      key === 'muse' && rows.length === 1 && rows[0].firstChild.tagName === 'H3' ? null :
-        h('div', {class: 'lv-cap-heading'}, h('h3', {}, Object.hasOwn(AGENTS, key) ? AGENTS[key] : key),
-          index === 0 && h('span', {}, '调用名'), index === 0 && h('span', {}, '并发占用 / 上限')),
-      ...rows, ...Array.from(pools.values()).flatMap(quotaRows)));
+      h('h3', {}, ['antigravity', 'codex', 'muse'].includes(key) && icon(key, 'lv-brand'),
+        Object.hasOwn(AGENTS, key) ? AGENTS[key] : key),
+      h('div', {class: 'lv-models'}, rows),
+      h('div', {class: 'lv-pools'}, Array.from(pools.values()).flatMap(quotaRows))))];
 }
 
-function slotBar({used, limit}) {
-  // One segment per slot for small pools, a bounded proportional meter for larger ones.
+function slotBar({used, limit}, agents = []) {
+  // A segment represents an individual slot only when the pool fits the display.
   const n = Math.max(0, Math.min(limit, 16));
   const busy = limit > 0 ? Math.round(used / limit * n) : 0;
+  const providers = [];
+  if (limit === n) {
+    for (const agent of agents) {
+      for (let i = 0; i < agent.used && providers.length < busy; i++) providers.push(agent.provider || agent.name);
+    }
+  }
   return h('span', {class: 'lv-slots', 'aria-hidden': 'true'},
-    Array.from({length: n}, (_, i) => h('i', {class: i < busy ? 'used' : null})));
+    Array.from({length: n}, (_, i) => h('i', {class: i < busy ? 'used' : null, 'data-provider': providers[i]})));
 }
 
 function detailCard(card, model) {
@@ -514,7 +524,9 @@ export function start({api = createAPI(), win = window} = {}) {
       models.clear();
       for (const agent of capacity.agents) if (agent.model) models.set(agent.name, agent.model);
       const pool = capacity.global;
-      $('lv-capacity-btn').replaceChildren(`全局槽位 ${pool.used}/${pool.limit}${pool.queued ? ' · 排队 ' + pool.queued : ''}`, slotBar(pool));
+      $('lv-capacity-btn').replaceChildren('全局槽位 ', slotBar(pool, capacity.agents),
+        h('b', {}, pool.used, h('small', {}, '/' + pool.limit), pool.queued ? ' · 排队 ' + pool.queued : ''),
+        icon('chevron', 'lv-arrow'));
       $('lv-capacity').replaceChildren(...capacityPanel(capacity));
       poolKey = capacityKey;
     }
