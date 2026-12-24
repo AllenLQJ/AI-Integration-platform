@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {APIError} from '../../src/agent_hub/dashboard_static/api.mjs';
-import {duration, relationLabel, shortId, stepText, counts, isStalled, quotaLabel, resolutionLabel, runningCard, start, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
+import {duration, relationLabel, shortId, stepText, counts, isStalled, resetLabel, quotaLabel, resolutionLabel, runningCard, start, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
 
 test('duration formats elapsed time compactly', () => {
   assert.equal(duration(0), '0:00');
@@ -357,6 +357,44 @@ test('task details are on demand, track completion, and ignore a late reply from
   await flush();
   assert.match(extra.textContent, /任务记录不可用/);
   assert.deepEqual(p.delays(), [15000]);
+});
+
+test('capacity groups models by provider and renders shared windows only once', async t => {
+  const quota = {pool: 'antigravity_gemini', state: 'tight', used_percent: 93, windows: [
+    {window_minutes: 300, used_percent: 2, state: 'normal'},
+    {window_minutes: 10080, used_percent: 93, state: 'tight'},
+  ]};
+  const base = {provider: 'antigravity', modes: [], used: 1, limit: 5, quota};
+  const p = await openView(t, {capacity: {global: {used: 3, limit: 10, queued: 0}, agents: [
+    {...base, name: 'antigravity', model: 'neon'},
+    {...base, name: 'antigravity_hydrogen', model: 'hydrogen'},
+    {...base, name: 'antigravity_claude', quota: {pool: 'antigravity_claude_gpt', state: 'unknown'}},
+  ]}});
+  const panel = p.get('lv-capacity');
+  assert.equal(panel.children.length, 2);
+  const group = panel.children[1];
+  assert.match(group.textContent, /neonantigravity1\/5hydrogenantigravity_hydrogen1\/5/);
+  assert.match(group.textContent, /Claude\/GPT · 额度未知/);
+  const meters = group.children.filter(row => row.className?.startsWith('lv-quota '));
+  assert.deepEqual(meters.map(row => row.children[1].firstChild.style.width), ['2%', '93%']);
+  assert.match(meters[1].textContent, /每周紧张 93%/);
+});
+
+test('zero usage with no reset stays distinct from an unavailable reading', async t => {
+  const quota = {pool: 'antigravity_claude_gpt', state: 'unknown',
+    windows: [{state: 'normal', window_minutes: 300, used_percent: 0, resets_at: null}]};
+  const p = await openView(t, {capacity: {global: {used: 0, limit: 10, queued: 0}, agents: [
+    {name: 'antigravity_claude', provider: 'antigravity', modes: [], used: 0, limit: 2, quota},
+  ]}});
+  assert.match(p.get('lv-capacity').textContent, /Claude\/GPT · 5 小时已用 0%—/);
+});
+
+test('quota countdown handles minutes, days, missing and expired resets', () => {
+  const now = Date.UTC(2026, 11, 24);
+  assert.equal(resetLabel(now + 273 * 60000, now), '4 小时 33 分钟后恢复');
+  assert.equal(resetLabel(now + 136 * 3600000, now), '5 天 16 小时后恢复');
+  assert.equal(resetLabel(now, now), '等待更新');
+  assert.equal(resetLabel(null, now), '—');
 });
 
 test('refresh coalesces pending reads, and capacity uses the global pool, not filtered counts', async t => {

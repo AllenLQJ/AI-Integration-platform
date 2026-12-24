@@ -70,7 +70,7 @@ class LiveEndpointTests(unittest.TestCase):
             def refresh_async(self):
                 calls.append('refresh_async')
 
-            def peek(self, pool):
+            def peek(self, pool, *, include_windows):
                 calls.append(pool)
                 return {'pool': pool, 'state': 'tight', 'used_percent': 90}
 

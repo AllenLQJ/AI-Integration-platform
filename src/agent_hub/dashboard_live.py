@@ -84,6 +84,7 @@ class LiveView:
         if quota is not None:
             quota.refresh_async()  # Background only: a dashboard poll never waits for the quota source.
         agents = []
+        readings = {}
         for name, adapter in adapters:
             item = dict(name=_text(name), used=used.get(name, 0), queued=queued.get(name, 0),
                         limit=service.per_agent_concurrency.get(name, DEFAULT_PER_AGENT_CONCURRENCY),
@@ -102,8 +103,13 @@ class LiveView:
             if isinstance(policy, dict) and isinstance(policy.get('os_sandbox'), bool):
                 item['os_sandbox'] = policy['os_sandbox']
             pool = service._local_adapter_pool(name) if quota is not None else None
+            provider = service._local_adapter_provider(name)
+            if provider:
+                item['provider'] = _text(provider)
             if pool:
-                item['quota'] = quota.peek(pool)
+                if pool not in readings:
+                    readings[pool] = quota.peek(pool, include_windows=True)
+                item['quota'] = readings[pool]
             agents.append(item)
         return {'global': {'limit': service.concurrency, 'used': len(active), 'queued': sum(queued.values())},
                 'agents': agents, 'active_workspaces': [a['workspace'] for a in active if a['workspace']]}

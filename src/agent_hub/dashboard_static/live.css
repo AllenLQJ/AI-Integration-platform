@@ -71,22 +71,46 @@ h1 { margin-right: auto; font-size: 22px; letter-spacing: -.5px; line-height: 1.
 .lv-slots { display: flex; gap: 5px; width: 55%; max-width: 200px; }
 .lv-slots i { flex: 1; height: 16px; border-radius: 3px; background: var(--slot); }
 .lv-slots .used { background: var(--blue); }
-.lv-notice, .lv-capacity, .lv-list, dialog {
+.lv-notice, .lv-provider, .lv-cap-head, .lv-list, dialog {
   background: var(--panel); border: 1px solid var(--edge); border-radius: 10px; overflow: hidden; overflow-wrap: anywhere;
 }
-.lv-capacity, .lv-notice { margin-top: 12px; padding: 10px var(--pad); }
+.lv-notice { margin-top: 12px; padding: 10px var(--pad); }
 .lv-notice { color: var(--amber); }
-.lv-cap-head { display: flex; gap: var(--gap); margin-bottom: 8px; }
+.lv-cap-head, .lv-provider { margin-top: 10px; }
+.lv-cap-head { display: flex; align-items: center; gap: var(--gap); padding: 10px var(--pad); background: var(--selected); }
+.lv-cap-head b { color: var(--blue); font-size: 19px; }
+.lv-capacity .lv-slots { display: flex; width: 100%; max-width: none; gap: 4px; }
+.lv-cap-head .lv-slots { flex: 1; }
+.lv-provider h3 { background: var(--hover); margin: 0; padding: 7px var(--pad); font-size: 15px; }
+.lv-provider h3::before { content: ""; display: inline-block; height: 14px; width: 4px; border-radius: 3px; margin-right: 8px; vertical-align: -1px; background: var(--blue); }
+.lv-provider:nth-child(3) h3::before { background: var(--purple, #ab93ee); }
+.lv-provider:nth-child(4) h3::before { background: var(--green); }
 .lv-cap-row {
-  display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(44px, 1fr) auto minmax(0, 1.6fr);
-  gap: 6px 12px; align-items: center; padding: 8px 0; border-top: 1px solid var(--line);
+  display: grid; grid-template-columns: minmax(240px, 49%) minmax(0, 1fr) auto;
+  gap: 4px 12px; align-items: center; padding: 8px var(--pad); border-top: 1px solid var(--line);
 }
-.lv-quota, .lv-faint, .lv-cap-row .lv-dim { font-size: 13px; }
-.lv-quota { grid-column: 1 / -1; }
-.lv-quota.exhausted { color: var(--red); }
-.lv-meter { height: 6px; border-radius: 3px; background: var(--slot); overflow: hidden; }
-.lv-meter i { display: block; height: 100%; background: var(--blue); }
-.lv-meter.full i { background: var(--amber); }
+.lv-cap-row .lv-slots i { height: 11px; }
+.lv-cap-row strong { font-size: 19px; min-width: 43px; text-align: right; }
+.lv-cap-row small { font-size: 14px; font-weight: 400; color: var(--muted); }
+.lv-cap-row b { font-size: 16px; }
+.lv-faint, .lv-quota, .lv-quota-unknown { font-size: 12px; }
+.lv-quota, .lv-quota-unknown { padding: 5px var(--pad); color: var(--muted); background: var(--bg); }
+.lv-cap-row + .lv-quota, .lv-cap-row + .lv-quota-unknown { border-top: 1px solid var(--line); }
+.lv-quota { display: grid; grid-template-columns: 132px 1fr 74px 146px; gap: 4px 10px; align-items: center; --usage: var(--green); }
+.lv-quota.tight { --usage: var(--amber); }
+.lv-quota.exhausted { --usage: var(--red); }
+.lv-quota b { color: var(--usage); text-align: right; }
+.lv-quota time { color: var(--blue); text-align: right; }
+.lv-meter { height: 5px; border-radius: 3px; background: var(--slot); overflow: hidden; }
+.lv-meter i { display: block; height: 100%; background: var(--usage); }
+@media (max-width: 540px) {
+  .lv-quota { grid-template-columns: 1fr auto; }
+  .lv-quota .lv-meter { grid-area: 2 / 1 / 3 / -1; }
+  .lv-quota time { grid-area: 3 / 1 / 4 / -1; text-align: left; }
+  .lv-provider .lv-cap-row { grid-template-columns: 1fr auto; }
+  .lv-cap-row > div { grid-column: 1 / -1; }
+  .lv-capacity .lv-slots { gap: 2px; }
+}
 
 .lv-heading { margin: 16px 0 8px; min-height: 30px; }
 h2 { font-size: 19px; font-weight: 650; line-height: 1.35; }
@@ -176,7 +200,7 @@ dialog::backdrop { background: rgb(2 6 14 / 62%); }
   .lv-body { padding-left: calc(var(--pad) + 6px); }
   .lv-branch { column-gap: 10px; }
   .lv-cap-row { grid-template-columns: minmax(0, 1fr) minmax(40px, .6fr) auto; }
-  .lv-cap-row .lv-dim { grid-column: 1 / -1; }
+
 }
 @media (max-width: 500px) {
   h1 { font-size: 19px; gap: 7px; }

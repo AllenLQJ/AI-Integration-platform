@@ -204,23 +204,57 @@ function section(title, items, render, more = null, limit = items.length) {
     h('div', {class: 'lv-list'}, items.slice(0, limit).map(render)));
 }
 
+export function resetLabel(at, now = Date.now()) {
+  const mins = Math.ceil((new Date(at || NaN).getTime() - now) / 60000);
+  if (!Number.isFinite(mins)) return '—';
+  if (mins <= 0) return '等待更新';
+  const hours = Math.floor(mins / 60);
+  const parts = hours >= 24 ? [Math.floor(hours / 24) + ' 天', hours % 24 && hours % 24 + ' 小时']
+    : [hours && hours + ' 小时', mins % 60 && mins % 60 + ' 分钟'];
+  return parts.filter(Boolean).join(' ') + '后恢复';
+}
+
+function quotaRows(quota) {
+  const label = {antigravity_gemini: 'Gemini', antigravity_claude_gpt: 'Claude/GPT'}[quota.pool] || '共享额度';
+  const summary = quotaLabel(quota);
+  if (summary.level === 'unknown' && !quota.windows?.length) return [h('div', {class: 'lv-quota-unknown'}, label + ' · ' + summary.text)];
+  const windows = quota.windows?.length ? quota.windows : [quota];
+  return windows.map(w => {
+    const minutes = w.window_minutes;
+    const period = minutes === 10080 ? '每周' : minutes === 1440 ? '每天'
+      : !minutes ? '' : minutes % 60 ? minutes + ' 分钟' : minutes / 60 + ' 小时';
+    const meter = h('div', {class: 'lv-meter', 'aria-hidden': 'true'}, h('i'));
+    meter.firstChild.style.width = Math.min(100, Math.max(0, w.used_percent)) + '%';
+    const warning = {tight: '紧张', exhausted: '已拦截'}[w.state] || '已用';
+    return h('div', {class: 'lv-quota ' + w.state, title: quotaLabel({...quota, ...w}).text},
+      h('span', {}, [label, period].filter(Boolean).join(' · ')), meter,
+      h('b', {}, warning + ' ' + Math.round(w.used_percent) + '%'), h('time', {}, resetLabel(w.resets_at)));
+  });
+}
+
 function capacityPanel(capacity) {
   const head = h('div', {class: 'lv-cap-head'},
     h('span', {}, '全局并行 ', h('b', {}, `${capacity.global.used}/${capacity.global.limit}`)),
-    h('span', {}, '排队 ', h('b', {}, capacity.global.queued)));
-  const rows = capacity.agents.map(agent => {
-    const meter = h('div', {class: `lv-meter${agent.used >= agent.limit ? ' full' : ''}`}, h('i'));
-    const quota = quotaLabel(agent.quota);
-    meter.firstChild.style.width = `${agent.limit ? Math.min(100, (agent.used / agent.limit) * 100) : 0}%`;
-    return h('div', {class: 'lv-cap-row'},
-      h('div', {}, h('b', {}, agent.name), agent.model ? h('div', {class: 'lv-faint mono'}, agent.model) : null),
-      meter,
-      h('span', {class: 'mono'}, `${agent.used}/${agent.limit}${agent.queued ? ` +${agent.queued}` : ''}`),
-      h('span', {class: 'lv-dim'}, agent.modes.map(m => MODES[m] || m).join(' · '),
-        typeof agent.os_sandbox === 'boolean' ? ` · ${agent.os_sandbox ? '沙箱开' : '无沙箱'}` : ''),
-      quota ? h('div', {class: `lv-quota ${quota.level}`}, quota.text) : null);
-  });
-  return [head, ...rows];
+    h('span', {}, '排队 ', h('b', {}, capacity.global.queued)), slotBar(capacity.global));
+  const groups = new Map();
+  for (const agent of capacity.agents) {
+    const key = agent.provider || agent.name;
+    if (!groups.has(key)) groups.set(key, {rows: [], pools: new Map()});
+    const {rows, pools} = groups.get(key);
+    if (agent.quota) pools.set(agent.quota.pool || agent.name, agent.quota);
+    const modes = agent.modes.map(m => MODES[m] || m).join(' · ') +
+      (typeof agent.os_sandbox === 'boolean' ? ` · ${agent.os_sandbox ? '沙箱开' : '无沙箱'}` : '');
+    rows.push(h('div', {class: 'lv-cap-row', title: modes},
+      h('div', {}, h('b', {}, agent.model || agent.name),
+        agent.model && h('div', {class: 'lv-faint'}, agent.name),
+        h('span', {class: 'sr-only'}, modes)),
+      slotBar(agent),
+      h('strong', {}, agent.used, h('small', {}, '/' + agent.limit),
+        agent.queued ? h('small', {}, ' +' + agent.queued) : null)));
+  }
+  return [head, ...Array.from(groups, ([key, {rows, pools}]) =>
+    h('div', {class: 'lv-provider'}, h('h3', {}, Object.hasOwn(AGENTS, key) ? AGENTS[key] : key),
+      ...rows, ...Array.from(pools.values()).flatMap(quotaRows)))];
 }
 
 function slotBar({used, limit}) {

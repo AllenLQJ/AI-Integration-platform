@@ -146,6 +146,7 @@ class PoolReading:
     updated_at_ms: int | float | None
     windows: tuple[WindowReading, ...] = ()
     malformed: bool = False
+    idle_minutes: tuple[int | float, ...] = ()  # Display only: zero usage without a reset time.
 
 
 @dataclass(frozen=True)
@@ -238,12 +239,18 @@ def _parse_antigravity_pools(raw) -> dict[str, PoolReading]:
     if not isinstance(buckets, list):
         return {p: PoolReading(status=status, updated_at_ms=updated_at, malformed=True) for p in ANTIGRAVITY_POOLS}
     grouped: dict[str, list[WindowReading]] = {p: [] for p in ANTIGRAVITY_POOLS}
+    idle = {p: [] for p in ANTIGRAVITY_POOLS}
     bad_pools: set[str] = set()
     for bucket in buckets:
         if not isinstance(bucket, dict):
             return {p: PoolReading(status=status, updated_at_ms=updated_at, malformed=True) for p in ANTIGRAVITY_POOLS}
         pool = _ANTIGRAVITY_GROUPS.get(bucket.get('group'))
         if pool is None:
+            continue
+        minutes = bucket.get('windowMinutes')
+        if (bucket.get('resetsAt') is None and _valid_percent(bucket.get('usedPercent'))
+                and bucket['usedPercent'] == 0 and _valid_nonneg_number(minutes) and minutes > 0):
+            idle[pool].append(minutes)
             continue
         window, bad = _parse_window(bucket)
         if bad or window is None:
@@ -254,6 +261,10 @@ def _parse_antigravity_pools(raw) -> dict[str, PoolReading]:
     for pool in ANTIGRAVITY_POOLS:
         if pool in bad_pools:
             readings[pool] = PoolReading(status=status, updated_at_ms=updated_at, malformed=True)
+        elif idle[pool]:
+            # Keep missing resets invalid for dispatch and account switching.
+            readings[pool] = PoolReading(status, updated_at, windows=tuple(grouped[pool]),
+                                         malformed=True, idle_minutes=tuple(idle[pool]))
         elif grouped[pool]:
             readings[pool] = PoolReading(status=status, updated_at_ms=updated_at, windows=tuple(grouped[pool]))
         else:
@@ -657,7 +668,7 @@ class QuotaManager:
         threading.Thread(target=worker, name='agent-hub-quota-refresh', daemon=True).start()
         return True
 
-    def peek(self, pool: str) -> dict:
+    def peek(self, pool: str, *, include_windows: bool = False) -> dict:
         """Read-only cache lookup; never starts an external process."""
         now = self.clock()
         if pool not in QUOTA_POOLS:
@@ -671,7 +682,23 @@ class QuotaManager:
                 return self._unknown_result(pool, 'stale', self._good_snapshot.checked_at)
             else:
                 return self._unknown_result(pool, 'source_unavailable', now)
-        return self._evaluate_snapshot(snap, pool, now)
+        result = self._evaluate_snapshot(snap, pool, now)
+        reading = snap.pools.get(pool) if include_windows and snap.reason is None else None
+        if reading and (result['state'] != 'unknown' or
+                        (reading.idle_minutes and now - reading.updated_at_ms / 1000 <= STALE_SECONDS)):
+            # The validated snapshot is shared with dispatch. Only project public window fields.
+            result['windows'] = [
+                {'used_percent': w.used_percent, 'window_minutes': w.window_minutes,
+                 'resets_at': _local_iso(w.resets_at_ms / 1000.0),
+                 'state': ('exhausted' if w.used_percent >= self.block_percent else
+                           'tight' if w.used_percent >= self.warn_percent else 'normal')}
+                for w in reading.windows
+                if w.resets_at_ms / 1000.0 > now
+            ]
+            result['windows'].extend({'used_percent': 0, 'window_minutes': minutes,
+                                      'resets_at': None, 'state': 'normal'} for minutes in reading.idle_minutes)
+            result['windows'].sort(key=lambda w: w['window_minutes'])
+        return result
 
     def _active_account(self, snapshot: Snapshot | None) -> AccountReading | None:
         if snapshot is None:

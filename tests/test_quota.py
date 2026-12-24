@@ -254,6 +254,33 @@ class QuotaManagerUnitTest(unittest.TestCase):
         self.assertEqual(res3['state'], 'normal')
         self.assertEqual(res3['used_percent'], 20)
 
+    def test_dashboard_idle_window_does_not_change_dispatch(self):
+        now = 1_700_000_000.0
+        payload = _orca_payload(now, agy_claude_used=0)
+        bucket = payload['result']['rateLimits']['antigravity']['buckets'][1]
+        bucket['resetsAt'] = None
+        pool = 'antigravity_claude_gpt'
+        for age in (0, 1900):
+            qm = QuotaManager(FakeQuotaSource(payload, clock=lambda: now), clock=lambda: now + age)
+            self.addCleanup(qm.close)
+            self.assertEqual(qm.refresh_for_pool(pool)['state'], 'unknown')
+            self.assertNotIn('windows', qm.peek(pool))
+            windows = qm.peek(pool, include_windows=True).get('windows', [])
+            self.assertEqual([(w['used_percent'], w['resets_at']) for w in windows], [] if age else [(0, None)])
+
+    def test_dashboard_windows_are_cached_and_separate_from_dispatch(self):
+        now = 1_700_000_000.0
+        src = FakeQuotaSource(_orca_payload(now, codex_used=2, codex_weekly=100), clock=lambda: now)
+        qm = QuotaManager(src, clock=lambda: now)
+        self.addCleanup(qm.close)
+        self.assertNotIn('windows', qm.peek('codex', include_windows=True))
+        qm.refresh_for_pool('codex')
+        self.assertNotIn('windows', qm.peek('codex'))
+        windows = qm.peek('codex', include_windows=True)['windows']
+        self.assertEqual([(w['window_minutes'], w['used_percent'], w['state']) for w in windows],
+                         [(300, 2, 'normal'), (10080, 100, 'exhausted')])
+        self.assertEqual(src.read_calls, 1)
+
     def test_cache_ttl_fail_short_cache_peek_and_close(self):
         now = [1_700_000_000.0]
         src = FakeQuotaSource(_orca_payload(now[0], codex_used=10), clock=lambda: now[0])
