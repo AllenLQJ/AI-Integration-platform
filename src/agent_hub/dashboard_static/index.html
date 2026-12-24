@@ -3,15 +3,43 @@
 <head>
   <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="referrer" content="no-referrer">
-  <title>Agent Hub · 工作空间</title>
+  <title>Agent Hub · 历史任务链</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/dashboard/style.css">
+  <link rel="stylesheet" href="/dashboard/history.css">
   <script type="module" src="/dashboard/app.mjs"></script>
 </head>
 <body>
+  <section id="history-home" aria-label="历史任务链">
+    <div class="hs-wrap">
+      <header class="hs-bar">
+        <h1><i id="hs-dot" title="正在连接"></i>Agent Hub <span>历史任务链</span></h1>
+        <a class="hs-link" id="hs-live" href="/dashboard/live.html">← 返回实时</a>
+        <select id="hs-days" aria-label="更新时间范围">
+          <option value="1">今天</option><option value="7">近 7 天</option>
+          <option value="14" selected>近 14 天</option><option value="0">全部时间</option>
+        </select>
+        <button id="hs-refresh" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M21 10a9 9 0 1 0-.4 5"/></svg></button>
+      </header>
+      <div class="hs-overview">
+        <div id="hs-stats" role="status">正在读取…</div>
+        <button id="hs-overview" class="hs-link"><svg viewBox="0 0 24 24"><path d="m2 18 7-8 5 4 8-10"/></svg>统计总览 ›</button>
+      </div>
+      <div class="hs-controls">
+        <label><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input id="hs-search" type="search" aria-label="搜索任务链" maxlength="500" placeholder="搜索任务链、编号或关键词" autocomplete="off"></label>
+        <select id="hs-state" aria-label="执行状态"></select>
+        <select id="hs-agent" aria-label="执行器"><option value="">全部执行器</option></select>
+      </div>
+      <div class="hs-heading"><h2 id="hs-heading">最近更新</h2><button id="hs-order">按时间排序 ↓</button></div>
+      <div id="hs-list" aria-live="off"></div>
+      <footer><span>本机只读</span><button id="hs-prev" disabled>上一页</button><span id="hs-page"></span><button id="hs-next" disabled>下一页 ›</button></footer>
+    </div>
+  </section>
   <header class="topbar">
-    <div class="logo"><button class="icon-btn panel-btn" id="side-toggle" aria-label="收起任务链侧栏" aria-controls="sidebar" aria-expanded="true"><svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect class="panel-frame" x="2.5" y="3.5" width="15" height="13" rx="3"/><rect class="panel-fill" x="3.5" y="4.5" width="4" height="11" rx="1.5"/><path class="panel-frame" d="M8 3.5v13"/></svg></button><span class="logo-mark" aria-hidden="true"><svg viewBox="0 0 120 120" focusable="false"><rect class="seal" x="6" y="6" width="108" height="108" rx="26"/><g transform="translate(12 10) scale(0.8)"><path class="seal-stroke" d="M34 24H82M42 39H82M30 54H82M82 24V54M38 68L45 80M60 60C60 80 52 94 32 104M62 80C70 92 78 99 90 104"/><circle class="seal-dot" cx="79" cy="72" r="6"/></g></svg></span>Agent Hub <span class="brand-caption">工作空间</span></div>
-    <div class="top-meta"><button class="icon-btn panel-btn theme-btn" id="theme-toggle" aria-label="外观：跟随系统，点击切换"></button><button class="cmd-btn" id="command-btn" aria-label="打开命令面板"><span>搜索</span><kbd id="command-key">⌘K</kbd></button><a class="plain-btn" href="/dashboard/live.html">实时</a><button class="plain-btn overview-btn" id="overview-btn" aria-controls="overview" aria-pressed="true">总览</button><span id="connection" role="status" data-state="connecting">正在连接</span><span class="read-only">只读看板</span><button class="plain-btn" id="refresh">刷新</button><button class="icon-btn panel-btn" id="detail-toggle" aria-label="收起详情栏" aria-controls="detail" aria-expanded="true"><svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect class="panel-frame" x="2.5" y="3.5" width="15" height="13" rx="3"/><rect class="panel-fill" x="12.5" y="4.5" width="4" height="11" rx="1.5"/><path class="panel-frame" d="M12 3.5v13"/></svg></button></div>
+    <button id="hs-back" class="hs-link">← 任务链</button>
+    <div class="logo"><button class="icon-btn panel-btn" id="side-toggle" aria-label="收起任务链侧栏" aria-controls="sidebar" aria-expanded="true"><svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect class="panel-frame" x="2.5" y="3.5" width="15" height="13" rx="3"/><rect class="panel-fill" x="3.5" y="4.5" width="4" height="11" rx="1.5"/><path class="panel-frame" d="M8 3.5v13"/></svg></button>Agent Hub <span class="brand-caption">工作空间</span></div>
+    <div class="top-meta"><button class="icon-btn panel-btn theme-btn" id="theme-toggle" aria-label="外观：跟随系统，点击切换"></button><button class="cmd-btn" id="command-btn" aria-label="打开命令面板"><span>搜索</span><kbd id="command-key">⌘K</kbd></button><a class="plain-btn overview-btn" href="/dashboard/live.html">实时</a><button class="plain-btn overview-btn" id="overview-btn" aria-controls="overview" aria-pressed="true">总览</button><span id="connection" role="status" data-state="connecting">正在连接</span><span class="read-only">只读看板</span><button class="plain-btn" id="refresh">刷新</button><button class="icon-btn panel-btn" id="detail-toggle" aria-label="收起详情栏" aria-controls="detail" aria-expanded="true"><svg viewBox="0 0 20 20" aria-hidden="true" focusable="false"><rect class="panel-frame" x="2.5" y="3.5" width="15" height="13" rx="3"/><rect class="panel-fill" x="12.5" y="4.5" width="4" height="11" rx="1.5"/><path class="panel-frame" d="M12 3.5v13"/></svg></button></div>
   </header>
   <div class="notice" id="notice" role="alert" hidden></div>
   <div class="overlay" id="overlay" hidden></div>

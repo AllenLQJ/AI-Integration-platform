@@ -46,6 +46,27 @@ class DashboardChainsTests(unittest.TestCase):
         work_items.attach(wid, target['id'], 'development', None, 'dev-%d' % self.counter)
         work_items.attach(wid, review['id'], 'review', target['id'], 'rev-%d' % self.counter)
 
+    def test_history_filters_whole_chains_before_paging_and_counts_submissions_in_window(self):
+        old = self.create('old')
+        self.dates(old, 5)
+        root = self.create('first')
+        self.dates(root, 10)
+        child = self.create('retry', parent_id=root['id'], controller='desk')
+        self.store.finish(child['id'], 'succeeded', {'answer': 'result text'})
+        self.dates(child, 20)
+        failed = self.create('second')
+        self.store.finish(failed['id'], 'failed', {})
+        self.dates(failed, 30)
+        page = self.chains.chains(since=20, order='asc', limit=1)
+        self.assertEqual(page['summary'], dict(chains=2, executions=2, finished=2, succeeded=1, attention=1))
+        self.assertEqual(page['next_offset'], 1)
+        self.assertEqual(page['items'][0]['controller'], 'desk')
+        self.assertEqual(page['items'][0]['task_count'], 2)
+        self.assertEqual(self.chains.chains(since=20, limit=1)['items'][0]['id'], failed['id'])
+        self.assertEqual(self.chains.chains(since=20, q='retry')['summary']['chains'], 1)
+        self.assertEqual(self.chains.chains(since=31)['summary']['chains'], 0)
+        self.service.call.assert_not_called()
+
     def test_member_states_list_recent_executions_oldest_first(self):
         from agent_hub.dashboard_chains import MEMBER_STATES
         root = self.create()
@@ -257,11 +278,16 @@ class DashboardChainsTests(unittest.TestCase):
 
         item = self.chains.chains()['items'][0]
         self.assertEqual(item['latest_task_id'], rework['id'])
+        self.assertEqual(item['rework_count'], 1)
+        self.assertEqual(self.chains.chains(q=wid)['items'][0]['id'], wid)
         self.assertEqual(item['state'], 'succeeded')
         self.assertEqual(item['verification_state'], 'passed')
         self.assertEqual(item['work_status'], 'completed')
         self.assertNotEqual(item['verification_state'], 'rework_required')
         detail = self.chains.detail(dev['id'])
+        roles = {node['id']: node['relation'] for node in detail['nodes']}
+        self.assertEqual(roles[rework['id']], 'rework')
+        self.assertEqual(roles[review_cont['id']], 'review')
         self.assertEqual(detail['chain']['latest_task_id'], rework['id'])
         self.assertEqual(detail['chain']['verification_state'], 'passed')
 

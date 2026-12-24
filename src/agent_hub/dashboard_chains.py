@@ -77,6 +77,7 @@ class DashboardChains:
         with self.store.connection() as db:
             rows = db.execute("""SELECT id,state,created,updated,
                 json_extract(data,'$.agent') AS agent,
+                json_extract(data,'$.controller') AS controller,
                 json_extract(data,'$.parent_id') AS parent_id,
                 CASE WHEN json_extract(data,'$.resume_session') THEN 1
                      WHEN length(json_extract(data,'$.resume_session')) > 0 THEN 1 ELSE 0 END AS resumed,
@@ -90,8 +91,9 @@ class DashboardChains:
             try:
                 member_rows = db.execute(
                     'SELECT work_item_id, task_id, relation, related_task_id FROM work_item_members').fetchall()
-                item_rows = db.execute("SELECT id, title, created, updated, title LIKE ? ESCAPE '\\' AS title_matches "
-                                       'FROM work_items', (pattern,)).fetchall()
+                item_rows = db.execute("SELECT id, title, created, updated, "
+                                       "(title LIKE ? ESCAPE '\\' OR id LIKE ? ESCAPE '\\') AS title_matches "
+                                       'FROM work_items', (pattern, pattern)).fetchall()
             except sqlite3.OperationalError:
                 member_rows, item_rows = [], []
         tasks = {row['id']: dict(row) for row in rows}
@@ -160,6 +162,8 @@ class DashboardChains:
                 reviews.add(task_id)
             elif member.get('relation') == 'rework':
                 reviews.discard(task_id)
+        for ident, task in tasks.items():
+            task['relation'] = 'review' if ident in reviews else task_work.get(ident, {}).get('relation')
         components, membership = [], {}
         for ident in tasks:
             if ident in membership:
@@ -239,23 +243,41 @@ class DashboardChains:
                     updated=component['updated'], root_task_id=root, latest_task_id=latest,
                     work_item_id=component.get('work_item_id'),
                     task_count=len(component['members']),
+                    controller=_text(tasks[latest]['controller'])[:64],
+                    rework_count=sum(tasks[ident]['relation'] == 'rework' for ident in ordered),
                     agents=sorted({_text(tasks[ident]['agent']) for ident in component['members']}),
                     active_count=sum(tasks[ident]['state'] not in TERMINAL for ident in component['members']),
                     member_states=[_text(tasks[ident]['state']) for ident in ordered[-MEMBER_STATES:]],
                     member_states_omitted=max(0, len(ordered) - MEMBER_STATES))
 
-    def chains(self, limit=30, offset=0, q='', state='', agent=''):
+    def chains(self, limit=30, offset=0, q='', state='', agent='', since=None, order='desc'):
         _integer(limit, 'limit', 1, 100)
         _integer(offset, 'offset', 0, 9223372036854775807)
         for name, value, maximum in [('q', q, 500), ('state', state, 64), ('agent', agent, 200)]:
             _string(value, name, maximum)
+        if since is not None:
+            _integer(since, 'since', 0, 9223372036854775807)
+        if order not in ('asc', 'desc'):
+            raise HubError('INVALID_ARGUMENT', 'Unknown chain order')
         tasks, components, _ = self._snapshot(q, state, agent)
         matching = [component for component in components
-                    if any(tasks[ident]['matches'] for ident in component['members'])]
-        matching.sort(key=lambda component: (-component['updated'], component['root']))
+                    if (since is None or component['updated'] >= since)
+                    and any(tasks[ident]['matches'] for ident in component['members'])]
+        direction = 1 if order == 'asc' else -1
+        matching.sort(key=lambda component: (direction * component['updated'], component['root']))
         page = matching[offset:offset + limit]
-        return dict(items=[self._summary(tasks, component) for component in page],
-                    next_offset=offset + limit if offset + limit < len(matching) else None)
+        result = dict(items=[self._summary(tasks, component) for component in page],
+                      next_offset=offset + limit if offset + limit < len(matching) else None)
+        if since is not None:
+            # Keep complete chains navigable. Count executions by submission date as in overview.
+            work = self._latest_work_status(c['latest'] for c in matching)
+            states = [tasks[i]['state'] for c in matching for i in c['members'] if tasks[i]['created'] >= since]
+            result['summary'] = dict(chains=len(matching), executions=len(states),
+                                     finished=sum(s in TERMINAL for s in states), succeeded=states.count('succeeded'),
+                                     attention=sum(work.get(c['latest']) in OVERVIEW_REVIEW
+                                                   or tasks[c['latest']]['state'] in OVERVIEW_ATTENTION
+                                                   for c in matching))
+        return result
 
     def _latest_work_status(self, latest_ids):
         """work_status of each chain's latest execution, batched instead of one read per chain."""
@@ -381,7 +403,7 @@ class DashboardChains:
         omitted = False
         timeline_omitted = False
         for ident, detail in self.dashboard.chain_details(selected):
-            nodes.append(detail['task'])
+            nodes.append(dict(detail['task'], relation=_text(tasks[ident]['relation'])))
             coverages.append(detail.get('capture_coverage') or {})
             for message in detail['messages']:
                 message = dict(message, task_id=ident, agent=detail['task']['agent'])

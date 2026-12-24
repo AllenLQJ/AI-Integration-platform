@@ -1,6 +1,7 @@
 import {createAPI, consumeTicket, isUnchanged} from './api.mjs';
 import {DashboardState, RequestGate, chainIdle, POLL_ACTIVE, POLL_IDLE} from './state.mjs';
 import {renderOverview} from './overview.mjs';
+import {createHistory} from './history.mjs';
 import {agentColors, relativeTime, stateOutcome} from './viz.mjs';
 import {failedRecord, renderChainStats, renderGantt} from './chainviz.mjs';
 import {createPalette} from './command.mjs';
@@ -79,11 +80,59 @@ const graph = createGraph($('graph-viewport'),$('graph-stage'),id=>selectNode(id
 // These are execution states from the Hub contract; executor names remain dynamic.
 const stateFilter = $('state-filter');
 stateFilter.replaceChildren(new Option('全部状态',''));
-for (const value of ['queued','running','waiting_for_user','succeeded','failed','timed_out','cancelled','interrupted','delivery_unknown']) stateFilter.append(new Option(names[value],value));
+$('hs-state').replaceChildren(new Option('全部状态',''));
+for (const value of ['queued','running','waiting_for_user','succeeded','failed','timed_out','cancelled','interrupted','delivery_unknown']) {
+  stateFilter.append(new Option(names[value],value));
+  $('hs-state').append(new Option(names[value],value));
+}
+const historyPage = createHistory({
+  api, fail:failure, overview:()=>showOverview(), refresh:()=> $('refresh').click(),
+  change(q, status, agent) {
+    $('search').value=q; stateFilter.value=status; $('agent-filter').value=agent;
+    filtersChanged();
+  },
+  page(direction) { $(direction > 0 ? 'next' : 'previous').click(); },
+  async inspect(id, target, member) {
+    setView('messages');
+    if ($('graph-panel').classList.contains('collapsed')) $('graph-toggle').click();
+    applyChainView('graph');
+    await selectChain(id, member);
+    if (state.chainId !== id || !state.chain) return;
+    if (member) selectNode(member,true);
+    else $(target === 'graph' ? 'graph-panel' : 'content').scrollIntoView({block:'start'});
+  },
+});
+let homePage = null;
+function enterWorkspace() {
+  if (!historyPage.active()) return;
+  homePage = {offset:state.offset, pages:pageHistory, filters:state.filters};
+  historyPage.leave();
+  document.title = 'Agent Hub · 工作空间';
+  clearTimeout(searchTimer);
+  state.changeFilters({q:'',state:'',agent:''});
+  pageHistory = [];
+  $('search').value = stateFilter.value = $('agent-filter').value = '';
+  loadList();
+}
+$('hs-back').addEventListener('click', () => {
+  if (stopped) return;
+  clearTimeout(searchTimer);
+  document.title = 'Agent Hub · 历史任务链';
+  if (new URLSearchParams(window.location.search).get('view') === 'overview')
+    window.history.replaceState(null,'',window.location.pathname);
+  const {offset,pages,filters} = homePage || {offset:0,pages:[],filters:{q:'',state:'',agent:''}};
+  state.changeFilters(filters);
+  state.offset = offset; pageHistory = pages;
+  $('search').value = filters.q; stateFilter.value = filters.state; $('agent-filter').value = filters.agent;
+  showOverview(true);
+  historyPage.back();
+  loadList(state.offset);
+});
 /** The top bar's status pill: its dot pulses while live and turns red on failure. */
 // Machine-readable state for embedders (e.g. Orca side panes): never parse the UI text.
 const HUB_STATES = {live: 'connected', error: 'error', stopped: 'expired'};
 function connection(text, state) {
+  $('hs-dot').dataset.state = state; $('hs-dot').title = text;
   $('connection').textContent = text; $('connection').dataset.state = state;
   const root = document.documentElement?.dataset;
   if (root) { root.hubView = 'history'; root.hubState = HUB_STATES[state] || 'connecting'; }
@@ -163,11 +212,16 @@ async function loadList(offset = 0, background = false) {
   const token = state.listGate.next(); $('task-list').setAttribute('aria-busy','true');
   if (!background) { $('previous').disabled = true; $('next').disabled = true; }
   try {
-    const data = await api.chains({...state.filters,limit:30,offset},token.signal);
+    const data = await api.chains({...state.filters,...historyPage.params(),limit:30,offset},token.signal);
     if (!state.listGate.current(token)) return;
+    if (offset && !data.items.length && data.summary) {
+      pageHistory = [];
+      return loadList(0);
+    }
     if (offset > state.offset) pageHistory.push(state.offset);
     else if (offset < state.offset) pageHistory.pop();
     state.items = data.items; state.offset = offset; state.nextOffset = data.next_offset;
+    historyPage.render(data,offset);
     renderList(); $('previous').disabled = !pageHistory.length; $('next').disabled = state.nextOffset == null;
     notice(); connection('已连接', 'live');
   } catch (error) {
@@ -452,6 +506,8 @@ async function pollChain(token,id,desiredNode=null) {
 }
 async function selectChain(id,desiredNode=null) {
   if(stopped)return;
+  const fromHistory = historyPage.active();
+  enterWorkspace();
   let token;
   const apply=()=>{
     setOverviewMode(false);
@@ -464,7 +520,7 @@ async function selectChain(id,desiredNode=null) {
     $('detail-content').replaceChildren(node('p','muted','正在读取…'));renderContent();
   };
   // Leaving the overview cross-fades; the browser runs `apply` a frame later, so wait for it.
-  const transition=viewTransition(apply);
+  const transition=fromHistory ? apply() : viewTransition(apply);
   if(transition)await transition.updateCallbackDone.catch(()=>{});
   if(token)await pollChain(token,id,desiredNode);
 }
@@ -491,7 +547,7 @@ function setOverviewMode(on) {
   if (!on) { clearTimeout(overviewTimer); overviewGate.invalidate(); }
 }
 function drawOverview() {
-  if (!overviewData || !overviewMode) return;
+  if (!overviewData || !overviewMode || historyPage.active()) return;
   const host = $('overview'), first = !host.querySelector?.('.overview');
   renderOverview(host, overviewData, {
     agents: configuredAgents,
@@ -521,8 +577,9 @@ async function loadOverview() {
     if (!stopped && overviewMode && overviewGate.current(token)) overviewTimer = later('overview', loadOverview, POLL_OVERVIEW);
   }
 }
-function showOverview() {
+function showOverview(home = false) {
   if (stopped) return;
+  if (!home) enterWorkspace();
   clearTimeout(timer); clearTimeout(chainTimer); state.chainGate.invalidate(); state.detailGate.invalidate();
   state.chainId = null; state.chain = null; state.selected = null; state.detail = null; state.events = []; chainAnchor = null;
   contentKey = ''; contentContext = ''; renderedEvents = new Map(); renderedMessages = new Map();
@@ -530,7 +587,9 @@ function showOverview() {
   $('workspace').textContent = '工作空间'; $('task-title').textContent = '任务与协作，一目了然。';
   $('subtitle').textContent = '近 14 天全局概况 · 选择左侧任务链查看执行关系与完整协作过程。';
   $('status-line').replaceChildren(); $('detail-content').replaceChildren(node('p','muted','选择任务后查看上下文。'));
-  closeDrawers(); setOverviewMode(true); renderList(); drawOverview(); loadOverview();
+  closeDrawers(); setOverviewMode(true); renderList();
+  if (home) { clearTimeout(overviewTimer); overviewGate.invalidate(); resume.delete('overview'); }
+  else { drawOverview(); loadOverview(); }
 }
 function showOverviewAnimated() { if (!stopped) viewTransition(showOverview); }
 $('overview-btn').addEventListener('click', showOverviewAnimated);
@@ -695,15 +754,20 @@ async function loadAgents() {
     if (stopped) return;
     const selected = $('agent-filter').value;
     $('agent-filter').replaceChildren(new Option('全部执行器',''));
-    for (const agent of agents.items) $('agent-filter').append(new Option(agent.id,agent.id));
+    $('hs-agent').replaceChildren(new Option('全部执行器',''));
+    for (const agent of agents.items) {
+      $('agent-filter').append(new Option(agent.id,agent.id));
+      $('hs-agent').append(new Option(agent.id,agent.id));
+    }
     $('agent-filter').value = selected;
+    $('hs-agent').value = historyPage.active() ? selected : homePage?.filters.agent || '';
     $('agent-count').textContent = `${agents.items.length} 个已配置执行器`;
     if (document.documentElement?.dataset) document.documentElement.dataset.hubAgents = String(agents.items.length);
     configuredAgents = agents.items.map(agent => agent.id);
   } catch (error) { failure(error); notice(error.message); $('agent-count').textContent = '执行器列表不可用 · 可刷新重试'; }
   finally { agentsPending = false; }
 }
-$('refresh').addEventListener('click',()=>{ if (stopped) { notice('会话已失效，请通过本机 Hub 命令重新打开看板。'); return; } loadAgents(); loadList(state.offset); if (state.chainId) selectChain(state.chainId,state.selected); else loadOverview(); });
+$('refresh').addEventListener('click',()=>{ if (stopped) { notice('会话已失效，请通过本机 Hub 命令重新打开看板。'); return; } loadAgents(); loadList(state.offset); if (state.chainId) selectChain(state.chainId,state.selected); else if (!historyPage.active()) loadOverview(); });
 function applyBulk(open) {
   if (!state.chainId) return;
   expansion.setAll(state.chainId, open);
@@ -717,8 +781,8 @@ async function start() {
   try {
     await consumeTicket(api);
     await loadAgents();
-    await loadList();
-    loadOverview();
+    if (new URLSearchParams(window.location.search).get('view') === 'overview') showOverview();
+    else await loadList();
   } catch (error) { failure(error); notice(error.message); $('task-list').setAttribute('aria-busy','false'); $('agent-count').textContent = '执行器列表不可用'; }
 }
 start();

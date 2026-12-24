@@ -430,6 +430,7 @@ class DashboardHTTPTests(unittest.TestCase):
 
     def test_static_mime_security_headers_and_traversal(self):
         for path, mime in [('/dashboard/', 'text/html'), ('/dashboard/app.mjs', 'text/javascript'),
+                           ('/dashboard/history.mjs', 'text/javascript'), ('/dashboard/history.css', 'text/css'),
                            ('/dashboard/graph.mjs', 'text/javascript'), ('/dashboard/timeline.mjs', 'text/javascript'),
                            ('/dashboard/status_labels.mjs', 'text/javascript'),
                            ('/dashboard/style.css', 'text/css')]:
@@ -553,7 +554,11 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(detail['chain']['root_task_id'], task['id'])
         self.assertEqual(detail['edges'][0]['kind'], 'continuation')
         self.assertEqual(self.request('/dashboard/api/v1/chains/missing', headers=headers)[0], 404)
-        for suffix in ['?limit=0', '?state=' + 'x' * 65, '?q=x&q=y', '?after_seq=0']:
+        status, _, body = self.request('/dashboard/api/v1/chains?since=0&order=asc', headers=headers)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['summary']['executions'], 2)
+        self.assertEqual(self.request('/dashboard/api/v1/tasks?since=0', headers=headers)[0], 400)
+        for suffix in ['?limit=0', '?state=' + 'x' * 65, '?q=x&q=y', '?after_seq=0', '?since=-1', '?order=bad']:
             self.assertEqual(self.request('/dashboard/api/v1/chains' + suffix, headers=headers)[0], 400)
         self.assertEqual(self.request('/dashboard/api/v1/chains/' + task['id'] + '?q=x', headers=headers)[0], 400)
         self.assertEqual(self.request('/dashboard/api/v1/chains/' + task['id'] + '/events', headers=headers)[0], 404)

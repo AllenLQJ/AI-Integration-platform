@@ -26,6 +26,7 @@ from .models import HubError
 
 STATIC_ROOT = Path(__file__).with_name('dashboard_static')
 ASSETS = {'index.html': 'text/html', 'app.mjs': 'text/javascript',
+          'history.mjs': 'text/javascript', 'history.css': 'text/css',
           'graph.mjs': 'text/javascript', 'timeline.mjs': 'text/javascript', 'overview.mjs': 'text/javascript', 'viz.mjs': 'text/javascript', 'chainviz.mjs': 'text/javascript', 'motion.mjs': 'text/javascript', 'command.mjs': 'text/javascript', 'theme.mjs': 'text/javascript',
           'status_labels.mjs': 'text/javascript',
           'api.mjs': 'text/javascript', 'state.mjs': 'text/javascript', 'style.css': 'text/css',
@@ -448,14 +449,23 @@ class DashboardHTTP:
             dashboard = Dashboard(self.service)
             chains = DashboardChains(dashboard, snapshots=self.snapshots)
             if path in {'/dashboard/api/v1/tasks', '/dashboard/api/v1/chains'}:
-                args = self.query(query, {'limit', 'offset', 'q', 'state', 'agent'})
+                is_chain = path.endswith('/chains')
+                args = self.query(query, {'limit', 'offset', 'q', 'state', 'agent'} |
+                                  ({'since', 'order'} if is_chain else set()))
                 limit = self.integer(args.get('limit', '30'), 1, 100)
                 offset = self.integer(args.get('offset', '0'), 0, 9223372036854775807)
                 if any(len(args.get(key, '')) > bound for key, bound in [('q', 500), ('state', 100), ('agent', 200)]):
                     raise ValueError()
-                listing = chains.chains if path.endswith('/chains') else dashboard.tasks
+                listing = chains.chains if is_chain else dashboard.tasks
+                options = {}
+                if 'since' in args:
+                    options['since'] = self.integer(args['since'], 0, 9223372036854775807)
+                if 'order' in args:
+                    if args['order'] not in ('asc', 'desc'):
+                        raise ValueError()
+                    options['order'] = args['order']
                 result = listing(limit=limit, offset=offset, q=args.get('q', ''),
-                                         state=args.get('state', ''), agent=args.get('agent', ''))
+                                 state=args.get('state', ''), agent=args.get('agent', ''), **options)
             elif path == '/dashboard/api/v1/agents':
                 self.query(query, set())
                 result = dashboard.agents()
