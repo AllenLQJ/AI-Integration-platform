@@ -12,6 +12,14 @@ agent-hub dashboard --print-url           # 只输出一次性登录地址（60 
 agent-hub dashboard --orca                # 在当前 Orca 工作区的浏览器面板打开或复用本主控的实时看板
 ```
 
+### macOS 本机常驻（可选）
+
+使用已安装 Agent Hub 的虚拟环境，先确认运行、排队和验收都为空。执行 `agent-hub stop --drain`，再用同一环境的 `python -I -m agent_hub.launch_agent` 安装。每个数据目录有独立的用户级 LaunchAgent，仅在安装的机器生效。配置存在 `~/Library/LaunchAgents/<安装时输出的标签>.plist`。服务沿用原有的端口、会话和日志设置。切换代码分支或移动虚拟环境前先核对服务使用的路径。
+
+登录时自动启动，进程被强制结束或以非零状态退出后由 launchd 恢复。正常停止会保持停止，直到下次登录或客户端请求启动。`agent-hub status` 也会按需启动。仅检查进程可用 `launchctl print gui/$(id -u)/<标签>`。更新用 `agent-hub restart`，它等待任务和验收结束。恢复服务不保证被中断的任务自动续跑，需核对任务结果。
+
+撤销托管时先安全停止，再用 `launchctl bootout gui/$(id -u)/<标签>` 注销对应作业，将该 plist 移出 LaunchAgents 目录。下次访问会恢复按需启动。
+
 ### 在 Orca 中自动打开
 
 在 Orca 会话中（Orca 会导出 `ORCA_CLI_COMMAND`），MCP 会话**第一次成功派发任务**时，Hub 会在该工作区右侧分屏打开本主控的实时看板（不抢焦点）。已有看板标签会被复用：同一主控且已连接时不做任何操作；其他实时页、旧任务链页（含旧随机端口）会被切换为本主控实时页；没有看板时才新建，不会重复开窗。`agent-hub dashboard --orca` 可随时手动执行同一操作。关闭方式：`config.json` 中 `{"orca": {"auto_board": false}}`，或环境变量 `AGENT_HUB_ORCA_BOARD=0`。通过 `--ssh-host` 连接远端 Hub 的 MCP 会话不会自动开窗（远端回环地址在本机浏览器不可达）。
