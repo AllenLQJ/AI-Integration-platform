@@ -30,6 +30,10 @@ _PRIORITY = re.compile(r'\bP([01])\b')
 # A controller closes an attention item it handled without a follow-up task (accepted a
 # finding, merged after checking a block) with record_activity(kind=system, operation_id=this).
 RESOLVED_OPERATION = 'attention.resolved'
+# Deployment of c9e3eda on MBP, 2026-12-24 23:02:51 Asia/Shanghai.
+EXPLICIT_REVIEW_SINCE = 1798124571
+_RECHECK = re.compile(r'复审|复核|复查|重新审核|\bre-review\b', re.I)
+_REJECTED = {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}
 SUMMARY_SCAN_LINES = 8
 _SUMMARY_HEADING = re.compile(r'(?:改动摘要|变更摘要|修改摘要|摘要|总结|结论|结果|summary|changes|result)\s*(?:[:：]\s*(.*)|$)',
                               re.IGNORECASE)
@@ -335,6 +339,58 @@ class LiveView:
                         found[task_id] = _clip(note, 200) or '已处理'
         return found
 
+    def _legacy_rereviews(self, classified, passed, notes):
+        """Infer only unambiguous old review pairs. Never write task links or verdicts."""
+        items = {t['work_item_id'] for t, reason in classified
+                 if reason == '审核未通过' and t.get('work_item_id') and t['updated'] < EXPLICIT_REVIEW_SINCE
+                 and not t.get('work_related_task_id') and not t.get('parent_id') and t['id'] not in notes}
+        if not items:
+            return {}
+        # A narrow time filter must not make two unresolved failures look like one.
+        with self.store.connection() as db:
+            rows = db.execute(
+                "SELECT * FROM tasks WHERE state='succeeded' AND updated < ? "
+                "AND json_extract(data,'$.work_relation')='review' "
+                "AND json_extract(data,'$.work_item_id') IN (%s) ORDER BY updated LIMIT ?"
+                % ','.join('?' * len(items)), (EXPLICIT_REVIEW_SINCE, *items, MAX_ROWS + 1)).fetchall()
+        if len(rows) > MAX_ROWS:
+            return {}
+        reviews = [self.store.decode(row) for row in rows]
+        handled = self._resolutions(t['id'] for t in reviews)
+        pending, matches = {}, {}
+        for task in reviews:
+            if task.get('merge_blocked') or (task.get('ref_integrity') or {}).get('merge_blocked'):
+                continue
+            key = (task['work_item_id'], task.get('controller'), task.get('agent'))
+            if not all(key):
+                continue
+            verdict = self._outcome(task).get('verdict')
+            if verdict in _REJECTED and task['id'] not in handled:
+                pending.setdefault(key, []).append(task)
+                continue
+            if verdict != 'PASS' or task.get('parent_id') or task.get('work_related_task_id'):
+                continue
+            title = _text(task.get('prompt', '')).strip().partition('\n')[0][:160]
+            if not _RECHECK.search(title) or re.search(r'(?:不是|不需|不用|无需|非|禁止)\s*(?:复审|复核|复查|重新审核)', title):
+                continue
+            # A quoted PASS in a discussion of a failed review is not a verdict.
+            try:
+                answer = self.store.read_result(task).get('answer')
+            except (OSError, ValueError, AttributeError):
+                continue
+            if not isinstance(answer, str) or not re.match(r'^(?:结论[：:]\s*)?PASS\b', _plain(answer.strip().split('\n', 1)[0])):
+                continue
+            candidates = pending.get(key, [])
+            if len(candidates) != 1:
+                continue
+            original = candidates[0]
+            if (original['updated'] >= task['created'] or original.get('work_related_task_id')
+                    or original.get('parent_id') or (key[0], original['id']) in passed):
+                continue
+            matches[original['id']] = task['id']
+            candidates.clear()
+        return matches
+
     # ---- snapshot -----------------------------------------------------------
     def snapshot(self, controller=None, hours=2):
         now = time.time()
@@ -376,7 +432,7 @@ class LiveView:
                 card = self._card(task, True, now)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
-        # Only a passing review explicitly targeting the failed review can clear it.
+        # Explicit links take precedence over historical inference.
         passed = {}
         classified = []
         for task in finished_tasks:
@@ -389,7 +445,7 @@ class LiveView:
                 reason = '合并被阻断'
             elif task.get('work_relation') == 'review':
                 verdict = self._outcome(task).get('verdict')
-                if verdict in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
+                if verdict in _REJECTED:
                     reason = '审核未通过'
                 elif (state == 'succeeded' and verdict == 'PASS' and task.get('work_item_id')
                       and task.get('work_related_task_id')):
@@ -398,6 +454,7 @@ class LiveView:
                         passed[target] = task
             classified.append((task, reason))
         notes = self._resolutions(task['id'] for task, reason in classified if reason)
+        legacy = self._legacy_rereviews(classified, passed, notes)
         for task, reason in classified:
             resolution = None
             if reason and task['id'] in notes:
@@ -407,6 +464,8 @@ class LiveView:
                 review = passed.get((task.get('work_item_id'), task['id']))
                 if review and review['created'] > task['updated']:
                     resolution = {'by': 'rereview', 'task_id': review['id']}
+                elif task['id'] in legacy:
+                    resolution = {'by': 'rereview', 'task_id': legacy[task['id']], 'inferred': True}
             elif reason:
                 followup = self._followup(task, followups)
                 if followup:

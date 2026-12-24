@@ -41,6 +41,7 @@ test('resolution labels distinguish controller notes from follow-up tasks', () =
   assert.deepEqual(resolutionLabel({by: 'controller'}), {text: '已处理', hint: '总控已登记处理结论'});
   assert.deepEqual(resolutionLabel({by: 'followup', task_id: '3ba76d718e674dae'}), {text: '已跟进', hint: '后续任务 3ba76d71'});
   assert.equal(resolutionLabel({by: 'rereview', task_id: 'abc'}).text, '复审通过');
+  assert.match(resolutionLabel({by: 'rereview', task_id: 'abc', inferred: true}).hint, /历史自动补判.*abc/);
   assert.equal(resolutionLabel(null), null);
   assert.equal(resolutionLabel({by: 'other'}), null);
 });
@@ -456,4 +457,23 @@ test('reduced motion closes immediately and keeps capacity controls usable', asy
   assert.equal(dialog.open, true);
   dialog.dispatchEvent(new Event('cancel'));
   assert.equal(dialog.open, false);
+});
+
+test('history return restores this tab’s controller while new launches override it', async t => {
+  const store = new Map();
+  const sessionStorage = {getItem: k => store.get(k), setItem: (k, v) => store.set(k, v)};
+  for (const [search, hash, expected] of [
+    ['?controller=mbp-03', '', 'mbp-03'], ['', '', 'mbp-03'],
+    ['?controller=mbp-05', '', 'mbp-05'], ['', '#ticket=fixture', ''], ['', '', ''],
+  ]) {
+    const p = livePage(t);
+    Object.assign(p.win.location, {search, hash});
+    p.win.sessionStorage = sessionStorage;
+    p.api.session = async () => {};
+    const opened = p.begin();
+    await flush();
+    assert.equal(p.calls[0].filters.controller, expected);
+    await p.reply();
+    await opened;
+  }
 });

@@ -25,7 +25,11 @@ class OrcaBoardError(Exception):
 
 def default_controller(cwd=None):
     """Controller label: AGENT_HUB_CONTROLLER, else the working-directory name (e.g. Orca worktree mini-03)."""
-    raw = os.environ.get('AGENT_HUB_CONTROLLER') or Path(cwd or Path.cwd()).name
+    path = Path(cwd or Path.cwd())
+    # Keep the worktree label when launching from a nested project directory.
+    workspace = next((d for d in (path, *path.parents)
+                      if d.parent.name == 'Orca' and d.parent.parent.name == 'workspaces'), path)
+    raw = os.environ.get('AGENT_HUB_CONTROLLER') or workspace.name
     label = re.sub(r'[^A-Za-z0-9._-]', '-', raw).strip('-.')[:64]
     return label or None
 

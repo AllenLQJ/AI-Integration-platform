@@ -23,7 +23,7 @@ mkdir -p "$HOME/.local/bin"
 ln -s "$HOME/Projects/agent-hub/scripts/orca-agent-hub" "$HOME/.local/bin/agent-hub"
 ```
 
-在 Orca 工作区终端运行 `agent-hub`，等待实时看板连接后切到该标签。重复运行复用已连接页面。默认按 `AGENT_HUB_CONTROLLER` 或当前目录名筛选，`agent-hub --controller ""` 查看全部。工作区位于 `~/orca/workspaces/Orca/mini-NN` 时，可用 `agent-hub mini-02` 指定本机工作区。这个入口只操作运行命令的机器。其他子命令如 `agent-hub status` 和 `agent-hub mcp` 直接转给原生 CLI。
+在 Orca 工作区终端运行 `agent-hub`，等待实时看板连接后切到该标签。重复运行复用已连接页面。默认按 `AGENT_HUB_CONTROLLER` 或 Orca 工作区名筛选（含子目录，其他路径取当前目录名）。从历史页返回时沿用该标签页的主控选择。重新从工作区启动时以启动参数为准。`agent-hub --controller ""` 查看全部。工作区位于 `~/orca/workspaces/Orca/mini-NN` 时，可用 `agent-hub mini-02` 指定本机工作区。这个入口只操作运行命令的机器。其他子命令如 `agent-hub status` 和 `agent-hub mcp` 直接转给原生 CLI。
 
 若激活虚拟环境后同名命令被覆盖，用 `~/.local/bin/agent-hub` 或原生 `agent-hub dashboard --orca`。看板显示旧版本时用 `agent-hub status` 核对源码和服务摘要，确认任务空闲后再执行 `agent-hub restart`。
 
@@ -43,7 +43,7 @@ ln -s "$HOME/Projects/agent-hub/scripts/orca-agent-hub" "$HOME/.local/bin/agent-
 
 ### 实时视图（默认）
 
-`/dashboard/live.html` 面向「左边主控聊天、右边看板」的固定用法：一页显示该主控派发的全部任务，不按工作项分页。顺序为：需处理（失败、超时、中断、审核未通过、合并被阻断、需人工介入）、运行中（当前步骤、最近 6 步、最新发言、分支与改动统计、无事件超过 5 分钟提示）、排队中（附排队原因）、最近完成。顶栏「槽位 已用/上限」展开配置与容量：全局并行上限与占用、每个执行器的并行上限/占用/排队、模型、模式与是否开沙箱；启用额度检查时（见 [quota.md](quota.md)）还显示所用订阅的已用百分比、重置时间与读数时间。复审时在同一工作项内用 `relation=review` 和 `related_task_id=原未通过审核的任务 ID` 派发。原审核结束后创建的复审执行成功且明确返回 PASS，才自动解除对应提醒。返工、同链其他审核和历史页的「复核」标签均不触发自动解除。看板只读缓存并在后台刷新，不等待额度查询。页面每 3 秒刷新，标签页隐藏时暂停。
+`/dashboard/live.html` 面向「左边主控聊天、右边看板」的固定用法：一页显示该主控派发的全部任务，不按工作项分页。顺序为：需处理（失败、超时、中断、审核未通过、合并被阻断、需人工介入）、运行中（当前步骤、最近 6 步、最新发言、分支与改动统计、无事件超过 5 分钟提示）、排队中（附排队原因）、最近完成。顶栏「槽位 已用/上限」展开配置与容量：全局并行上限与占用、每个执行器的并行上限/占用/排队、模型、模式与是否开沙箱；启用额度检查时（见 [quota.md](quota.md)）还显示所用订阅的已用百分比、重置时间与读数时间。复审时在同一工作项内用 `relation=review` 和 `related_task_id=原未通过审核的任务 ID` 派发。新任务只有在原审核结束后创建的关联复审执行成功且明确返回 PASS 时，才自动解除对应提醒。对北京时间 2026-12-24 23:02:51 前已结束、未关联的旧审核，同一工作项、主控和执行器仅有一次未处理失败，且后续审核标题明确为复审并通过时，看板显示「复审通过」，详情注明「历史自动补判」。补判不改写原任务。返工、同链其他审核和历史页的「复核」标签均不触发自动解除。看板只读缓存并在后台刷新，不等待额度查询。页面每 3 秒刷新，标签页隐藏时暂停。
 
 主控标签：MCP `submit_task` 未传 `controller` 时自动使用环境变量 `AGENT_HUB_CONTROLLER`，否则取 MCP 会话的工作目录名；经 CLI 或 `agent-hub deliver` 派发时取租约的 `controller_id`；续接与换执行器继承父任务标签。标签只用于展示筛选，不参与请求幂等。更早派发的任务没有标签，需切到「全部主控」查看。
 

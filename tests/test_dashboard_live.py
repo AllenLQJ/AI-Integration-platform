@@ -4,6 +4,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from agent_hub.daemon import make_server
@@ -186,6 +187,40 @@ class LiveEndpointTests(unittest.TestCase):
     def _make_task(self, request_id, controller='mini-03', **initial):
         spec = dict(agent='fake', prompt=request_id, cwd=str(self.root), mode='read_only', timeout_seconds=10)
         return self.service.store.create(request_id, spec, initial=dict(controller=controller, **initial))
+
+    def test_legacy_rereview_is_read_only_and_cutoff_is_fixed(self):
+        first = self._make_task('初审', work_item_id='legacy', work_relation='review')
+        self.service.store.finish(first['id'], 'succeeded', {'answer': 'FAIL'})
+        retry = self._make_task('请 Neon 复审精简版同工作项的修复', work_item_id='legacy', work_relation='review')
+        self.service.store.finish(retry['id'], 'succeeded', {'answer': 'PASS'})
+        with patch('agent_hub.dashboard_live.EXPLICIT_REVIEW_SINCE', time.time() + 60):
+            _, data = self.live('?controller=mini-03')
+            self.assertEqual(data['attention'], [])
+            card = next(c for c in data['recent'] if c['id'] == first['id'])
+            self.assertEqual(card['verdict'], 'FAIL')
+            self.assertEqual(card['resolution'], {'by': 'rereview', 'task_id': retry['id'], 'inferred': True})
+        with patch('agent_hub.dashboard_live.EXPLICIT_REVIEW_SINCE', retry['created']):
+            _, data = self.live()
+            self.assertEqual([c['id'] for c in data['attention']], [first['id']])
+        self.assertIsNone(self.service.store.get(retry['id']).get('work_related_task_id'))
+
+    @patch('agent_hub.dashboard_live.EXPLICIT_REVIEW_SINCE', float('inf'))
+    def test_legacy_matching_preserves_ambiguous_parallel_and_unrelated_alerts(self):
+        def make(name, item, controller='mini-03', **kwargs):
+            return self._make_task(name, controller, work_relation='review', work_item_id=item, **kwargs)['id']
+
+        finish = self.service.store.finish
+        failures = {make('first', 'a'), make('second', 'a'), make('third', 'b')}
+        parallel = make('复审 parallel', 'b')
+        for uid in failures:
+            finish(uid, 'succeeded', {'answer': 'FAIL'})
+        for uid in [parallel, make('复审 ambiguous', 'a'), make('复审 other', 'c'),
+                    make('复审 controller', 'b', 'mini-04'), make('independent', 'b'), make('不是复审', 'b'),
+                    make('复审 linked', 'b', work_related_task_id='another')]:
+            finish(uid, 'succeeded', {'answer': 'PASS'})
+        finish(make('复审 quoted', 'b'), 'succeeded', {'answer': '之前 PASS，本次 FAIL'})
+        _, data = self.live()
+        self.assertEqual({c['id'] for c in data['attention']}, failures)
 
     def test_submit_linked_review_through_service_and_live_api(self):
         first = self.submit('initial-review', 'FAIL', 'mini-03', relation='review')

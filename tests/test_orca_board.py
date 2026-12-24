@@ -70,6 +70,11 @@ class FakeClient:
 
 
 class OrcaBoardTests(unittest.TestCase):
+    def test_nested_workspace_label(self):
+        with patch.dict(os.environ, {'AGENT_HUB_CONTROLLER': ''}):
+            self.assertEqual(orca_board.default_controller('/tmp/workspaces/Orca/mbp-03/work/app'), 'mbp-03')
+            self.assertEqual(orca_board.default_controller('/tmp/project/app'), 'app')
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

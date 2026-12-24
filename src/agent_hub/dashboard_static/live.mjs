@@ -32,7 +32,7 @@ export function isStalled(card, now) {
 export function resolutionLabel(resolution) {
   if (!resolution || typeof resolution !== 'object') return null;
   if (resolution.by === 'controller') return {text: '已处理', hint: resolution.note || '总控已登记处理结论'};
-  if (resolution.by === 'rereview') return {text: '复审通过', hint: `复审任务 ${shortId(resolution.task_id)}`};
+  if (resolution.by === 'rereview') return {text: '复审通过', hint: `${resolution.inferred ? '历史自动补判 · ' : ''}复审任务 ${shortId(resolution.task_id)}`};
   if (resolution.by === 'followup') return {text: '已跟进', hint: `后续任务 ${shortId(resolution.task_id)}`};
   return null;
 }
@@ -307,6 +307,20 @@ export function start({api = createAPI(), win = window} = {}) {
   const doc = win.document, $ = id => doc.getElementById(id);
   const params = new URLSearchParams(win.location.search);
   const state = {controller: params.get('controller') || '', hours: params.get('hours') || '2'};
+  // A fresh launcher ticket always wins, including explicit all-controller launches.
+  // History and graph links return without query parameters. Keep tabs independent.
+  const storageKey = 'agentHub.live.controller';
+  function rememberController() {
+    try { win.sessionStorage?.setItem(storageKey, state.controller); } catch { /* storage disabled */ }
+  }
+  if (params.has('controller') || win.location.hash?.startsWith('#ticket=')) {
+    rememberController();
+  } else {
+    try {
+      const saved = win.sessionStorage?.getItem(storageKey);
+      if (saved && /^[A-Za-z0-9._-]{1,64}$/.test(saved)) state.controller = saved;
+    } catch { /* storage disabled */ }
+  }
   let timer, pending, ready = false, expired = false, lastUpdate = -Infinity;
   if (!['1', '2', '6', '24'].includes(state.hours)) state.hours = '2';
   $('lv-hours').value = state.hours;
@@ -586,6 +600,7 @@ export function start({api = createAPI(), win = window} = {}) {
       if (expired) return;
       pause();
       state[key] = event.target.value;
+      if (key === 'controller') rememberController();
       ui.open = undefined; ui.steps = null; ui.all = false;
       countsKey = listKey = null;
       // Hide previous controller data immediately without collapsing the layout.
@@ -611,6 +626,7 @@ export function start({api = createAPI(), win = window} = {}) {
   win.addEventListener('focus', wake);
   doc.addEventListener('pointerenter', wake);
   return consumeTicket(api, win.location, win.history).catch(() => {}).then(() => {
+    if (state.controller && !params.has('controller')) syncURL();
     ready = true;
     return tick();
   });
