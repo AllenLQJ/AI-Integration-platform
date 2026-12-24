@@ -1,5 +1,6 @@
 // Live view for a side pane next to the controller chat: one page, no per-chain navigation.
 import {createAPI, consumeTicket, APIError} from './api.mjs';
+import {prefersReducedMotion} from './motion.mjs';
 import {stateLabel, verificationLabel} from './status_labels.mjs';
 
 export const POLL_MS = 3000, POLL_IDLE_MS = 15000, POLL_ERROR_MS = 5000, STALL_SECONDS = 300;
@@ -274,6 +275,17 @@ export function start({api = createAPI(), win = window} = {}) {
   $('lv-hours').value = state.hours;
   const models = new Map();
 
+  const motion = () => !prefersReducedMotion(win.matchMedia?.bind(win));
+  function reveal(node) {
+    if (motion()) node?.animate?.([{opacity: .45, transform: 'translateY(4px)'}, {opacity: 1, transform: 'none'}],
+      {duration: 170, easing: 'ease-out'});
+  }
+  function resize(node, from, to) {
+    if (!node?.animate || !motion() || from === to) return;
+    return node.animate([{height: from + 'px', overflow: 'clip'}, {height: to + 'px', overflow: 'clip'}],
+      {duration: 200, easing: 'cubic-bezier(.22,.75,.25,1)'});
+  }
+
   function syncURL() {
     const next = new URLSearchParams();
     if (state.controller) next.set('controller', state.controller);
@@ -286,8 +298,8 @@ export function start({api = createAPI(), win = window} = {}) {
   let selected, origin, detailRequest;
   const ui = {
     open: undefined, steps: null, all: false,
-    expand(id) { ui.open = id; ui.steps = null; drawList(); },
-    more(id) { ui.steps = id; drawList(); },
+    expand(id) { ui.open = id; ui.steps = null; drawList(true); },
+    more(id) { ui.steps = id; drawList(true); },
     show(card) {
       origin = doc.activeElement?.id;
       $('lv-task-id').textContent = card.id;
@@ -311,15 +323,30 @@ export function start({api = createAPI(), win = window} = {}) {
     extra.textContent = '正在读取任务记录…';
     try {
       const detail = await api.detail(card.id, request.signal);
-      if (!request.signal.aborted) extra.replaceChildren(...report(detail));
+      if (!request.signal.aborted) {
+        extra.replaceChildren(...report(detail));
+        reveal(extra);
+      }
     } catch (error) {
       if (!request.signal.aborted) extra.textContent = error.message || '无法读取任务记录';
     }
   }
-  $('lv-close').addEventListener('click', () => dialog.close());
-  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  let closing;
+  function closeDetail() {
+    if (closing) return;
+    if (!motion() || !dialog.animate) return dialog.close();
+    detailRequest?.abort();
+    dialog.classList.add('closing');
+    closing = dialog.animate([{opacity: 1}, {opacity: 0, transform: 'translateY(6px) scale(.99)'}], 130);
+    closing.onfinish = () => dialog.close();
+  }
+  $('lv-close').addEventListener('click', closeDetail);
+  dialog.addEventListener('cancel', event => { event.preventDefault(); closeDetail(); });
+  dialog.addEventListener('click', event => { if (event.target === dialog) closeDetail(); });
   dialog.addEventListener('close', () => {
     if (dialog.open) return;
+    closing = null;
+    dialog.classList?.remove('closing');
     detailRequest?.abort();
     selected = null;
     $('lv-task-id').textContent = '';
@@ -358,7 +385,9 @@ export function start({api = createAPI(), win = window} = {}) {
   }
   hubState('connecting');
 
-  function drawList() {
+  // Preserve unchanged sections and their focus/selection across live updates.
+  const cache = new Map();
+  function drawList(interactive = false) {
     const {attention, running, queued, recent} = snapshot;
     const now = Date.now() / 1000;
     // undefined follows the first task. null records a deliberate collapse.
@@ -367,19 +396,46 @@ export function start({api = createAPI(), win = window} = {}) {
       ui.steps = null;
     }
     const more = recent.length > 3 && toggle('lv-all', ui.all, ui.all ? '收起' : '查看全部', () => {
-      ui.all = !ui.all; drawList();
+      ui.all = !ui.all; drawList(true);
     });
-    const sections = [
-      section('需处理', attention, card => taskRow(card, 'alert', ui.show)),
-      section('运行中', running, card => runningCard(card, models, now, ui)),
-      section('排队中', queued, card => taskRow(card, 'queued', ui.show)),
-      section('最近完成', recent, card => taskRow(card, 'done', ui.show), more, ui.all ? recent.length : 3),
-    ].filter(Boolean);
+    const main = $('lv-main');
+    const sections = [];
+    const changes = [];
+    function add(title, items, row, control, limit, extra) {
+      if (!items.length) { cache.delete(title); return; }
+      const key = JSON.stringify([items, extra]);
+      const previous = cache.get(title);
+      if (previous?.key === key) {
+        sections.push(previous.node);
+        return;
+      }
+      const node = section(title, items, row, control, limit);
+      const height = previous?.node.lastElementChild?.getBoundingClientRect().height;
+      changes.push({node, height});
+      cache.set(title, {node, key});
+      sections.push(node);
+    }
+    add('需处理', attention, card => taskRow(card, 'alert', ui.show));
+    add('运行中', running, card => runningCard(card, models, now, ui), null, running.length,
+      [ui.open, ui.steps, [...models], running.map(card => isStalled(card, now))]);
+    add('排队中', queued, card => taskRow(card, 'queued', ui.show));
+    add('最近完成', recent, card => taskRow(card, 'done', ui.show), more, ui.all ? recent.length : 3, ui.all);
     if (!sections.length) sections.push(h('div', {class: 'lv-empty'}, state.controller
       ? `主控 ${state.controller} 在近 ${state.hours} 小时内没有任务。切到「全部主控」可查看其他会话。`
       : `近 ${state.hours} 小时内没有任务。`));
     const focus = doc.activeElement?.id;
-    $('lv-main').replaceChildren(...sections);
+    if (main.insertBefore) {
+      const keep = new Set(sections);
+      for (const child of [...main.children]) if (!keep.has(child)) child.remove();
+      sections.forEach((node, index) => {
+        if (main.children[index] !== node) main.insertBefore(node, main.children[index] || null);
+      });
+      for (const {node, height} of changes) {
+        const list = node.lastElementChild;
+        if (interactive && height) resize(list, height, list.offsetHeight);
+        else if (!height && listKey) reveal(list);
+      }
+    } else main.replaceChildren(...sections);
     if (focus && focus !== doc.activeElement?.id) $(focus)?.focus({preventScroll: true});
   }
 
@@ -393,6 +449,12 @@ export function start({api = createAPI(), win = window} = {}) {
     if (countKey !== countsKey) {
       $('lv-counts').replaceChildren(...[['running', '运行中'], ['queued', '排队'], ['attention', '需处理']]
         .map(([key, title]) => h('span', {class: key}, title, h('b', {}, c[key]))));
+      if (countsKey) {
+        const previous = JSON.parse(countsKey);
+        for (const key of Object.keys(c)) {
+          if (previous[key] !== c[key]) reveal($('lv-counts').querySelector?.('.' + key + ' b'));
+        }
+      }
       countsKey = countKey;
     }
     // Quota age changes even if the server sends the same cached reading.
@@ -409,6 +471,11 @@ export function start({api = createAPI(), win = window} = {}) {
     const key = JSON.stringify([attention, running, queued, recent, [...models]]);
     if (key !== listKey) {
       drawList();
+      if ($('lv-main').inert) {
+        $('lv-main').style.minHeight = '';
+        $('lv-main').inert = false;
+        reveal($('lv-main'));
+      }
       listKey = key;
       if (selected) {
         const next = [...attention, ...running, ...queued, ...recent].find(card => card.id === selected.id);
@@ -438,6 +505,11 @@ export function start({api = createAPI(), win = window} = {}) {
       render(data, delay);
     } catch (error) {
       if (request.signal.aborted) return;
+      if ($('lv-main').inert) {
+        $('lv-main').replaceChildren();
+        $('lv-main').style.minHeight = '';
+        $('lv-main').inert = false;
+      }
       delay = POLL_ERROR_MS;
       $('lv-dot').dataset.state = 'error';
       expired = error instanceof APIError && (error.status === 401 || error.status === 403);
@@ -457,9 +529,20 @@ export function start({api = createAPI(), win = window} = {}) {
     }
   }
   $('lv-refresh').addEventListener('click', tick);
+  let capacityMotion;
   $('lv-capacity-btn').addEventListener('click', () => {
-    const panel = $('lv-capacity'), open = panel.hidden;
-    panel.hidden = !open; $('lv-capacity-btn').setAttribute('aria-expanded', String(open));
+    const panel = $('lv-capacity');
+    const opening = panel.hidden || !!capacityMotion?.closing;
+    const from = panel.hidden ? 0 : panel.offsetHeight;
+    capacityMotion?.cancel();
+    panel.hidden = false;
+    $('lv-capacity-btn').setAttribute('aria-expanded', String(opening));
+    capacityMotion = resize(panel, from, opening ? panel.offsetHeight : 0);
+    if (!capacityMotion) panel.hidden = !opening;
+    else {
+      capacityMotion.closing = !opening;
+      capacityMotion.onfinish = () => { panel.hidden = !opening; capacityMotion = null; };
+    }
   });
   for (const key of ['controller', 'hours']) {
     $('lv-' + key).addEventListener('change', event => {
@@ -468,7 +551,12 @@ export function start({api = createAPI(), win = window} = {}) {
       state[key] = event.target.value;
       ui.open = undefined; ui.steps = null; ui.all = false;
       countsKey = listKey = null;
-      $('lv-main').replaceChildren();
+      // Hide previous controller data immediately without collapsing the layout.
+      const main = $('lv-main');
+      main.style.minHeight = main.offsetHeight + 'px';
+      main.replaceChildren();
+      main.inert = true;
+      cache.clear();
       $('lv-counts').textContent = '正在读取';
       $('lv-dot').dataset.state = 'connecting';
       $('lv-updated').textContent = '';

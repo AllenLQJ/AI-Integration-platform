@@ -213,3 +213,21 @@ dialog::backdrop { background: rgb(2 6 14 / 62%); }
   .lv-slots { display: none; }
   .lv-row { padding-inline: 9px; }
 }
+
+#lv-main[inert] { visibility: hidden; }
+#lv-counts b { display: inline-block; }
+@media (prefers-reduced-motion: no-preference) {
+  button, .lv-link, .lv-card, .lv-pill, select, .lv-dot, .lv-sheet summary {
+    transition: background-color 140ms, color 140ms, border-color 140ms, scale 120ms, box-shadow 140ms;
+  }
+  button:active, .lv-link:active { scale: .975; }
+  .lv-row:active { scale: .991; }
+  .lv-row .lv-arrow { transition: translate 150ms ease-out; }
+  .lv-row:hover .lv-arrow { translate: 2px 0; }
+  dialog[open]:not(.closing) { animation: lv-enter 190ms cubic-bezier(.18,.8,.25,1); }
+  dialog[open]::backdrop { animation: lv-fade 160ms ease-out; }
+  dialog.closing::backdrop { opacity: 0; transition: opacity 130ms; }
+  .lv-sheet details[open] > :not(summary) { animation: lv-fade 160ms ease-out; }
+  @keyframes lv-enter { from { opacity: 0; transform: translateY(12px) scale(.985); } }
+  @keyframes lv-fade { from { opacity: 0; } to { opacity: 1; } }
+}

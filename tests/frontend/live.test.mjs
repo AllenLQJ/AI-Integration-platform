@@ -381,3 +381,39 @@ test('refresh coalesces pending reads, and capacity uses the global pool, not fi
   assert.equal(p.win.document.documentElement.dataset.hubAgents, '1');
   assert.equal(p.win.document.documentElement.dataset.hubController, 'dev');
 });
+
+test('live polling preserves untouched groups and clears the previous filter immediately', async t => {
+  const running = [work('a')], recent = [work('b', {state: 'succeeded'})];
+  const p = await openView(t, {running, recent});
+  const main = p.get('lv-main'), previous = main.children[1];
+  p.tick();
+  await p.reply({running: [{...running[0], elapsed: 76}], recent});
+  assert.equal(main.children[1], previous);
+  assert.match(main.textContent, /01:16/);
+  const select = p.get('lv-hours');
+  select.value = '6';
+  select.dispatchEvent(new Event('change'));
+  assert.equal(main.textContent, '');
+  assert.equal(main.inert, true);
+  await p.reply({recent});
+  assert.equal(main.inert, false);
+  assert.notEqual(main.firstChild, previous);
+  assert.match(main.textContent, /任务 b/);
+});
+
+test('reduced motion closes immediately and keeps capacity controls usable', async t => {
+  const p = await openView(t, {recent: [work('x', {state: 'succeeded'})]});
+  p.win.matchMedia = () => ({matches: true});
+  const panel = p.get('lv-capacity'), dialog = p.get('lv-detail');
+  panel.hidden = true;
+  dialog.animate = panel.animate = () => assert.fail('unexpected animation');
+  p.get('lv-capacity-btn').click();
+  assert.equal(panel.hidden, false);
+  p.get('lv-capacity-btn').click();
+  assert.equal(panel.hidden, true);
+  p.api.detail = async () => ({});
+  p.get('done-x').click();
+  assert.equal(dialog.open, true);
+  dialog.dispatchEvent(new Event('cancel'));
+  assert.equal(dialog.open, false);
+});
