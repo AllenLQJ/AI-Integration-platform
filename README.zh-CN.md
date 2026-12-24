@@ -1,4 +1,4 @@
-# AI Integration Platform
+# Agent Hub
 
 [English](README.md) | **简体中文**
 
@@ -6,9 +6,11 @@
 
 Agent Hub 于 [2026 年 10 月 9 日开始设计和开发](https://github.com/AllenLQJ/agent-hub/commit/9fdd68f31001c246d061a869e1042facfbfb8db6)，并于 [10 月 10 日完成 Windows 第一版验收](https://github.com/AllenLQJ/agent-hub/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d)。
 
+在 Orca 工作区运行 `agent-hub dashboard --orca` 打开或复用实时看板。安装[本机快捷入口](docs/dashboard.md#orca-launcher)后可直接运行 `agent-hub`。
+
 **Python 3.10+ · Windows / macOS · 服务版本 0.3.1 · 20 个 MCP 工具**
 
-**通用接入：**[执行器插件与命令桥接](docs/executor-plugins.md) 支持不修改 Hub 核心接入新 AI 工具。插件安装在 Hub 环境中；账号、机器配置、任务和日志保存在各设备独立的数据目录。提供可独立安装的示例包及 Windows/macOS/Linux 契约测试 CI；配置了 CI 不等于已完成跨平台实测。
+**通用接入：**[执行器插件与命令桥接](docs/executor-plugins.md) 支持不修改 Hub 核心接入新 AI 工具。插件安装在 Hub 环境中；账号、机器配置、任务和日志保存在各设备独立的数据目录。提供可独立安装的示例包及 macOS 契约测试 CI，覆盖 Python 3.10 和 3.12。
 
 ## 核心能力
 
@@ -57,7 +59,7 @@ uv pip install --python .venv/bin/python -e .
 
 在 `%USERPROFILE%\.agent-hub\config.json` 配置实际路径，参见 `config.example.json`。代理按实际环境填写，127.0.0.1:PORT 是网络代理，Claude 的 CCR 3456 保留在 Claude 自己的配置中。无需把 Cookie 或模型密钥写进 Hub 配置。
 
-调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"grokbot":1}}`。各额度允许 1–32 的整数。修改后运行 `python -m agent_hub restart`，新后台加载新配置。同一实际工作区串行执行；例外是不会写原目录的只读任务（强制只读如 Claude `read_only`/`text_only`，或在一次性副本中运行的 Antigravity `read_only`）可以共享同一目录，且有写任务等待时不再放入新的只读任务。`concurrency.shared_read_only` 控制此行为：`safe`（默认）、`all`（仅靠提示词约束的只读也共享，如未开沙箱的 Codex `read_only`）、`off`（始终串行）。
+调度器默认全局最多 10 个任务、每个执行器最多 5 个任务。可在 config.json 的 `concurrency` 中单独覆盖任一上限，例如 `{"global":10,"per_agent":{"codex":1}}`。各额度允许 1–32 的整数。修改后运行 `python -m agent_hub restart`，新后台加载新配置。同一实际工作区串行执行；例外是不会写原目录的只读任务（强制只读如 Claude `read_only`/`text_only`，或在一次性副本中运行的 Antigravity `read_only`）可以共享同一目录，且有写任务等待时不再放入新的只读任务。`concurrency.shared_read_only` 控制此行为：`safe`（默认）、`all`（仅靠提示词约束的只读也共享，如未开沙箱的 Codex `read_only`）、`off`（始终串行）。
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
@@ -144,7 +146,7 @@ python scripts/sync_skills.py
 python scripts/sync_skills.py --check
 ```
 
-脚本将所有主技能及模板的完整内容同步到 `.agents/skills/`（Codex、Cursor）、`.claude/skills/`（Claude Code）以及 `src/agent_hub/skills/`（Python 安装包）。不要直接编辑这些副本。`--check` 不写文件，发现缺失、过期或冗余文件时返回失败；Windows、macOS、Linux CI 均执行此检查，忽略 LF/CRLF 换行差异。
+脚本将所有主技能及模板的完整内容同步到 `.agents/skills/`（Codex、Cursor）、`.claude/skills/`（Claude Code）以及 `src/agent_hub/skills/`（Python 安装包）。不要直接编辑这些副本。`--check` 不写文件，发现缺失、过期或冗余文件时返回失败；macOS CI 执行此检查，忽略 LF/CRLF 换行差异。
 
 如需按 `plan-code-review-workflow` 模板初始化 `SPEC.md` 与 `docs/plan.md`，可运行：
 
@@ -304,9 +306,9 @@ python -m agent_hub rpc record_verification --data-dir /path/to/private-data --a
 
 以下是各日期、平台与源码基线上的历史验证，不代表本次文档编辑重新完成了这些实测。当前功能和工具数以上文及源码为准。Mac 未覆盖范围见[执行器限制](#执行器限制)。
 
-当前进度（2026-10-13）：Windows 与 Mac 分处不同网络，已用 Tailscale 加标准 SSH 实机验证 Windows 调用 Mac Hub，Codex、Claude、Muse、Grok、Cursor 成功。产品继续使用 SSH，Hub 不监听公网，也没有内置 Tailscale 管理。配置见「额外说明」。SSH 通用修复在 main `5ca9724`。
+历史记录（2026-10-13）：Windows 与 Mac 分处不同网络，已用 Tailscale 加标准 SSH 实机验证 Windows 调用 Mac Hub，Codex、Claude、Muse、Grok、Cursor 成功。产品继续使用 SSH，Hub 不监听公网，也没有内置 Tailscale 管理。配置见「额外说明」。SSH 通用修复在 main `5ca9724`。
 
-当前进度（2026-10-12）：在 main 基线 `16110f2` 上完成 Claude content_review 自动审核阶段（每任务显式 `acceptance.review` 开启，见 [设计记录](docs/2026-10-12-claude-content-review-design.md)；该功能已于 2026-12-19 移除），经 Claude 独立终验通过后合入 main。任务验收第一至第三阶段为 `08f0542`、`b495f73`、`807ed0c`。当时 MCP 为 16 个工具，含 `verify_task`、`get_work_item`、`claim_controller`、`switch_executor`、`list_nodes`。RPC 访问说明见[人工裁决](#独立任务验收第一阶段)、[外部验收](#第二阶段工作台与总控)与[产物传输](#第三阶段节点与产物传输)。本阶段沙箱外完整回归 287 项通过（208.165 秒，1 项 Windows ACL 检查在 macOS 上跳过），其中自动审核专项 28 项。
+历史记录（2026-10-12）：在 main 基线 `16110f2` 上完成 Claude content_review 自动审核阶段（每任务显式 `acceptance.review` 开启，见 [设计记录](docs/2026-10-12-claude-content-review-design.md)；该功能已于 2026-12-19 移除），经 Claude 独立终验通过后合入 main。任务验收第一至第三阶段为 `08f0542`、`b495f73`、`807ed0c`。当时 MCP 为 16 个工具，含 `verify_task`、`get_work_item`、`claim_controller`、`switch_executor`、`list_nodes`。RPC 访问说明见[人工裁决](#独立任务验收第一阶段)、[外部验收](#第二阶段工作台与总控)与[产物传输](#第三阶段节点与产物传输)。本阶段沙箱外完整回归 287 项通过（208.165 秒，1 项 Windows ACL 检查在 macOS 上跳过），其中自动审核专项 28 项。
 
 真实 Cursor CLI 执行 + Claude CLI 审核闭环已验收：直接通过、审核 fail → 自动返工 → 通过、连续 fail 在 `max_auto_rework=1` 停止三条链路均符合预期，全程没有总控 continue_task 或 record_verification 介入；真实 headless Chrome 打开的工作台最终状态与接口一致。证据汇总在本机私有目录 `~/.agent-hub/auto-review-20261012/real-chain-summary.json`（直接通过链路来自 run-173812，返工与上限链路来自 run-174333）。此前的真实失败保留为历史证据、未被覆盖：run-172722 三条链路因审核登记 TypeError 失败；run-173812 中返工链路因 ECONNRESET 中断后在 run-174333 重跑。这些结果只说明本轮链路通过及非法输出按设计 fail closed，不代表模型总能输出合法结果。Windows 本机核心回归与六入口真实问候已通过，对应整合自动审核阶段之前的 259 项基线。新增自动审核闭环在 Windows 上的真实任务、Muse 验收回写、非 headless 的 GUI 浏览器工作台仍未验收。跨网络调用 Mac Hub 的后续实机见「额外说明」，该实机不覆盖本段自动审核闭环。
 

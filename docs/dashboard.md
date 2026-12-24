@@ -12,6 +12,21 @@ agent-hub dashboard --print-url           # 只输出一次性登录地址（60 
 agent-hub dashboard --orca                # 在当前 Orca 工作区的浏览器面板打开或复用本主控的实时看板
 ```
 
+<a id="orca-launcher"></a>
+
+### Orca 本机快捷入口
+
+在 macOS 上，先将仓库克隆到 `~/Projects/agent-hub`，并在仓库的 `.venv` 中安装 Agent Hub。确保 `~/.local/bin` 在 PATH 中。如果已经有同名跨机启动器，请保留它。下面的命令只在目标不存在时建立链接。
+
+```sh
+mkdir -p "$HOME/.local/bin"
+ln -s "$HOME/Projects/agent-hub/scripts/orca-agent-hub" "$HOME/.local/bin/agent-hub"
+```
+
+在 Orca 工作区终端运行 `agent-hub`，等待实时看板连接后切到该标签。重复运行复用已连接页面。默认按 `AGENT_HUB_CONTROLLER` 或当前目录名筛选，`agent-hub --controller ""` 查看全部。工作区位于 `~/orca/workspaces/Orca/mini-NN` 时，可用 `agent-hub mini-02` 指定本机工作区。这个入口只操作运行命令的机器。其他子命令如 `agent-hub status` 和 `agent-hub mcp` 直接转给原生 CLI。
+
+若激活虚拟环境后同名命令被覆盖，用 `~/.local/bin/agent-hub` 或原生 `agent-hub dashboard --orca`。看板显示旧版本时用 `agent-hub status` 核对源码和服务摘要，确认任务空闲后再执行 `agent-hub restart`。
+
 ### macOS 本机常驻（可选）
 
 使用已安装 Agent Hub 的虚拟环境，先确认运行、排队和验收都为空。执行 `agent-hub stop --drain`，再用同一环境的 `python -I -m agent_hub.launch_agent` 安装。每个数据目录有独立的用户级 LaunchAgent，仅在安装的机器生效。配置存在 `~/Library/LaunchAgents/<安装时输出的标签>.plist`。服务沿用原有的端口、会话和日志设置。切换代码分支或移动虚拟环境前先核对服务使用的路径。
@@ -113,7 +128,7 @@ python -m unittest discover -s tests -p test_activity.py -v
 python -m unittest discover -s tests -p test_stream_events.py -v
 python -m unittest discover -s tests -p test_dashboard_timeline.py -v
 python -m unittest discover -s tests -p 'test_dashboard*.py' -v
-python -m unittest discover -s tests -p test_cursor_grokbot.py -v
+python -m unittest discover -s tests -p test_orca_board.py -v
 python -m unittest discover -s tests -p test_muse_timeline.py -v
 node --test tests/frontend/*.mjs
 python -m unittest discover -s tests

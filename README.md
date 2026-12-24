@@ -1,4 +1,4 @@
-# AI Integration Platform
+# Agent Hub
 
 **English** | [简体中文](README.zh-CN.md)
 
@@ -6,9 +6,11 @@ A local Agent Hub for coordinating Codex, Claude Code, Muse, and Antigravity CLI
 
 Agent Hub development began with the [initial design on October 9, 2026](https://github.com/AllenLQJ/agent-hub/commit/9fdd68f31001c246d061a869e1042facfbfb8db6). The first Windows version was [validated on October 10, 2026](https://github.com/AllenLQJ/agent-hub/commit/6eb54bc2d2700bda6aa2f86e9589c2c9d22b591d).
 
+In an Orca workspace, run `agent-hub dashboard --orca` to open or reuse the live dashboard. The [optional local launcher](docs/dashboard.md#orca-launcher) also supports `agent-hub` without arguments.
+
 **Python 3.10+ · Windows / macOS · Service version 0.3.1 · 20 MCP tools**
 
-**Portable extensions:** [Executor plugins and command bridges](docs/executor-plugins.md) connect new AI tools without editing Hub core. Install plugins into the Hub environment; keep credentials, machine configuration and task state in each device's private data directory. Includes an independently installable example and Windows/macOS/Linux contract CI; platform CI configuration is not a claim of completed multi-platform validation.
+**Portable extensions:** [Executor plugins and command bridges](docs/executor-plugins.md) connect new AI tools without editing Hub core. Install plugins into the Hub environment; keep credentials, machine configuration and task state in each device's private data directory. Includes an independently installable example and macOS contract CI on Python 3.10 and 3.12.
 
 ## Features
 
@@ -61,7 +63,7 @@ Use Python 3.10 or later and run from the source directory:
 
 Configure `%USERPROFILE%\.agent-hub\config.json` using [config.example.json](config.example.json). Replace sample paths and proxy placeholders. A network proxy such as `127.0.0.1:PORT` is separate from Claude's CCR model router on port 3456. Do not put cookies or model keys in Hub configuration.
 
-The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"grokbot":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace run serially, except read-only tasks that cannot write the original directory (enforced read-only such as Claude `read_only`/`text_only`, or Antigravity `read_only`, which runs in a disposable copy): those share it, and a waiting writer keeps new readers out. `concurrency.shared_read_only` sets this: `safe` (default), `all` (also prompt-only read-only, e.g. Codex `read_only` without a sandbox), or `off` (always serial). Apply changes with `python -m agent_hub restart`; the new daemon loads the new configuration.
+The scheduler defaults to 10 total tasks and 5 per executor. Override either limit in `concurrency`, for example `{"concurrency":{"global":10,"per_agent":{"codex":1}}}`. Limits accept integers from 1 to 32. Tasks sharing the same actual workspace run serially, except read-only tasks that cannot write the original directory (enforced read-only such as Claude `read_only`/`text_only`, or Antigravity `read_only`, which runs in a disposable copy): those share it, and a waiting writer keeps new readers out. `concurrency.shared_read_only` sets this: `safe` (default), `all` (also prompt-only read-only, e.g. Codex `read_only` without a sandbox), or `off` (always serial). Apply changes with `python -m agent_hub restart`; the new daemon loads the new configuration.
 
 ```powershell
 .\.venv\Scripts\python.exe -m agent_hub status
@@ -143,7 +145,7 @@ python scripts/sync_skills.py
 python scripts/sync_skills.py --check
 ```
 
-The script synchronizes complete copies of all canonical skills and bundled templates into `.agents/skills/` (Codex and Cursor), `.claude/skills/` (Claude Code), and `src/agent_hub/skills/` (Python package). Do not edit those mirror copies directly. `--check` writes nothing and fails if any mirror copy is missing, stale, or orphaned; CI runs it on Windows, macOS, and Linux. LF/CRLF differences are ignored.
+The script synchronizes complete copies of all canonical skills and bundled templates into `.agents/skills/` (Codex and Cursor), `.claude/skills/` (Claude Code), and `src/agent_hub/skills/` (Python package). Do not edit those mirror copies directly. `--check` writes nothing and fails if any mirror copy is missing, stale, or orphaned; CI runs it on macOS. LF/CRLF differences are ignored.
 
 To scaffold `SPEC.md` and `docs/plan.md` from the `plan-code-review-workflow` templates for a new feature or refactor, run:
 

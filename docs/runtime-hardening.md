@@ -57,7 +57,7 @@ and verifies every canonical skill file in the wheel.
 ## Workspace Git Hardening
 
 All Hub git invocations outside the executor sandbox (`workspaces.py`, `prune.py`,
-`adapters/antigravity.py`, and `adapters/grok_build.py`) route through a shared hardened
+and `adapters/antigravity.py`) route through a shared hardened
 helper (`run_safe_git` / `popen_safe_git`):
 
 - **Safe config, filter neutralization, and isolated environment**: Every call injects
@@ -303,7 +303,7 @@ based on the per-task `workspace_isolation` field solidified at `prepare()` time
 
 For single-user local setups working exclusively on your own trusted code, each coding
 executor can opt out of its OS sandbox without losing command execution. Defaults remain
-sandboxed when omitted (`workspace-write` / `enabled` / `seatbelt`; Antigravity defaults to
+sandboxed when omitted (`workspace-write` / `seatbelt`; Antigravity defaults to
 requesting Seatbelt and falls back to `off` when `/usr/bin/sandbox-exec` is unavailable,
 which the adapter reports truthfully).
 
@@ -317,22 +317,6 @@ the full default agent blocks):
   - Takes effect in `edit_worktree` only; `read_only` tasks keep OS sandboxing unless
     `"readonly_sandbox": "disabled"` is also explicitly set (only valid under
     `"sandbox_mode": "danger-full-access"`).
-- **Cursor (`grok_build` / `kind: "grok_build"`)**: `"sandbox": "disabled"`
-  - Default: `"enabled"`. Allowed values: `"enabled"` or `"disabled"`.
-  - In `edit_worktree`, passes `--sandbox disabled --force`, grants `Shell(*)` in the
-    isolated `cli-config.json`, skips the `extensions.worktreeConfig` check, and writes
-    `Mcp(*:*)` / `WebFetch(*)` deny rules — **note: whether those deny rules take effect
-    under `--force` (unsandboxed mode) is unverified; do not rely on them**
-    （已写入拒绝规则，但在 `--force`（无沙箱）下是否生效未经验证，请勿依赖）. In `read_only`,
-    behavior is unchanged (`--mode ask`, no `--force`, `Shell(*)` and `Write(*)` remain
-    denied).
-  - **Migration note (升级提示)**: On `main`, `"sandbox": "disabled"` denied Shell in
-    `edit_worktree` tasks; after upgrading, `"sandbox": "disabled"` means **unsandboxed with
-    auto-approved Shell** (`--force`). Under `"sandbox": "enabled"`, Cursor still normally
-    allows Shell inside its Seatbelt sandbox (so switching back to `"enabled"` does **not**
-    restore the old Shell-denied behavior). If you need to **completely disable Shell** for
-    Cursor in `edit_worktree`, **no existing config switch provides that** (a dedicated
-    switch is not currently available).
 - **Antigravity (`antigravity` / `kind: "antigravity"`)**: `"os_sandbox": "off"`
   - Default: `"seatbelt"` (requests macOS Seatbelt; falls back to `"off"` when
     `/usr/bin/sandbox-exec` is unavailable, and `permission_policy()` reports this
@@ -348,7 +332,7 @@ the full default agent blocks):
 **Risk & residual safeguards (含义与风险)**:
 
 - 无沙箱模式下，执行器拥有与当前用户终端相同的权限（可通过绝对路径读写工作区外文件），**仅用于可信代码**，切勿对不受信任仓库启用。
-- 各适配器的 `permission_policy()` 如实报告 `os_sandbox: False`、`enforced: False`（Codex / Cursor 在 `edit_worktree` 无沙箱时 `enforced_by: "none"`）。
+- 各适配器的 `permission_policy()` 如实报告 `os_sandbox: False`、`enforced: False`（Codex 在 `edit_worktree` 无沙箱时 `enforced_by: "none"`）。
 - **兜底机制仍在**：总控审核提交 SHA 与 diff 后才合并，且 Hub 的 `ref_integrity` 分支引用完整性校验仍会对越界修改分支引用触发 `merge_blocked=true` 与工作区隔离。
 
 ## Post-Edit Quick Check (`quick_check`) & Optional Pre-Commit Hook
