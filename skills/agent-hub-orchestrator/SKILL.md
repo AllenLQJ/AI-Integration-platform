@@ -36,9 +36,10 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 ### 5. Pin the SHA, check, review
 - Executors commit on `hub/<task_id>` and report the SHA. Verify it against the branch tip, then read the diff.
 - **Check run**: in a detached checkout of the SHA, on the host, confirm `git rev-parse HEAD` first. Read only the last lines and keep them with the SHA.
-- **Review**: `submit_task` with `mode="read_only"`, `relation="review"`, `related_task_id=<target_task_id>` and `cwd` set to a detached checkout of the SHA. Omit `related_task_id` when the commit has no Hub task, such as code the controller wrote. `related_task_id` does not mount the implementation worktree, so put the materials in the prompt.
+- **Review**: `submit_task` with `mode="read_only"`, `relation="review"`, `related_task_id=<target_task_id>` and `cwd` set to a detached checkout of the SHA. For initial reviews only, omit `related_task_id` when the commit has no Hub task, such as code the controller wrote. `related_task_id` does not mount the implementation worktree, so put the materials in the prompt.
 
 ### 6. Follow up
+- **Re-review after a failed review**: use a new read-only `submit_task` with the same `work_item_id`, `relation="review"` and `related_task_id=<failed_review_task_id>`. Identify the fixed SHA and original findings in the prompt. Each pass resolves only the review it explicitly targets.
 - **Rework, same executor**: `continue_task` by default; it keeps the session and commits on the branch of the task it continues.
 - **Rework, new session** (other executor, wrong direction, session gone, conflict with the target branch): `submit_task` with `relation="rework"`, `related_task_id` and `base_ref=<candidate SHA>`.
 - **Change executor**: `switch_executor` on a terminal task (`cancel_task` first and wait for `cancelled`). The child gets a handoff summary, so the prompt only needs the new instruction. Never pass one agent's `session_id` to another.

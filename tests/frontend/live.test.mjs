@@ -60,10 +60,10 @@ test('quota label shows usage, reset time, account and reading age by state', ()
   const now = new Date('2026-12-22T00:10:00').getTime();
   const base = {used_percent: 33.4, resets_at: '2026-12-27T07:53:47', updated_at: '2026-12-22T00:08:00'};
   assert.deepEqual(quotaLabel({...base, state: 'normal', account: '账号 1'}, now),
-    {text: '额度已用 33% · 12-27 07:53 恢复 · 账号 1', level: 'normal'});
+    {text: '额度已用 33% · 12-27 07:53 重置 · 账号 1', level: 'normal'});
   assert.deepEqual(quotaLabel({...base, state: 'tight', used_percent: 93, updated_at: '2026-12-22T00:00:00'}, now),
-    {text: '紧张 · 额度已用 93% · 12-27 07:53 恢复 · 10 分钟前的读数', level: 'tight'});
-  assert.equal(quotaLabel({...base, state: 'exhausted', used_percent: 100}, now).text, '已拦截 · 额度已用 100% · 12-27 07:53 恢复');
+    {text: '紧张 · 额度已用 93% · 12-27 07:53 重置 · 10 分钟前的读数', level: 'tight'});
+  assert.equal(quotaLabel({...base, state: 'exhausted', used_percent: 100}, now).text, '已拦截 · 额度已用 100% · 12-27 07:53 重置');
   assert.deepEqual(quotaLabel({state: 'unknown', reason: 'timeout', used_percent: null}, now), {text: '额度未知', level: 'unknown'});
   assert.deepEqual(quotaLabel({state: 'unknown', reason: 'stale', used_percent: null}, now), {text: '额度更新中', level: 'unknown'});
   assert.equal(quotaLabel({state: 'normal'}, now).text, '额度未知');
@@ -392,8 +392,8 @@ test('zero usage with no reset stays distinct from an unavailable reading', asyn
 
 test('quota countdown handles minutes, days, missing and expired resets', () => {
   const now = Date.UTC(2026, 11, 24);
-  assert.equal(resetLabel(now + 273 * 60000, now), '4 小时 33 分钟后恢复');
-  assert.equal(resetLabel(now + 136 * 3600000, now), '5 天 16 小时后恢复');
+  assert.equal(resetLabel(now + 273 * 60000, now), '4 小时 33 分钟后重置');
+  assert.equal(resetLabel(now + 136 * 3600000, now), '5 天 16 小时后重置');
   assert.equal(resetLabel(now, now), '等待更新');
   assert.equal(resetLabel(null, now), '—');
 });

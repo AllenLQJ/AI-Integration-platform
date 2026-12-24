@@ -376,8 +376,7 @@ class LiveView:
                 card = self._card(task, True, now)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
-        # Standalone reviews may share only a work item. Never pair unrelated
-        # targets, parallel reviews, or reviews by other controllers/agents.
+        # Only a passing review explicitly targeting the failed review can clear it.
         passed = {}
         classified = []
         for task in finished_tasks:
@@ -388,27 +387,26 @@ class LiveView:
                           'delivery_unknown': '投递状态不确定'}.get(state, state)
             elif task.get('merge_blocked') or (task.get('ref_integrity') or {}).get('merge_blocked'):
                 reason = '合并被阻断'
-            elif task.get('work_relation') == 'review' and \
-                    self._outcome(task).get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
-                reason = '审核未通过'
-            key = None
-            if (task.get('work_relation') == 'review' and task.get('work_item_id')
-                    and task.get('controller') and task.get('agent')
-                    and not task.get('work_related_task_id') and not task.get('parent_id')):
-                key = (task['work_item_id'], task['controller'], task['agent'])
-                if not reason and state == 'succeeded' and self._outcome(task).get('verdict') == 'PASS':
-                    if key not in passed or task['created'] > passed[key]['created']:
-                        passed[key] = task
-            classified.append((task, reason, key))
-        notes = self._resolutions(task['id'] for task, reason, _ in classified if reason)
-        for task, reason, key in classified:
-            # A problem is handled when the controller registered a resolution or dispatched a
-            # follow-up (rework, re-review, retry); it then leaves 需处理 but keeps its place in 最近完成.
+            elif task.get('work_relation') == 'review':
+                verdict = self._outcome(task).get('verdict')
+                if verdict in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
+                    reason = '审核未通过'
+                elif (state == 'succeeded' and verdict == 'PASS' and task.get('work_item_id')
+                      and task.get('work_related_task_id')):
+                    target = (task['work_item_id'], task['work_related_task_id'])
+                    if target not in passed or task['created'] > passed[target]['created']:
+                        passed[target] = task
+            classified.append((task, reason))
+        notes = self._resolutions(task['id'] for task, reason in classified if reason)
+        for task, reason in classified:
             resolution = None
             if reason and task['id'] in notes:
                 resolution = {'by': 'controller', 'note': notes[task['id']]}
-            elif reason == '审核未通过' and key in passed and passed[key]['created'] > task['updated']:
-                resolution = {'by': 'rereview', 'task_id': passed[key]['id']}
+            elif reason == '审核未通过':
+                # Rework and sibling reviews are not proof that this finding was resolved.
+                review = passed.get((task.get('work_item_id'), task['id']))
+                if review and review['created'] > task['updated']:
+                    resolution = {'by': 'rereview', 'task_id': review['id']}
             elif reason:
                 followup = self._followup(task, followups)
                 if followup:

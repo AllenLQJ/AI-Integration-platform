@@ -187,22 +187,39 @@ class LiveEndpointTests(unittest.TestCase):
         spec = dict(agent='fake', prompt=request_id, cwd=str(self.root), mode='read_only', timeout_seconds=10)
         return self.service.store.create(request_id, spec, initial=dict(controller=controller, **initial))
 
-    def test_unlinked_rereview_requires_later_pass_in_same_scope(self):
+    def test_submit_linked_review_through_service_and_live_api(self):
+        first = self.submit('initial-review', 'FAIL', 'mini-03', relation='review')
+        self.wait_state(first['id'], {'succeeded'})
+        args = dict(work_item_id=first['work_item_id'], relation='review')
+        unrelated = self.submit('standalone-pass', 'PASS', 'mini-03', **args)
+        self.wait_state(unrelated['id'], {'succeeded'})
+        _, before = self.live('?controller=mini-03')
+        self.assertEqual([c['id'] for c in before['attention']], [first['id']])
+        retry = self.submit('explicit-pass', 'PASS', 'mini-03', related_task_id=first['id'], **args)
+        self.wait_state(retry['id'], {'succeeded'})
+        _, after = self.live('?controller=mini-03')
+        self.assertEqual(after['attention'], [])
+        cards = {c['id']: c for c in after['recent']}
+        self.assertEqual(cards[retry['id']]['related_task_id'], first['id'])
+        self.assertEqual(cards[first['id']]['resolution'], {'by': 'rereview', 'task_id': retry['id']})
+
+    def test_rereview_requires_direct_link_and_later_pass(self):
         def review(name, item='item1', controller='mini-03', **kwargs):
             return self._make_task(name, controller, work_relation='review', work_item_id=item, **kwargs)['id']
 
         finish = self.service.store.finish
         original = review('initial')
-        parallel = review('parallel')
+        parallel = review('parallel', work_related_task_id=original)
         finish(original, 'succeeded', {'answer': 'FAIL'})
         finish(parallel, 'succeeded', {'answer': 'PASS'})
-        finish(review('other', item='item2'), 'succeeded', {'answer': 'PASS'})
+        finish(review('other', item='item2', work_related_task_id=original), 'succeeded', {'answer': 'PASS'})
         finish(review('another', controller='mini-04'), 'succeeded', {'answer': 'PASS'})
         finish(review('different-target', work_related_task_id='elsewhere'), 'succeeded', {'answer': 'PASS'})
-        finish(review('inconclusive'), 'succeeded', {'answer': 'done'})
+        finish(review('unlinked'), 'succeeded', {'answer': 'PASS'})
+        finish(review('inconclusive', work_related_task_id=original), 'succeeded', {'answer': 'done'})
         _, data = self.live('')
         self.assertEqual([c['id'] for c in data['attention']], [original])
-        later = review('later')
+        later = review('later', work_related_task_id=original)
         finish(later, 'succeeded', {'answer': 'PASS'})
         _, data = self.live('?controller=mini-03')
         self.assertEqual(data['attention'], [])
@@ -214,7 +231,26 @@ class LiveEndpointTests(unittest.TestCase):
         _, data = self.live('')
         self.assertEqual([c['id'] for c in data['attention']], [regression])
 
-    def test_handled_failed_review_moves_out_of_attention_but_stays_in_recent(self):
+    def test_pass_only_clears_its_target_among_sibling_reviews(self):
+        item = 'shared-item'
+        def audit(name, target, verdict):
+            uid = self._make_task(name, work_relation='review', work_item_id=item, work_related_task_id=target)['id']
+            self.service.store.finish(uid, 'succeeded', {'answer': verdict})
+            return uid
+
+        first = audit('first', 'dev', 'FAIL')
+        second = audit('second', 'dev', 'FAIL')
+        audit('sibling', 'dev', 'PASS')
+        audit('retry', first, 'FAIL')
+        _, data = self.live('')
+        self.assertIn(first, [c['id'] for c in data['attention']])
+        audit('passed', second, 'PASS')
+        _, data = self.live('')
+        alerts = [c['id'] for c in data['attention']]
+        self.assertIn(first, alerts)
+        self.assertNotIn(second, alerts)
+
+    def test_rework_does_not_clear_review_alert(self):
         dev = self._make_task('dev-1')
         self.service.store.finish(dev['id'], 'succeeded', {'answer': 'done'})
         review = self._make_task('rev-1', work_relation='review', work_related_task_id=dev['id'])
@@ -224,9 +260,9 @@ class LiveEndpointTests(unittest.TestCase):
         self.service.store.finish(rework['id'], 'succeeded', {'answer': 'fixed'})
 
         _, data = self.live('?controller=mini-03')
-        self.assertEqual(data['attention'], [])
+        self.assertEqual([c['id'] for c in data['attention']], [review['id']])
         self.assertEqual([c['id'] for c in data['recent']], [rework['id'], review['id'], dev['id']])
-        self.assertEqual(data['recent'][1]['resolution'], {'by': 'followup', 'task_id': rework['id']})
+        self.assertNotIn('resolution', data['recent'][1])
         self.assertNotIn('resolution', data['recent'][0])
         self.assertNotIn('resolution', data['recent'][2])
 

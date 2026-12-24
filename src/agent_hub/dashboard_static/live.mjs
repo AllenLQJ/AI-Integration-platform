@@ -47,7 +47,7 @@ export function quotaLabel(quota, now = Date.now()) {
   const resets = new Date(quota.resets_at || NaN);
   if (!Number.isNaN(resets.getTime())) {
     const two = n => String(n).padStart(2, '0');
-    parts.push(`${two(resets.getMonth() + 1)}-${two(resets.getDate())} ${two(resets.getHours())}:${two(resets.getMinutes())} 恢复`);
+    parts.push(`${two(resets.getMonth() + 1)}-${two(resets.getDate())} ${two(resets.getHours())}:${two(resets.getMinutes())} 重置`);
   }
   if (quota.account) parts.push(quota.account);
   const age = Math.floor((now - new Date(quota.updated_at || NaN).getTime()) / 60000);
@@ -212,7 +212,7 @@ export function resetLabel(at, now = Date.now()) {
   const hours = Math.floor(mins / 60);
   const parts = hours >= 24 ? [Math.floor(hours / 24) + ' 天', hours % 24 && hours % 24 + ' 小时']
     : [hours && hours + ' 小时', mins % 60 && mins % 60 + ' 分钟'];
-  return parts.filter(Boolean).join(' ') + '后恢复';
+  return parts.filter(Boolean).join(' ') + '后重置';
 }
 
 function quotaRows(quota) {
