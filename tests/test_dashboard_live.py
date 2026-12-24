@@ -187,6 +187,33 @@ class LiveEndpointTests(unittest.TestCase):
         spec = dict(agent='fake', prompt=request_id, cwd=str(self.root), mode='read_only', timeout_seconds=10)
         return self.service.store.create(request_id, spec, initial=dict(controller=controller, **initial))
 
+    def test_unlinked_rereview_requires_later_pass_in_same_scope(self):
+        def review(name, item='item1', controller='mini-03', **kwargs):
+            return self._make_task(name, controller, work_relation='review', work_item_id=item, **kwargs)['id']
+
+        finish = self.service.store.finish
+        original = review('initial')
+        parallel = review('parallel')
+        finish(original, 'succeeded', {'answer': 'FAIL'})
+        finish(parallel, 'succeeded', {'answer': 'PASS'})
+        finish(review('other', item='item2'), 'succeeded', {'answer': 'PASS'})
+        finish(review('another', controller='mini-04'), 'succeeded', {'answer': 'PASS'})
+        finish(review('different-target', work_related_task_id='elsewhere'), 'succeeded', {'answer': 'PASS'})
+        finish(review('inconclusive'), 'succeeded', {'answer': 'done'})
+        _, data = self.live('')
+        self.assertEqual([c['id'] for c in data['attention']], [original])
+        later = review('later')
+        finish(later, 'succeeded', {'answer': 'PASS'})
+        _, data = self.live('?controller=mini-03')
+        self.assertEqual(data['attention'], [])
+        old = next(c for c in data['recent'] if c['id'] == original)
+        self.assertEqual(old['resolution'], {'by': 'rereview', 'task_id': later})
+        self.assertEqual(old['verdict'], 'FAIL')
+        regression = review('regression')
+        finish(regression, 'succeeded', {'answer': 'FAIL'})
+        _, data = self.live('')
+        self.assertEqual([c['id'] for c in data['attention']], [regression])
+
     def test_handled_failed_review_moves_out_of_attention_but_stays_in_recent(self):
         dev = self._make_task('dev-1')
         self.service.store.finish(dev['id'], 'succeeded', {'answer': 'done'})

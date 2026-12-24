@@ -376,6 +376,9 @@ class LiveView:
                 card = self._card(task, True, now)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
+        # Standalone reviews may share only a work item. Never pair unrelated
+        # targets, parallel reviews, or reviews by other controllers/agents.
+        passed = {}
         classified = []
         for task in finished_tasks:
             state = task['state']
@@ -388,14 +391,24 @@ class LiveView:
             elif task.get('work_relation') == 'review' and \
                     self._outcome(task).get('verdict') in {'REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED'}:
                 reason = '审核未通过'
-            classified.append((task, reason))
-        notes = self._resolutions(task['id'] for task, reason in classified if reason)
-        for task, reason in classified:
+            key = None
+            if (task.get('work_relation') == 'review' and task.get('work_item_id')
+                    and task.get('controller') and task.get('agent')
+                    and not task.get('work_related_task_id') and not task.get('parent_id')):
+                key = (task['work_item_id'], task['controller'], task['agent'])
+                if not reason and state == 'succeeded' and self._outcome(task).get('verdict') == 'PASS':
+                    if key not in passed or task['created'] > passed[key]['created']:
+                        passed[key] = task
+            classified.append((task, reason, key))
+        notes = self._resolutions(task['id'] for task, reason, _ in classified if reason)
+        for task, reason, key in classified:
             # A problem is handled when the controller registered a resolution or dispatched a
             # follow-up (rework, re-review, retry); it then leaves 需处理 but keeps its place in 最近完成.
             resolution = None
             if reason and task['id'] in notes:
                 resolution = {'by': 'controller', 'note': notes[task['id']]}
+            elif reason == '审核未通过' and key in passed and passed[key]['created'] > task['updated']:
+                resolution = {'by': 'rereview', 'task_id': passed[key]['id']}
             elif reason:
                 followup = self._followup(task, followups)
                 if followup:

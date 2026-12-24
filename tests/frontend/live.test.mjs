@@ -40,6 +40,7 @@ test('resolution labels distinguish controller notes from follow-up tasks', () =
   assert.deepEqual(resolutionLabel({by: 'controller', note: '已裁决：合入'}), {text: '已处理', hint: '已裁决：合入'});
   assert.deepEqual(resolutionLabel({by: 'controller'}), {text: '已处理', hint: '总控已登记处理结论'});
   assert.deepEqual(resolutionLabel({by: 'followup', task_id: '3ba76d718e674dae'}), {text: '已跟进', hint: '后续任务 3ba76d71'});
+  assert.equal(resolutionLabel({by: 'rereview', task_id: 'abc'}).text, '复审通过');
   assert.equal(resolutionLabel(null), null);
   assert.equal(resolutionLabel({by: 'other'}), null);
 });
@@ -371,13 +372,13 @@ test('capacity groups models by provider and renders shared windows only once', 
     {...base, name: 'antigravity_claude', quota: {pool: 'antigravity_claude_gpt', state: 'unknown'}},
   ]}});
   const panel = p.get('lv-capacity');
-  assert.equal(panel.children.length, 2);
-  const group = panel.children[1];
+  assert.equal(panel.children.length, 1);
+  const group = panel.children[0];
   assert.match(group.textContent, /neonantigravity1\/5hydrogenantigravity_hydrogen1\/5/);
   assert.match(group.textContent, /Claude\/GPT · 额度未知/);
-  const meters = group.children.filter(row => row.className?.startsWith('lv-quota '));
+  const meters = group.children.find(row => row.className === 'lv-pool').children[1].children;
   assert.deepEqual(meters.map(row => row.children[1].firstChild.style.width), ['2%', '93%']);
-  assert.match(meters[1].textContent, /每周紧张 93%/);
+  assert.match(meters[1].textContent, /每周紧张93%/);
 });
 
 test('zero usage with no reset stays distinct from an unavailable reading', async t => {
@@ -386,7 +387,7 @@ test('zero usage with no reset stays distinct from an unavailable reading', asyn
   const p = await openView(t, {capacity: {global: {used: 0, limit: 10, queued: 0}, agents: [
     {name: 'antigravity_claude', provider: 'antigravity', modes: [], used: 0, limit: 2, quota},
   ]}});
-  assert.match(p.get('lv-capacity').textContent, /Claude\/GPT · 5 小时已用 0%—/);
+  assert.match(p.get('lv-capacity').textContent, /Claude\/GPT 已用5 小时0%暂无重置时间/);
 });
 
 test('quota countdown handles minutes, days, missing and expired resets', () => {
@@ -404,10 +405,11 @@ test('refresh coalesces pending reads, and capacity uses the global pool, not fi
   const p = await openView(t, {capacity: pool});
   assert.equal(p.get('lv-counts').textContent, '运行中0排队0需处理0');
   const capacity = p.get('lv-capacity-btn'), slots = capacity.children.at(-1);
-  assert.equal(capacity.textContent, '槽位 2/10');
+  assert.equal(capacity.textContent, '全局槽位 2/10 · 排队 3');
   assert.equal(slots.children.length, 10);
   assert.equal(slots.children.filter(s => s.className === 'used').length, 2);
-  assert.match(p.get('lv-capacity').textContent, /全局并行 2\/10排队 3.*只读 · 沙箱开/);
+  assert.doesNotMatch(p.get('lv-capacity').textContent, /全局并行/);
+  assert.match(p.get('lv-capacity').textContent, /只读 · 沙箱开/);
   const refresh = p.get('lv-refresh');
   refresh.click();
   refresh.click();
