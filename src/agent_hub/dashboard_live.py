@@ -392,6 +392,39 @@ class LiveView:
         return matches
 
     # ---- snapshot -----------------------------------------------------------
+    @staticmethod
+    def _peaks(db, rows, since, now):
+        # Bucket maxima, not sums: two sequential runs in one bucket never overlap.
+        points = []
+        tasks = {row['id']: row for row in rows if row['state'] != 'queued'}
+        if not tasks:
+            return [0] * 48
+        marks = ','.join('?' for _ in tasks)
+        events = db.execute(
+            f"SELECT task_id, timestamp, json_extract(data, '$.state') AS phase FROM events "
+            f"WHERE task_id IN ({marks}) AND kind='state' ORDER BY seq", tuple(tasks))
+        starts, ends = {}, {}
+        for event in events:
+            if event['phase'] == 'running':
+                starts.setdefault(event['task_id'], event['timestamp'])
+            elif event['phase'] not in ACTIVE:
+                ends.setdefault(event['task_id'], event['timestamp'])
+        for ident, start in starts.items():
+            row = tasks[ident]
+            end = ends.get(ident, now if row['state'] in ACTIVE else row['updated'])
+            if start is not None and end > max(start, since):
+                points.extend([(max(start, since), 1), (end, -1)])
+        peaks = [0] * 48
+        active = cursor = 0
+        for at, delta in sorted(points):
+            bucket = min(47, int((at - since) * 48 / (now - since)))
+            while cursor < bucket:
+                cursor += 1
+                peaks[cursor] = active
+            active += delta
+            peaks[cursor] = max(active, peaks[cursor])
+        return peaks
+
     def snapshot(self, controller=None, hours=2):
         now = time.time()
         since = now - hours * 3600
@@ -406,6 +439,7 @@ class LiveView:
             finished = db.execute('SELECT * FROM tasks WHERE state NOT IN (%s) AND updated >= ?%s '
                                   'ORDER BY updated DESC LIMIT ?' % (marks, label),
                                   (*ACTIVE, since, *extra, MAX_ROWS)).fetchall()
+            peaks = self._peaks(db, active + finished, since, now)
             controllers = sorted(row[0] for row in db.execute(
                 "SELECT DISTINCT json_extract(data, '$.controller') FROM tasks WHERE (state IN (%s) OR updated >= ?) "
                 "AND json_extract(data, '$.controller') IS NOT NULL LIMIT 100" % marks, (*ACTIVE, since))
@@ -482,5 +516,6 @@ class LiveView:
                 attention_card['attention'] = reason
                 attention.append(attention_card)
         capacity.pop('active_workspaces', None)
-        return dict(generated_at=now, controller=controller, hours=hours, controllers=controllers,
+        return dict(generated_at=now, peaks=peaks, peaks_limited=max(len(active), len(finished)) >= MAX_ROWS,
+                    controller=controller, hours=hours, controllers=controllers,
                     capacity=capacity, attention=attention, running=running, queued=queued, recent=recent)

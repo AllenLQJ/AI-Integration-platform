@@ -289,3 +289,90 @@ dialog::backdrop { background: rgb(2 6 14 / 62%); }
   @keyframes lv-enter { from { opacity: 0; transform: translateY(12px) scale(.985); } }
   @keyframes lv-fade { from { opacity: 0; } to { opacity: 1; } }
 }
+
+/* V4 overview and compact rows */
+body { max-width:1280px; }
+.lv-bar { border:0; padding:8px 0; }
+.lv-bar h1::after { content:"实时"; font-size:14px; color:var(--muted); padding-left:10px; border-left:1px solid var(--edge); }
+.lv-overview,.lv-provider-tile,.lv-list { background:var(--panel); border:1px solid var(--line); border-radius:14px; }
+.lv-overview { display:block; padding:0; background:linear-gradient(120deg,color-mix(in srgb,var(--blue) 9%,var(--panel)),var(--panel) 70%); }
+.lv-graph { display:grid; grid-template-columns:clamp(110px,19vw,156px) 1fr; align-items:center; padding:6px 16px 5px 5px; gap:10px; }
+#lv-dial { position:relative; display:grid; justify-items:center; align-content:center; height:88px; padding-top:10px; }
+#lv-dial b { font-size:21px; }
+#lv-dial small { color:var(--muted); font-size:12px; }
+#lv-dial .lv-slots { position:absolute; width:86px; height:86px; top:1px; left:calc(50% - 43px); }
+#lv-dial i { position:absolute; width:6px; height:6px; left:40px; top:2px; transform-origin:3px 41px; }
+#lv-dial .lv-slots:has(i:nth-child(7)):not(:has(i:nth-child(12))) i { width:15px; left:35.5px; transform-origin:7.5px 41px; }
+#lv-trend { min-width:0; color:var(--muted); font-size:11px; }
+#lv-trend div { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; }
+#lv-trend b { color:var(--text); font-size:13px; }
+#lv-trend svg { display:block; width:100%; height:clamp(40px,5.2vh,74px); fill:none; stroke:var(--blue); stroke-width:2; background:repeating-linear-gradient(transparent 0 calc(33% - 1px),var(--line) calc(33% - 1px) 33%); }
+#lv-trend path { vector-effect:non-scaling-stroke; stroke-linejoin:round; }
+#lv-counts { display:grid; grid-template-columns:repeat(4,1fr); gap:0; padding:6px 0; border-top:1px solid var(--line); }
+#lv-counts span { justify-content:center; }
+#lv-counts span+span { border-left:1px solid var(--line); }
+#lv-counts .queued::before { background:#af97fa; }
+#lv-counts .recent::before { background:var(--green); }
+#lv-capacity-btn { width:auto; min-height:22px; font-size:13px; gap:4px; color:var(--blue); }
+#lv-providers { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,165px),1fr)); gap:9px; }
+.lv-provider-tile { padding:8px 11px; display:grid; gap:5px; font-size:12px; color:var(--muted); background:linear-gradient(155deg,color-mix(in srgb,var(--accent,var(--blue)) 10%,var(--panel)),var(--panel) 78%); }
+.lv-provider-tile div { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
+.lv-provider-tile strong { font-size:13px; color:var(--text); overflow-wrap:anywhere; }
+.lv-provider-tile b { margin-left:auto; color:var(--accent,var(--blue)); }
+.lv-provider-tile .lv-slots { width:100%; }
+.lv-provider-tile .lv-brand { width:17px; height:17px; }
+.lv-capacity { margin-top:7px; }
+.lv-heading { margin:8px 0 5px; }
+.lv-heading h2 { font-size:15px; }
+.lv-heading .n { font-size:12px; min-width:20px; padding:0 5px; }
+.lv-list > * + * { border-color:var(--line); }
+.lv-row { padding:5px 13px; min-height:39px; align-items:center; }
+.lv-card .lv-row { min-height:50px; }
+.lv-card .lv-summary { display:flex; flex-direction:column; align-items:stretch; gap:0; }
+.lv-card .lv-title,.lv-done .lv-title { font-weight:570; }
+.lv-card .lv-who,.lv-card .lv-sub { font-size:12px; max-width:100%; }
+.lv-card .lv-summary:has(.lv-sub) { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; color:var(--muted); }
+.lv-card .lv-title { display:block; color:var(--text); }
+.lv-card .lv-sub::before { content:' · '; }
+.lv-spark { display:flex; align-items:end; gap:2px; width:clamp(70px,15vw,135px); height:22px; }
+.lv-spark i { flex:1; background:var(--accent,var(--blue)); border-radius:3px; opacity:.78; }
+.lv-alert { background:color-mix(in srgb,var(--amber) 8%,transparent); }
+.lv-done .lv-who { margin-left:auto; }
+.lv-pill { border-color:transparent; font-size:12px; }
+.lv-time,.lv-foot { font-size:12px; }
+@media(max-width:570px) {
+  .lv-spark,.lv-bar h1::after,#lv-counts span::before { display:none; }
+  #lv-counts { font-size:12px; }
+  .lv-graph { gap:2px; padding-inline:0 10px; }
+  #lv-trend span:nth-child(even) { display:none; }
+  #lv-providers { grid-template-columns:repeat(3,minmax(0,1fr)); gap:5px; }
+  .lv-provider-tile { padding:7px; gap:4px; font-size:11px; }
+  .lv-provider-tile strong { font-size:11px; }
+  .lv-provider-tile div { gap:2px; }
+  .lv-provider-tile .lv-brand { display:none; }
+  .lv-provider-tile b { width:100%; }
+  .lv-card .lv-summary:has(.lv-sub) { display:flex; }
+  .lv-card .lv-sub::before { content:none; }
+  .lv-row { padding-inline:8px; }
+}
+@media(max-width:380px) {
+  #lv-counts { grid-template-columns:1fr 1fr; }
+  .lv-provider-tile .lv-slots { gap:1px; }
+}
+#lv-trend .lv-shade { stroke:none; fill:var(--blue); opacity:.13; }
+.lv-done .lv-time { width:46px; }
+.lv-card .lv-row { padding-block:4px; }
+.lv-heading:has(+ .lv-list .lv-card)::after { content:'近 2 分钟活动　·　已用 / 上限'; font-size:12px; color:var(--muted); }
+@media(min-width:571px) {
+  section:has(> .lv-list > .lv-alert:only-child) { display:flex; align-items:center; gap:9px; margin-top:8px; padding:0 12px; background:color-mix(in srgb,var(--amber) 9%,var(--bg)); border:1px solid color-mix(in srgb,var(--amber) 20%,transparent); border-radius:11px; }
+  .lv-heading:has(+ .lv-list > .lv-alert:only-child) { margin:0; color:var(--amber); }
+  .lv-heading:has(+ .lv-list > .lv-alert:only-child) h2 { font-size:13px; gap:5px; }
+  .lv-list:has(> .lv-alert:only-child) { flex:1; min-width:0; background:none; border:none; }
+  .lv-alert:only-child { box-shadow:none; padding:4px; min-height:36px; background:none; }
+  .lv-alert:only-child .lv-summary { display:flex; align-items:center; gap:8px; }
+  .lv-alert:only-child .lv-title { max-width:65%; }
+  .lv-alert:only-child .lv-sub { color:var(--muted); }
+}
+@media(max-width:570px) {
+  .lv-heading:has(+ .lv-list .lv-card)::after { content:'已用 / 上限'; }
+}

@@ -62,6 +62,17 @@ class LiveEndpointTests(unittest.TestCase):
         status, _, body = self.request('/dashboard/api/v1/live' + query, headers={'Cookie': self.cookie(), 'Origin': self.origin})
         return status, (json.loads(body) if status == 200 else body)
 
+    def test_peak_counts_only_overlapping_runs(self):
+        from agent_hub.dashboard_live import LiveView
+        rows = []
+        with self.service.store.connection(write=True) as db:
+            for i, (start, end) in enumerate([(1, 12), (2, 3), (4, 5), (6, 7)]):
+                rows.append(dict(id=str(i), state='succeeded', updated=end))
+                db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
+                           (str(i), 'state', json.dumps(dict(state='running')), start))
+            peaks = LiveView._peaks(db, rows, 0, 480)
+            self.assertEqual(peaks[:3], [2, 1, 0])
+
     def test_capacity_shows_cached_quota_without_waiting_for_the_source(self):
         status, data = self.live()
         self.assertNotIn('quota', data['capacity']['agents'][0], 'disabled quota adds no field')

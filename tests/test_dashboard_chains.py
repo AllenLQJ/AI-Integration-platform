@@ -46,6 +46,17 @@ class DashboardChainsTests(unittest.TestCase):
         work_items.attach(wid, target['id'], 'development', None, 'dev-%d' % self.counter)
         work_items.attach(wid, review['id'], 'review', target['id'], 'rev-%d' % self.counter)
 
+    def test_daily_counts_respect_filters_and_terminal_state(self):
+        for state in ('succeeded', 'failed'):
+            task = self.create('match')
+            self.store.finish(task['id'], state, {})
+        self.create('match')
+        self.store.finish(self.create('unrelated')['id'], 'succeeded', {})
+        days = self.chains.chains(since=0, q='match')['daily']
+        self.assertEqual(len(days), 14)
+        self.assertEqual(days[-1]['succeeded'], 1)
+        self.assertEqual(days[-1]['other'], 1)
+
     def test_history_filters_whole_chains_before_paging_and_counts_submissions_in_window(self):
         old = self.create('old')
         self.dates(old, 5)

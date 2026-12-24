@@ -3,6 +3,7 @@
 A request scans only graph metadata once. Conversation/result reads are limited
 by the displayed-node cap; no adapters, scheduler or controller writes are used.
 """
+import datetime
 import heapq
 import sqlite3
 import threading
@@ -271,7 +272,22 @@ class DashboardChains:
         if since is not None:
             # Keep complete chains navigable. Count executions by submission date as in overview.
             work = self._latest_work_status(c['latest'] for c in matching)
-            states = [tasks[i]['state'] for c in matching for i in c['members'] if tasks[i]['created'] >= since]
+            today = datetime.date.today()
+            first = today - datetime.timedelta(days=13)
+            daily = {first + datetime.timedelta(days=i): dict(succeeded=0, other=0) for i in range(14)}
+            states = []
+            for component in matching:
+                for ident in component['members']:
+                    task = tasks[ident]
+                    if task['created'] < since:
+                        continue
+                    states.append(task['state'])
+                    if task['state'] in TERMINAL:
+                        day = datetime.date.fromtimestamp(task['created'])
+                        if day in daily:
+                            daily[day]['succeeded' if task['state'] == 'succeeded' else 'other'] += 1
+            result['daily'] = [dict(date=d.isoformat(), **values) for d, values in daily.items()
+                               if since < datetime.datetime.combine(d + datetime.timedelta(days=1), datetime.time()).timestamp()]
             result['summary'] = dict(chains=len(matching), executions=len(states),
                                      finished=sum(s in TERMINAL for s in states), succeeded=states.count('succeeded'),
                                      attention=sum(work.get(c['latest']) in OVERVIEW_REVIEW
@@ -302,7 +318,6 @@ class DashboardChains:
 
     def overview(self, today=None, days=OVERVIEW_DAYS):
         """Aggregate counts only: no prompts beyond chain titles, no paths, no sessions."""
-        import datetime
         import statistics
         tasks, components, _ = self._snapshot()
         latest = [component['latest'] for component in components]

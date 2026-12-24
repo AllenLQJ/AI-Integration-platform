@@ -107,7 +107,10 @@ function renderPanel(host, data, inspect, all = false) {
     const text = el('span','hs-description',step.text);
     text.title = step.text;
     if (all) text.append(el('small','', [time.title,step.task.agent,step.status].filter(Boolean).join(' · ')));
-    row.append(el('i',step.tone), time, el('span','',step.name), text);
+    const label = step.verdict ? step.status.replace('审核', step.name) : step.name;
+    row.title = step.text;
+    row.setAttribute('aria-label', [step.name, time.textContent, step.text].join(' · '));
+    row.append(el('i',step.tone), time, el('span','',all ? step.name : label), text);
     timeline.append(row);
   }
   if (all) timeline.classList.add('hs-full');
@@ -118,7 +121,8 @@ function renderPanel(host, data, inspect, all = false) {
   expand.setAttribute('aria-expanded', String(all));
   actions.append(expand, button('hs-link','关系图 ›', () => inspect(data.chain.id,'graph')),
     button('hs-link','协作对话 ›', () => inspect(data.chain.id,'messages')));
-  host.replaceChildren(summary, el('h3','',all ? '执行记录' : '关键节点'), timeline);
+  if (all) host.replaceChildren(summary, el('h3','','执行记录'), timeline);
+  else host.replaceChildren(timeline, summary);
   if (data.truncated) host.append(el('p','hs-info','部分记录已截断，仅展示已载入内容。'));
   host.append(actions);
 }
@@ -136,9 +140,45 @@ function makeRow(task, open, toggle) {
   const [label, tone] = chainStatus(task);
   const time = el('time','',stamp(task.updated));
   time.title = new Date(task.updated * 1000).toLocaleString('zh-CN');
-  row.append(branch(), main, el('span','hs-badge '+tone,label), time, el('i','hs-arrow'));
+  const trail = el('span','hs-trail');
+  trail.title = '最近执行状态（按提交顺序）';
+  for (const state of (task.member_states || []).slice(-4)) {
+    const dot = el('i',state === 'succeeded' ? 'green' : ['running','queued'].includes(state) ? 'blue' : 'amber');
+    dot.title = stateLabel({state});
+    trail.append(dot);
+  }
+  row.append(branch(), main, trail, el('span','hs-badge '+tone,label), time, el('i','hs-arrow'));
   article.append(row);
   return article;
+}
+
+function dailyChart(stats, daily, rate) {
+  const dial = el('div','hs-ring');
+  dial.style.setProperty('--rate', stats.finished ? rate : '0%');
+  dial.append(el('b','',rate), el('small','','执行成功率'));
+  const graph = el('div','hs-days-graph');
+  const caption = el('div','hs-caption');
+  caption.append(el('b','', Number($('hs-days').value) ? '每日执行' : '近 14 天执行'),
+    el('span','green','● 成功'),el('span','amber','● 其他终态'));
+  const bars = el('div','hs-bars');
+  const max = Math.max(1, ...daily.map(d => d.succeeded + d.other));
+  for (const day of daily) {
+    const bar = el('div');
+    bar.title = day.date + ' · 成功 ' + day.succeeded + ' · 其他终态 ' + day.other;
+    for (const key of ['other','succeeded']) {
+      const piece = el('i',key);
+      piece.style.height = 100 * day[key] / max + '%';
+      bar.append(piece);
+    }
+    bars.append(bar);
+  }
+  const dates = el('div','hs-axis');
+  daily.forEach(({date},i) => {
+    if (!(i % Math.ceil(daily.length / 4)) || i === daily.length-1)
+      dates.append(el('span','',date.slice(5).replace('-', '/')));
+  });
+  graph.append(caption,bars,dates);
+  $('hs-chart').replaceChildren(dial,graph);
 }
 
 export function createHistory({api, inspect, change, page, fail, overview, refresh}) {
@@ -157,6 +197,8 @@ export function createHistory({api, inspect, change, page, fail, overview, refre
     key = signature = selected = panel = response = null;
     gate.invalidate();
     $('hs-list').replaceChildren();
+    $('hs-chart').replaceChildren();
+    $('hs-total').textContent = '';
     $('hs-stats').textContent = '正在读取…';
     $('hs-prev').disabled = $('hs-next').disabled = true;
     home.scrollTop = 0;
@@ -211,8 +253,10 @@ export function createHistory({api, inspect, change, page, fail, overview, refre
         item.append(el('b',cls,value));
         return item;
       };
+      dailyChart(stats, data.daily || [], rate);
+      $('hs-total').textContent = stats.chains;
       $('hs-stats').replaceChildren(metric('任务链',stats.chains),metric('执行',stats.executions+' 次'),
-        metric('执行成功率',rate,'green'),metric('待处理',stats.attention,stats.attention ? 'amber' : ''));
+        metric('成功',stats.succeeded,'green'),metric('待处理',stats.attention,stats.attention ? 'amber' : ''));
       $('hs-stats').title = '按更新时间筛选任务链，按提交时间统计链内执行。成功率仅计已结束的执行。';
       $('hs-page').textContent = `${Math.floor(offset/30)+1} / ${Math.max(1,Math.ceil(stats.chains/30))}`;
     }

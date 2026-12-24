@@ -268,6 +268,8 @@ test('running cards keep the chosen task, steps and explicit collapse across pol
   const b = work('b', {steps, message: {text: '第二个任务的进展'}});
   const p = await openView(t, {running: [a, b]});
   const main = p.get('lv-main');
+  assert.equal(p.get('run-a').attrs['aria-expanded'], 'false');
+  p.get('run-a').click();
   assert.match(main.textContent, /窄栏列表Codex01:13 \/ 15:00当前步骤步骤6/);
   assert.doesNotMatch(main.textContent, /步骤4|第二个任务的进展/);
   assert.match(main.textContent, /步骤5.*最近 6 步/);
@@ -287,9 +289,10 @@ test('running cards keep the chosen task, steps and explicit collapse across pol
   p.get('run-b').click();
   p.tick();
   await p.reply({running: [a]});
-  assert.equal(p.get('run-a').attrs['aria-expanded'], 'true');
+  assert.equal(p.get('run-a').attrs['aria-expanded'], 'false');
   p.tick();
   await p.reply({running: [work('c', {created: Date.now() / 1000 - 360})]});
+  p.get('run-c').click();
   assert.match(main.textContent, /尚未上报过程事件.*无新事件/);
   assert.doesNotMatch(main.textContent, /null|undefined|最近步骤/);
 });
@@ -304,7 +307,9 @@ test('recent rows show three initially, preserve show-all, and distinguish follo
   const attention = [{...recent[2], id: 'f', attention: '审核未通过', verdict: 'FAIL', answer_head: '用例未覆盖'}];
   const p = await openView(t, {recent, attention});
   const main = p.get('lv-main');
-  assert.match(main.textContent, /需处理1.*用例未覆盖未通过.*最近完成5查看全部/);
+  p.win.innerHeight = 560;
+  p.win.dispatchEvent(new Event('resize'));
+  assert.match(main.textContent, /需处理1.*用例未覆盖未通过.*最近完成5另有 2 项/);
   assert.match(main.textContent, /任务 aCodex通过.*任务 bCodex已跟进.*任务 cCodex完成/);
   assert.doesNotMatch(main.textContent, /任务 d/);
   p.get('lv-all').click();
@@ -333,6 +338,7 @@ test('task details are on demand, track completion, and ignore a late reply from
   assert.match(p.get('lv-detail-card').textContent, /排队原因等待调度/);
   p.get('lv-close').click();
   assert.ok(requests[0].signal.aborted);
+  p.get('run-a').click();
   p.get('detail-a').click();
   assert.equal(p.get('lv-task-id').textContent, 'a');
   requests[1].resolve({task: {id: 'a', workspace_label: 'dev'}, messages: [{source: 'task.prompt', text: '原始指令'}]});
@@ -407,9 +413,9 @@ test('refresh coalesces pending reads, and capacity uses the global pool, not fi
     {name: 'codex', used: 1, limit: 4, queued: 2, modes: ['read_only'], os_sandbox: true},
   ]};
   const p = await openView(t, {capacity: pool});
-  assert.equal(p.get('lv-counts').textContent, '运行中0排队0需处理0');
-  const capacity = p.get('lv-capacity-btn'), slots = capacity.children[1];
-  assert.equal(capacity.textContent, '全局槽位 2/10 · 排队 3');
+  assert.equal(p.get('lv-counts').textContent, '运行中0排队0最近完成0需处理0');
+  const capacity = p.get('lv-dial'), slots = capacity.firstChild;
+  assert.equal(capacity.title, '全局槽位 2/10 · 排队 3');
   assert.equal(slots.children.length, 10);
   assert.equal(slots.children.filter(s => s.className === 'used').length, 2);
   assert.doesNotMatch(p.get('lv-capacity').textContent, /全局并行/);
@@ -486,7 +492,7 @@ test('capacity keeps a manual collapse across refresh and colors slots by provid
   const capacity = {global: {used: 3, limit: 10}, agents};
   const p = await openView(t, {capacity});
   const btn = p.get('lv-capacity-btn'), panel = p.get('lv-capacity');
-  assert.deepEqual(btn.children[1].children.slice(0, 3).map(el => el.attrs['data-provider']),
+  assert.deepEqual(p.get('lv-dial').firstChild.children.slice(0, 3).map(el => el.attrs['data-provider']),
     ['antigravity', 'codex', 'muse']);
   assert.equal(panel.children.length, 4);
   btn.click();
@@ -495,7 +501,7 @@ test('capacity keeps a manual collapse across refresh and colors slots by provid
   p.tick();
   await p.reply({capacity: {...capacity, global: {used: 4, limit: 10}}});
   assert.equal(panel.hidden, true);
-  assert.equal(btn.textContent, '全局槽位 4/10');
+  assert.equal(p.get('lv-dial').title, '全局槽位 4/10 · 排队 0');
   btn.click();
   assert.equal(panel.hidden, false);
   assert.equal(btn.attrs['aria-expanded'], 'true');

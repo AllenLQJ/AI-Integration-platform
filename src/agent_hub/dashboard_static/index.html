@@ -22,8 +22,8 @@
         <button id="hs-refresh" title="刷新" aria-label="刷新"><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M21 10a9 9 0 1 0-.4 5"/></svg></button>
       </header>
       <div class="hs-overview">
+        <div id="hs-chart"></div>
         <div id="hs-stats" role="status">正在读取…</div>
-        <button id="hs-overview" class="hs-link"><svg viewBox="0 0 24 24"><path d="m2 18 7-8 5 4 8-10"/></svg>统计总览 ›</button>
       </div>
       <div class="hs-controls">
         <label><svg viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
@@ -31,7 +31,7 @@
         <select id="hs-state" aria-label="执行状态"></select>
         <select id="hs-agent" aria-label="执行器"><option value="">全部执行器</option></select>
       </div>
-      <div class="hs-heading"><h2 id="hs-heading">最近更新</h2><button id="hs-order">按时间排序 ↓</button></div>
+      <div class="hs-heading"><h2 id="hs-heading">最近更新</h2><span id="hs-total"></span><button id="hs-overview" class="hs-link"><svg viewBox="0 0 24 24"><path d="m2 18 7-8 5 4 8-10"/></svg>统计总览 ›</button><button id="hs-order">按时间排序 ↓</button></div>
       <div id="hs-list" aria-live="off"></div>
       <footer><span>本机只读</span><button id="hs-prev" disabled>上一页</button><span id="hs-page"></span><button id="hs-next" disabled>下一页 ›</button></footer>
     </div>
