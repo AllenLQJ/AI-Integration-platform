@@ -1,5 +1,6 @@
 // Live view for a side pane next to the controller chat: one page, no per-chain navigation.
 import {createAPI, consumeTicket, APIError} from './api.mjs';
+import {stateLabel, verificationLabel} from './status_labels.mjs';
 
 export const POLL_MS = 3000, POLL_IDLE_MS = 15000, POLL_ERROR_MS = 5000, STALL_SECONDS = 300;
 const RELATIONS = {development: '开发', review: '审核', rework: '返工', continuation: '续接', switch: '换执行器', linked: '关联'};
@@ -17,7 +18,7 @@ export function stepText(step) {
   if (!step) return '';
   const target = step.target && step.target !== step.tool ? ` ${step.target}` : '';
   const exit = Number.isInteger(step.exit_code) && step.exit_code !== 0 ? ` → exit ${step.exit_code}` : '';
-  return `${step.tool || step.kind}${target}${exit}`;
+  return `${step.tool || step.kind || ''}${target}${exit}`;
 }
 export function counts(data) {
   return {running: data.running?.length || 0, queued: data.queued?.length || 0, attention: data.attention?.length || 0};
@@ -63,81 +64,143 @@ function h(tag, attrs = {}, ...children) {
   return el;
 }
 
-function header(card, models) {
-  const model = models.get(card.agent);
-  return h('div', {class: 'lv-row'},
-    h('span', {class: 'lv-who'}, card.agent),
-    model ? h('span', {class: 'lv-tag'}, model) : null,
-    card.relation ? h('span', {class: `lv-tag ${card.relation === 'review' ? 'review' : 'dev'}`}, relationLabel(card.relation)) : null,
-    h('span', {class: 'lv-tag'}, MODES[card.mode] || card.mode),
-    card.related_task_id ? h('span', {class: 'lv-tag'}, `← ${shortId(card.related_task_id)}`) : null,
-    h('span', {class: 'lv-time mono'}, `${duration(card.elapsed)} / ${duration(card.timeout_seconds)}`));
+const AGENTS = {codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude', muse: 'Muse', grok: 'Grok'};
+const nameOf = card => AGENTS[card.agent] || card.agent || '未记录';
+// Keep the original prompt available on hover and in the detail sheet.
+function titleOf(card) {
+  const title = card.title || shortId(card.id) || '未命名任务';
+  return title.replace(/^(?:#{1,6}|[-*])\s+/, '').replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/`([^`]+)`/g, '$1').trim() || title;
+}
+const elapsed = seconds => duration(seconds).replace(/^(\d):(\d\d)$/, '0$1:$2');
+function clock(at, seconds = true) {
+  if (!Number.isFinite(at)) return '–';
+  const date = new Date(at * 1000);
+  return [date.getHours(), date.getMinutes(), ...(seconds ? [date.getSeconds()] : [])]
+    .map(value => String(value).padStart(2, '0')).join(':');
 }
 
-function branchLine(branch) {
-  if (!branch) return null;
-  const name = String(branch.name).replace(/^(hub\/)([0-9a-f]{8})[0-9a-f]{24}$/, '$1$2');
-  const parts = [`⎇ ${name}`];
-  if (branch.baseline) parts.push(`← ${branch.baseline}`);
-  if (Number.isInteger(branch.commits)) parts.push(`${branch.commits} commit`);
-  const line = h('div', {class: 'lv-branch'}, parts.join(' · '));
-  if (Number.isInteger(branch.files)) {
-    line.append(' · ', h('span', {class: 'add'}, `+${branch.insertions}`), ' ', h('span', {class: 'del'}, `−${branch.deletions}`),
-      ` · ${branch.files} files${branch.new_files ? `（${branch.new_files} 个新文件）` : ''}`,
-      branch.file_names?.length ? ` (${branch.file_names.join(', ')})` : '');
-  }
-  return line;
-}
-
-export function runningCard(card, models, now) {
-  const stalled = isStalled(card, now);
-  const el = h('article', {class: `lv-card${card.relation === 'review' ? ' review' : ''}${stalled ? ' stalled' : ''}`}, header(card, models));
-  const progress = h('div', {class: 'lv-progress'}, h('i'));
-  if (card.timeout_seconds > 0) progress.firstChild.style.width = `${Math.min(100, (card.elapsed / card.timeout_seconds) * 100)}%`;
-  el.append(progress, h('div', {class: 'lv-title'}, card.title));
-  const step = card.current || card.steps?.at(-1);
-  if (step) {
-    el.append(h('div', {class: 'lv-now'}, h('span', {class: 'tool'}, card.current ? '● 正在' : '✓ 最近'),
-      h('span', {}, stepText(step))));
-  }
-  if (card.message?.text) el.append(h('div', {class: 'lv-say'}, h('span', {class: 'lbl'}, '最新发言'), card.message.text));
-  if (!step && !card.message) el.append(h('div', {class: 'lv-warnline lv-faint'}, '该执行器尚未上报过程事件'));
-  const branch = branchLine(card.branch);
-  if (branch) el.append(branch);
-  if (stalled) el.append(h('div', {class: 'lv-warnline'}, `⚠ 已 ${duration(now - (card.last_event_at || card.created))} 无新事件`));
-  if (card.steps?.length > 1) {
-    el.append(h('details', {}, h('summary', {}, `最近 ${card.steps.length} 步`),
-      h('ul', {class: 'lv-steps'}, card.steps.map(s => h('li', {class: 'lv-step'},
-        h('span', {class: s.status === 'started' ? 's-run' : s.status === 'failed' ? 's-bad' : 's-ok'},
-          s.status === 'started' ? '●' : s.status === 'failed' ? '✗' : '✓'), stepText(s))))));
-  }
+function icon(name, cls = '') {
+  const svg = tag => document.createElementNS('http://www.w3.org/2000/svg', tag);
+  const el = svg('svg'), use = svg('use');
+  el.setAttribute('class', 'lv-icon ' + cls);
+  el.setAttribute('aria-hidden', 'true');
+  use.setAttribute('href', '#i-' + name);
+  el.append(use);
   return el;
 }
 
-function attentionRow(card) {
-  const detail = [card.verdict ? `${card.verdict}${card.blocking_findings ? ` · ${card.blocking_findings} 条 P0/P1` : ''}` : null,
-    card.error_code, card.error || card.answer_head].filter(Boolean).join(' · ');
-  return h('div', {class: 'lv-alert'}, h('span', {class: 'icon'}, '⚠'),
-    h('div', {class: 'body'}, h('b', {}, card.attention), ` · ${card.agent} · ${relationLabel(card.relation)} · `, card.title,
-      detail ? h('div', {class: 'lv-dim'}, detail) : null),
-    h('span', {class: 'lv-faint mono'}, shortId(card.id)));
+function action(id, cls, click, ...children) {
+  const button = h('button', {id, class: cls, type: 'button'}, ...children);
+  button.addEventListener('click', click);
+  return button;
 }
 
-function recentRow(card) {
-  const failing = FAILING_VERDICTS.has(card.verdict);
-  const resolved = resolutionLabel(card.resolution);
-  const hint = [card.answer_head, card.error, resolved?.hint].filter(Boolean).join(' · ');
-  return h('div', {class: 'lv-done', title: hint || null}, h('span', {class: card.state === 'succeeded' ? 'ok' : 'warn'}, card.state === 'succeeded' ? '✓' : '•'),
-    h('b', {}, card.agent), h('span', {class: 'lv-tag'}, relationLabel(card.relation) || MODES[card.mode] || card.mode),
-    h('span', {class: 't'}, card.title),
-    card.verdict ? h('span', {class: failing ? 'bad' : 'ok'}, card.verdict) : null,
-    resolved ? h('span', {class: 'lv-tag resolved', title: resolved.hint}, resolved.text) : null,
-    h('span', {class: 'meta mono'}, `${duration(card.duration)} · ${new Date(card.updated * 1000).toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})}`));
+function toggle(id, open, label, click) {
+  const button = action(id, 'lv-link', click, label, icon('chevron', open ? 'up' : ''));
+  button.setAttribute('aria-expanded', String(open));
+  return button;
 }
 
-function section(title, items, render) {
+function status(card) {
+  const resolution = resolutionLabel(card.resolution);
+  if (resolution) return {...resolution, tone: 'run'};
+  if (card.state === 'waiting_for_user') return {text: '待介入', tone: 'warn'};
+  if (card.state === 'failed') return {text: '执行失败', tone: 'warn'};
+  if (card.state === 'timed_out') return {text: '已超时', tone: 'warn'};
+  if (card.state === 'interrupted') return {text: '已中断', tone: 'warn'};
+  if (card.state === 'delivery_unknown') return {text: '投递未确认', tone: 'warn'};
+  if (card.merge_blocked) return {text: '合并受阻', tone: 'warn'};
+  if (FAILING_VERDICTS.has(card.verdict)) return {text: '未通过', tone: 'warn'};
+  if (card.state === 'succeeded') return {text: card.verdict === 'PASS' ? '通过' : '完成', tone: 'ok'};
+  return {text: card.state === 'cancelling' ? '取消中' : stateLabel(card), tone: 'muted'};
+}
+
+function summary(card, extra, sub, model) {
+  return h('span', {class: 'lv-summary'}, h('span', {class: 'lv-title', title: card.title}, titleOf(card)),
+    extra && h('span', {class: 'lv-who', title: model || extra}, extra), sub && h('span', {class: 'lv-sub', title: sub}, sub));
+}
+
+function taskRow(card, group, show) {
+  const {text, tone, hint} = status(card);
+  const row = (...children) => action(group + '-' + card.id, 'lv-row lv-' + group, () => show(card), ...children);
+  const pill = h('span', {class: 'lv-pill ' + tone, title: hint || card.attention || card.verdict}, text);
+  if (group === 'alert') {
+    const reason = card.error || card.message?.text || card.answer_head || card.error_code || card.attention;
+    const sub = [card.blocking_findings && `${card.blocking_findings} 条 P0/P1`, reason].filter(Boolean).join(' · ');
+    return row(icon('alert', 'lv-mark warn'), summary(card, null, sub), pill, icon('chevron', 'lv-arrow'));
+  }
+  if (group === 'queued') {
+    return row(icon('clock', 'lv-mark muted'), summary(card, nameOf(card)),
+      h('span', {class: 'lv-reason', title: card.queue_reason},
+        card.queue_reason === '等待同目录的任务释放' ? '等待工作区' : card.queue_reason),
+      h('span', {class: 'lv-time', title: '已等待'}, elapsed(card.waiting)));
+  }
+  const ok = card.state === 'succeeded' && tone !== 'warn';
+  return row(icon(ok ? 'check' : 'alert', 'lv-mark ' + (ok ? 'ok' : 'warn')), summary(card, nameOf(card)), pill,
+    h('span', {class: 'lv-time', title: '用时 ' + duration(card.duration)}, clock(card.updated, false)));
+}
+
+function branchLine(branch) {
+  if (!branch?.name) return null;
+  const name = branch.name.replace(/^(hub\/)([0-9a-f]{8})[0-9a-f]{24}$/, '$1$2');
+  return h('div', {class: 'lv-branch'},
+    h('span', {class: 'lv-code', title: branch.name}, icon('branch'), name),
+    Number.isInteger(branch.files) && `${branch.files} 个文件`,
+    Number.isInteger(branch.insertions) && h('span', {class: 'add'}, '+' + branch.insertions),
+    Number.isInteger(branch.deletions) && h('span', {class: 'del'}, '−' + branch.deletions));
+}
+
+function fields(...pairs) {
+  const items = pairs.filter(([, value]) => value != null && value !== false && value !== '');
+  return items.length ? h('dl', {class: 'lv-fields'}, ...items.flatMap(([label, value]) => [
+    h('dt', {}, label), h('dd', {class: typeof value === 'string' ? 'lv-value' : null}, value)])) : null;
+}
+
+function progress(card) {
+  const step = card.current || card.steps?.at(-1);
+  return fields([card.current ? '当前步骤' : '最近步骤', stepText(step)],
+    ['最近进展', card.message?.text], ['代码改动', branchLine(card.branch)]);
+}
+
+function stepsList(steps = [], full = false) {
+  if (!steps.length) return null;
+  return h('ul', {class: 'lv-steps' + (full ? ' full' : '')}, (full ? steps : steps.slice(-2)).map(step => {
+    const [mark, tone, label] = {
+      started: ['circle', 'run', '执行中'], completed: ['check', 'ok', '已完成'], failed: ['alert', 'bad', '失败'],
+    }[step.status] || ['circle', 'muted', '状态未知'];
+    const text = stepText(step);
+    return h('li', {class: 'lv-step'}, icon(mark, tone), h('time', {}, clock(step.at)),
+      h('span', {class: 'lv-activity', title: label + ' · ' + text}, h('span', {class: 'sr-only'}, label), text));
+  }));
+}
+
+export function runningCard(card, models, now, ui = {open: card.id}) {
+  const open = ui.open === card.id, full = ui.steps === card.id, stalled = isStalled(card, now);
+  const timing = [elapsed(card.elapsed), card.timeout_seconds > 0 && elapsed(card.timeout_seconds)].filter(Boolean).join(' / ');
+  const who = [nameOf(card), relationLabel(card.relation) || MODES[card.mode], card.state === 'cancelling' && '取消中']
+    .filter(Boolean).join(' · ');
+  const header = action('run-' + card.id, 'lv-row', () => ui.expand?.(open ? null : card.id),
+    icon(stalled ? 'alert' : 'pulse', 'lv-mark ' + (stalled ? 'warn' : 'run')), summary(card, who, null, models.get(card.agent)),
+    h('span', {class: 'lv-time', title: '已用时间 / 超时上限'}, timing), icon('chevron', 'lv-arrow ' + (open ? 'up' : 'down')));
+  header.setAttribute('aria-expanded', String(open));
+  const el = h('article', {class: 'lv-card' + (open ? ' open' : '') + (stalled ? ' stalled' : '')}, header);
+  if (!open) return el;
+  const count = card.steps?.length || 0;
+  el.append(h('div', {class: 'lv-body'}, progress(card),
+    !count && !card.current && !card.message?.text && h('div', {class: 'lv-dim'}, '尚未上报过程事件'),
+    stalled && h('div', {class: 'lv-warnline'}, `已 ${duration(now - (card.last_event_at || card.created))} 无新事件`),
+    stepsList(card.steps, full),
+    h('div', {class: 'lv-actions'},
+      count > 2 && toggle('steps-' + card.id, full, full ? '收起步骤' : `最近 ${count} 步`, () => ui.more?.(full ? null : card.id)),
+      action('detail-' + card.id, 'lv-link', () => ui.show?.(card), '查看详情', icon('chevron')))));
+  return el;
+}
+
+function section(title, items, render, more = null, limit = items.length) {
   if (!items.length) return null;
-  return h('section', {}, h('h2', {}, title, h('span', {class: 'n'}, items.length)), items.map(render));
+  return h('section', {}, h('div', {class: 'lv-heading'}, h('h2', {}, title, h('span', {class: 'n'}, items.length)), more),
+    h('div', {class: 'lv-list'}, items.slice(0, limit).map(render)));
 }
 
 function capacityPanel(capacity) {
@@ -159,12 +222,56 @@ function capacityPanel(capacity) {
   return [head, ...rows];
 }
 
+function slotBar({used, limit}) {
+  // One segment per slot for small pools, a bounded proportional meter for larger ones.
+  const n = Math.max(0, Math.min(limit, 16));
+  const busy = limit > 0 ? Math.round(used / limit * n) : 0;
+  return h('span', {class: 'lv-slots', 'aria-hidden': 'true'},
+    Array.from({length: n}, (_, i) => h('i', {class: i < busy ? 'used' : null})));
+}
+
+function detailCard(card, model) {
+  const branch = card.branch;
+  const meta = [nameOf(card), model, relationLabel(card.relation), MODES[card.mode] || card.mode].filter(Boolean);
+  const resolution = resolutionLabel(card.resolution);
+  const stamp = value => Number.isFinite(value) && new Date(value * 1000).toLocaleString('zh-CN', {hour12: false});
+  return [
+    h('h3', {}, titleOf(card)),
+    fields(['执行器', meta.join(' · ')], ['主控', card.controller],
+      ['执行状态', card.state === 'cancelling' ? '取消中' : stateLabel(card)],
+      ['需处理', card.attention], ['排队原因', card.queue_reason],
+      ['审核结果', [card.verdict, card.blocking_findings && `${card.blocking_findings} 条 P0/P1`].filter(Boolean).join(' · ')],
+      ['处理记录', resolution && resolution.text + ' · ' + resolution.hint],
+      ['风险提示', [card.merge_blocked && '合并被阻断', card.quarantined && '工作区已隔离'].filter(Boolean).join(' · ')],
+      ['错误信息', [card.error_code, card.error].filter(Boolean).join(' · ')], ['结果摘要', card.answer_head],
+      ['创建时间', stamp(card.created)], ['更新时间', stamp(card.updated)],
+      [card.waiting != null ? '已等候' : '耗时', elapsed(card.waiting ?? card.elapsed ?? card.duration)],
+      ['超时上限', card.timeout_seconds > 0 && elapsed(card.timeout_seconds)],
+      ['关联任务', card.related_task_id], ['工作项', card.work_item_id]),
+    progress(card),
+    fields(['分支基线', branch?.baseline], ['提交次数', branch?.commits],
+      ['新增文件', branch?.new_files], ['文件示例', branch?.file_names?.join('、')]),
+    stepsList(card.steps, true),
+  ].filter(Boolean);
+}
+
+function report({task, messages}) {
+  const content = [fields(['工作区', task.workspace_label], ['验收状态', verificationLabel(task)])];
+  for (const [key, label] of [['task.result.error', '错误详情'], ['task.result', '执行结果'], ['task.prompt', '任务指令']]) {
+    const message = messages.find(m => m.source === key);
+    if (message?.text) content.push(h('details', {open: key !== 'task.prompt'},
+      h('summary', {}, label + (message.completeness === 'truncated' ? '（已截断）' : '')), h('p', {}, message.text)));
+  }
+  return content.filter(Boolean);
+}
+
 export function start({api = createAPI(), win = window} = {}) {
   const doc = win.document, $ = id => doc.getElementById(id);
   const params = new URLSearchParams(win.location.search);
   const state = {controller: params.get('controller') || '', hours: params.get('hours') || '2'};
   let timer, pending, ready = false, expired = false, lastUpdate = -Infinity;
-  $('lv-hours').value = ['1', '2', '6', '24'].includes(state.hours) ? state.hours : '2';
+  if (!['1', '2', '6', '24'].includes(state.hours)) state.hours = '2';
+  $('lv-hours').value = state.hours;
   const models = new Map();
 
   function syncURL() {
@@ -174,11 +281,73 @@ export function start({api = createAPI(), win = window} = {}) {
     const query = next.toString();
     win.history.replaceState(null, '', `${win.location.pathname}${query ? `?${query}` : ''}`);
   }
+  let optionsKey, countsKey, poolKey, listKey, snapshot;
+  const dialog = $('lv-detail');
+  let selected, origin, detailRequest;
+  const ui = {
+    open: undefined, steps: null, all: false,
+    expand(id) { ui.open = id; ui.steps = null; drawList(); },
+    more(id) { ui.steps = id; drawList(); },
+    show(card) {
+      origin = doc.activeElement?.id;
+      $('lv-task-id').textContent = card.id;
+      $('lv-copy').textContent = '复制编号';
+      updateDetail(card);
+      dialog.showModal();
+      $('lv-detail-card').parentElement.scrollTop = 0;
+    },
+  };
+
+  // Only an explicit open reads the transcript. Reuse the live snapshot for progress,
+  // and fetch the final answer once if the task finishes while the dialog is open.
+  async function updateDetail(card) {
+    const previous = selected;
+    selected = card;
+    $('lv-detail-card').replaceChildren(...detailCard(card, models.get(card.agent)));
+    if (previous && previous.id === card.id && previous.state === card.state) return;
+    detailRequest?.abort();
+    const request = detailRequest = new AbortController();
+    const extra = $('lv-detail-extra');
+    extra.textContent = '正在读取任务记录…';
+    try {
+      const detail = await api.detail(card.id, request.signal);
+      if (!request.signal.aborted) extra.replaceChildren(...report(detail));
+    } catch (error) {
+      if (!request.signal.aborted) extra.textContent = error.message || '无法读取任务记录';
+    }
+  }
+  $('lv-close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+  dialog.addEventListener('close', () => {
+    if (dialog.open) return;
+    detailRequest?.abort();
+    selected = null;
+    $('lv-task-id').textContent = '';
+    $('lv-detail-extra').replaceChildren();
+    $('lv-detail-card').replaceChildren();
+    if (origin) $(origin)?.focus({preventScroll: true});
+  });
+  $('lv-copy').addEventListener('click', async () => {
+    const id = selected?.id;
+    if (!id) return;
+    try {
+      await win.navigator.clipboard.writeText(id);
+      if (selected?.id === id) $('lv-copy').textContent = '已复制';
+    } catch {
+      if (selected?.id === id) $('lv-copy').textContent = '请手动复制';
+    }
+  });
+
   function controllerOptions(list) {
     const select = $('lv-controller'), wanted = state.controller;
     const options = [...new Set([...(list || []), ...(wanted ? [wanted] : [])])].sort();
-    select.replaceChildren(h('option', {value: ''}, '全部主控'), ...options.map(c => h('option', {value: c}, `主控：${c}`)));
+    const key = JSON.stringify(options);
+    if (key !== optionsKey) {
+      select.replaceChildren(h('option', {value: ''}, '全部主控'), ...options.map(c => h('option', {value: c}, '主控 ' + c)));
+      optionsKey = key;
+    }
     select.value = wanted;
+    select.title = wanted || '全部主控';
   }
   function hubState(value, extra = {}) {
     // Machine-readable state for embedders (e.g. Orca side panes): never parse the UI text.
@@ -188,40 +357,70 @@ export function start({api = createAPI(), win = window} = {}) {
     for (const [key, item] of Object.entries(extra)) root[key] = String(item);
   }
   hubState('connecting');
-  function render(data, delay) {
+
+  function drawList() {
+    const {attention, running, queued, recent} = snapshot;
     const now = Date.now() / 1000;
-    hubState('connected', {hubAgents: data.capacity?.agents?.length ?? 0});
-    models.clear();
-    for (const agent of data.capacity?.agents || []) if (agent.model) models.set(agent.name, agent.model);
-    const c = counts(data);
-    $('lv-dot').dataset.state = 'ok';
-    $('lv-hub').replaceChildren(h('b', {}, 'Agent Hub'), ` ${data.hub?.commit || data.hub?.package || ''}`);
-    $('lv-counts').replaceChildren(...[h('span', {}, h('b', {}, c.running), ' 运行中'), h('span', {}, h('b', {}, c.queued), ' 排队'),
-      c.attention ? h('span', {class: 'warn'}, h('b', {}, c.attention), ' 需处理') : null].filter(Boolean));
-    $('lv-capacity-btn').textContent = `槽位 ${data.capacity.global.used}/${data.capacity.global.limit}`;
-    $('lv-capacity').replaceChildren(...capacityPanel(data.capacity));
-    controllerOptions(data.controllers);
-    const main = [
-      section('需处理', data.attention, attentionRow),
-      section('运行中', data.running, card => runningCard(card, models, now)),
-      section('排队中', data.queued, card => h('div', {class: 'lv-queued'}, h('b', {}, card.agent),
-        ` · ${relationLabel(card.relation)} · ${card.title}`, h('span', {class: 'lv-time'}, `${card.queue_reason} · 已等 ${duration(card.waiting)}`))),
+    // undefined follows the first task. null records a deliberate collapse.
+    if (!running.length || (ui.open !== null && !running.some(card => card.id === ui.open))) {
+      ui.open = running[0]?.id;
+      ui.steps = null;
+    }
+    const more = recent.length > 3 && toggle('lv-all', ui.all, ui.all ? '收起' : '查看全部', () => {
+      ui.all = !ui.all; drawList();
+    });
+    const sections = [
+      section('需处理', attention, card => taskRow(card, 'alert', ui.show)),
+      section('运行中', running, card => runningCard(card, models, now, ui)),
+      section('排队中', queued, card => taskRow(card, 'queued', ui.show)),
+      section('最近完成', recent, card => taskRow(card, 'done', ui.show), more, ui.all ? recent.length : 3),
     ].filter(Boolean);
-    if (data.recent.length) {
-      main.push(h('section', {}, h('h2', {}, '最近完成', h('span', {class: 'n'}, data.recent.length)),
-        h('div', {class: 'lv-list'}, data.recent.map(recentRow))));
+    if (!sections.length) sections.push(h('div', {class: 'lv-empty'}, state.controller
+      ? `主控 ${state.controller} 在近 ${state.hours} 小时内没有任务。切到「全部主控」可查看其他会话。`
+      : `近 ${state.hours} 小时内没有任务。`));
+    const focus = doc.activeElement?.id;
+    $('lv-main').replaceChildren(...sections);
+    if (focus && focus !== doc.activeElement?.id) $(focus)?.focus({preventScroll: true});
+  }
+
+  function render(data, delay) {
+    const {capacity, attention, running, queued, recent} = data;
+    snapshot = data;
+    hubState('connected', {hubAgents: capacity.agents.length});
+    $('lv-dot').dataset.state = 'ok';
+    $('lv-hub').title = '已连接 ' + (data.hub?.commit || data.hub?.package || '');
+    const c = counts(data), countKey = JSON.stringify(c);
+    if (countKey !== countsKey) {
+      $('lv-counts').replaceChildren(...[['running', '运行中'], ['queued', '排队'], ['attention', '需处理']]
+        .map(([key, title]) => h('span', {class: key}, title, h('b', {}, c[key]))));
+      countsKey = countKey;
     }
-    if (!main.length) {
-      main.push(h('div', {class: 'lv-empty'}, state.controller
-        ? `主控 ${state.controller} 在近 ${state.hours} 小时内没有任务。切到「全部主控」可查看其他会话。`
-        : `近 ${state.hours} 小时内没有任务。`));
+    // Quota age changes even if the server sends the same cached reading.
+    const capacityKey = JSON.stringify([capacity, Math.floor(Date.now() / 60000)]);
+    if (poolKey !== capacityKey) {
+      models.clear();
+      for (const agent of capacity.agents) if (agent.model) models.set(agent.name, agent.model);
+      const pool = capacity.global;
+      $('lv-capacity-btn').replaceChildren(`槽位 ${pool.used}/${pool.limit}`, slotBar(pool));
+      $('lv-capacity').replaceChildren(...capacityPanel(capacity));
+      poolKey = capacityKey;
     }
-    $('lv-main').replaceChildren(...main);
-    $('lv-updated').textContent = `每 ${delay / 1000} 秒刷新 · 更新于 ${new Date().toLocaleTimeString('zh-CN')}`;
+    controllerOptions(data.controllers);
+    const key = JSON.stringify([attention, running, queued, recent, [...models]]);
+    if (key !== listKey) {
+      drawList();
+      listKey = key;
+      if (selected) {
+        const next = [...attention, ...running, ...queued, ...recent].find(card => card.id === selected.id);
+        if (next && JSON.stringify(next) !== JSON.stringify(selected)) updateDetail(next);
+      }
+    }
+    $('lv-updated').textContent = `每 ${delay / 1000} 秒刷新 · 更新于 ${clock(Date.now() / 1000)}`;
   }
   function pause() {
     win.clearTimeout(timer);
     pending?.abort();
+    $('lv-refresh').setAttribute('aria-busy', 'false');
     pending = null;
   }
   async function tick() {
@@ -229,6 +428,7 @@ export function start({api = createAPI(), win = window} = {}) {
     win.clearTimeout(timer);
     const request = new AbortController();
     pending = request;
+    $('lv-refresh').setAttribute('aria-busy', 'true');
     let delay;
     try {
       const data = await api.live({...state}, request.signal);
@@ -249,11 +449,14 @@ export function start({api = createAPI(), win = window} = {}) {
     } finally {
       if (pending === request) {
         pending = null;
+        $('lv-refresh').setAttribute('aria-busy', 'false');
+        $('lv-refresh').disabled = expired;
         lastUpdate = win.performance.now();
         if (!expired && doc.visibilityState !== 'hidden') timer = win.setTimeout(tick, delay);
       }
     }
   }
+  $('lv-refresh').addEventListener('click', tick);
   $('lv-capacity-btn').addEventListener('click', () => {
     const panel = $('lv-capacity'), open = panel.hidden;
     panel.hidden = !open; $('lv-capacity-btn').setAttribute('aria-expanded', String(open));
@@ -263,6 +466,12 @@ export function start({api = createAPI(), win = window} = {}) {
       if (expired) return;
       pause();
       state[key] = event.target.value;
+      ui.open = undefined; ui.steps = null; ui.all = false;
+      countsKey = listKey = null;
+      $('lv-main').replaceChildren();
+      $('lv-counts').textContent = '正在读取';
+      $('lv-dot').dataset.state = 'connecting';
+      $('lv-updated').textContent = '';
       hubState('connecting');
       syncURL();
       tick();

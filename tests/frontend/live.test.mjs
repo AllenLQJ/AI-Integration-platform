@@ -45,20 +45,14 @@ test('resolution labels distinguish controller notes from follow-up tasks', () =
 });
 
 test('running cards show a branch line only for tasks that have a branch', t => {
-  // Like the DOM, append() turns anything that is not a node (null included) into text.
-  class Node {
-    constructor() { this.children = []; this.style = {}; }
-    get firstChild() { return this.children[0]; }
-    get textContent() { return this.children.map(c => c instanceof Node ? c.textContent : c).join(''); }
-    setAttribute() {}
-    append(...items) { this.children.push(...items.map(item => item instanceof Node ? item : String(item))); }
-  }
-  const saved = {Node: globalThis.Node, document: globalThis.document};
-  t.after(() => Object.assign(globalThis, saved));
-  Object.assign(globalThis, {Node, document: {createElement: () => new Node()}});
+  livePage(t);
   const card = {agent: 'codex', mode: 'read_only', relation: 'review', title: '审核', elapsed: 5, timeout_seconds: 60, created: 100};
-  assert.doesNotMatch(runningCard(card, new Map(), 101).textContent, /null|undefined/);
-  assert.match(runningCard({...card, mode: 'edit_worktree', branch: {name: 'hub/x'}}, new Map(), 101).textContent, /⎇ hub\/x/);
+  assert.doesNotMatch(runningCard(card, new Map(), 101).textContent, /null|undefined|代码改动/);
+  const edit = {...card, mode: 'edit_worktree', branch: {name: 'hub/x'}};
+  assert.match(runningCard(edit, new Map(), 101).textContent, /代码改动hub\/x/);
+  assert.doesNotMatch(runningCard(edit, new Map(), 101).textContent, /null|undefined|个文件/);
+  const stats = {name: 'hub/' + 'a'.repeat(32), files: 3, insertions: 42, deletions: 0};
+  assert.match(runningCard({...edit, branch: stats}, new Map(), 101).textContent, /hub\/a{8}3 个文件\+42−0/);
 });
 
 test('quota label shows usage, reset time, account and reading age by state', () => {
@@ -82,19 +76,39 @@ function livePage(t) {
     children = [];
     dataset = {};
     style = {};
+    attrs = {};
+    parentElement = {};
     get firstChild() { return this.children[0]; }
-    setAttribute() {}
-    append(...items) { this.children.push(...items); }
-    replaceChildren(...items) { this.children = items; }
+    get textContent() { return this.children.map(c => c instanceof Element ? c.textContent : c).join(''); }
+    set textContent(text) { this.replaceChildren(text); }
+    setAttribute(key, value) { this.attrs[key] = value; if (key === 'id') this.id = value; }
+    append(...items) { this.children.push(...items.map(item => item instanceof Element ? item : String(item))); }
+    replaceChildren(...items) { this.children = []; this.append(...items); }
+    find(id) {
+      if (this.id === id) return this;
+      for (const item of this.children) {
+        if (item instanceof Element) {
+          const found = item.find(id);
+          if (found) return found;
+        }
+      }
+    }
+    focus() { doc.activeElement = this; }
+    click() { this.focus(); this.dispatchEvent(new Event('click')); }
+    showModal() { this.open = true; get('lv-close').focus(); }
+    close() { this.open = false; this.dispatchEvent(new Event('close')); }
   }
   const nodes = new Map(), timers = new Map(), calls = [];
   let now = 0;
   const get = id => {
-    if (!nodes.has(id)) nodes.set(id, new Element());
+    const row = nodes.get('lv-main')?.find(id);
+    if (row) return row;
+    if (!nodes.has(id)) nodes.set(id, Object.assign(new Element(), {id}));
     return nodes.get(id);
   };
   const doc = Object.assign(new EventTarget(), {
     visibilityState: 'visible', documentElement: new Element(), getElementById: get, createElement: () => new Element(),
+    createElementNS: () => new Element(),
   });
   const win = Object.assign(new EventTarget(), {
     document: doc, location: {pathname: '/dashboard/live.html', search: '?controller=dev', hash: ''},
@@ -228,4 +242,142 @@ test('live filters ignore stale responses and errors keep the retry and expiry r
   p.win.dispatchEvent(new Event('focus'));
   assert.equal(p.calls.length, 4);
   assert.deepEqual(p.delays(), []);
+});
+
+const work = (id, fields = {}) => ({
+  id, agent: 'codex', state: 'running', title: '任务 ' + id, elapsed: 73, timeout_seconds: 900,
+  created: Date.now() / 1000 - 73, ...fields,
+});
+
+async function openView(t, data) {
+  const p = livePage(t);
+  const opened = p.begin();
+  await flush();
+  await p.reply(data);
+  await opened;
+  return p;
+}
+
+test('running cards keep the chosen task, steps and explicit collapse across polls', async t => {
+  const steps = Array.from({length: 6}, (_, i) => ({
+    tool: '步骤' + (i + 1), status: i === 5 ? 'started' : 'completed', at: 1_700_000_000 + i,
+  }));
+  const a = work('a', {title: '## **窄栏**列表', steps, current: steps.at(-1)});
+  const b = work('b', {steps, message: {text: '第二个任务的进展'}});
+  const p = await openView(t, {running: [a, b]});
+  const main = p.get('lv-main');
+  assert.match(main.textContent, /窄栏列表Codex01:13 \/ 15:00当前步骤步骤6/);
+  assert.doesNotMatch(main.textContent, /步骤4|第二个任务的进展/);
+  assert.match(main.textContent, /步骤5.*最近 6 步/);
+  p.get('run-b').click();
+  p.get('steps-b').click();
+  p.tick();
+  await p.reply({running: [{...b, elapsed: 76}, a]});
+  assert.equal(p.get('run-a').attrs['aria-expanded'], 'false');
+  assert.equal(p.get('run-b').attrs['aria-expanded'], 'true');
+  assert.match(main.textContent, /第二个任务的进展.*步骤1.*收起步骤/);
+  p.get('steps-b').click();
+  assert.doesNotMatch(main.textContent, /步骤1/);
+  p.get('run-b').click();
+  p.tick();
+  await p.reply({running: [b, a]});
+  assert.doesNotMatch(main.textContent, /步骤5|第二个任务的进展/);
+  p.get('run-b').click();
+  p.tick();
+  await p.reply({running: [a]});
+  assert.equal(p.get('run-a').attrs['aria-expanded'], 'true');
+  p.tick();
+  await p.reply({running: [work('c', {created: Date.now() / 1000 - 360})]});
+  assert.match(main.textContent, /尚未上报过程事件.*无新事件/);
+  assert.doesNotMatch(main.textContent, /null|undefined|最近步骤/);
+});
+
+test('recent rows show three initially, preserve show-all, and distinguish followups, failures and passes', async t => {
+  const recent = ['a', 'b', 'c', 'd', 'e'].map(id => work(id, {state: 'succeeded'}));
+  recent[0].verdict = 'PASS';
+  recent[1].verdict = 'FAIL';
+  recent[1].resolution = {by: 'followup', task_id: 'rework'};
+  recent[3].state = 'failed';
+  recent[4].merge_blocked = true;
+  const attention = [{...recent[2], id: 'f', attention: '审核未通过', verdict: 'FAIL', answer_head: '用例未覆盖'}];
+  const p = await openView(t, {recent, attention});
+  const main = p.get('lv-main');
+  assert.match(main.textContent, /需处理1.*用例未覆盖未通过.*最近完成5查看全部/);
+  assert.match(main.textContent, /任务 aCodex通过.*任务 bCodex已跟进.*任务 cCodex完成/);
+  assert.doesNotMatch(main.textContent, /任务 d/);
+  p.get('lv-all').click();
+  p.tick();
+  await p.reply({recent, attention, queued: [work('g', {state: 'queued', queue_reason: '等待同目录的任务释放', waiting: 18})]});
+  assert.match(main.textContent, /等待工作区00:18.*收起.*任务 dCodex执行失败.*任务 eCodex合并受阻/);
+  p.get('lv-all').click();
+  assert.doesNotMatch(main.textContent, /任务 e/);
+  const select = p.get('lv-controller');
+  select.value = '';
+  select.dispatchEvent(new Event('change'));
+  assert.equal(main.textContent, '');
+  await p.reply();
+  assert.match(main.textContent, /近 2 小时内没有任务/);
+});
+
+test('task details are on demand, track completion, and ignore a late reply from another task', async t => {
+  const run = work('a'), queue = work('b', {state: 'queued', queue_reason: '等待调度', waiting: 36});
+  const p = await openView(t, {running: [run], queued: [queue]});
+  const requests = [];
+  p.api.detail = (id, signal) => new Promise((resolve, reject) => requests.push({id, signal, resolve, reject}));
+  const extra = p.get('lv-detail-extra'), dialog = p.get('lv-detail');
+  assert.equal(requests.length, 0);
+  p.get('queued-b').click();
+  assert.ok(dialog.open);
+  assert.match(p.get('lv-detail-card').textContent, /排队原因等待调度/);
+  p.get('lv-close').click();
+  assert.ok(requests[0].signal.aborted);
+  p.get('detail-a').click();
+  assert.equal(p.get('lv-task-id').textContent, 'a');
+  requests[1].resolve({task: {id: 'a', workspace_label: 'dev'}, messages: [{source: 'task.prompt', text: '原始指令'}]});
+  await flush();
+  requests[0].resolve({task: {id: 'b'}, messages: [{source: 'task.prompt', text: '过期指令'}]});
+  await flush();
+  assert.match(extra.textContent, /任务指令原始指令/);
+  assert.doesNotMatch(extra.textContent, /过期/);
+  p.tick();
+  await p.reply({running: [{...run, elapsed: 76, message: {text: '测试进行中'}}]});
+  assert.match(p.get('lv-detail-card').textContent, /测试进行中/);
+  assert.equal(requests.length, 2);
+  p.tick();
+  await p.reply({recent: [{...run, state: 'succeeded', duration: 77, verdict: 'PASS'}]});
+  assert.match(p.get('lv-detail-card').textContent, /执行成功.*审核结果PASS/);
+  assert.equal(requests.length, 3);
+  requests[2].resolve({task: {id: 'a'}, messages: [{source: 'task.result', text: '最终结果'}]});
+  await flush();
+  assert.match(extra.textContent, /执行结果最终结果/);
+  dialog.close();
+  assert.equal(extra.textContent, '');
+  p.get('done-a').click();
+  requests[3].reject(new APIError('任务记录不可用', 404));
+  await flush();
+  assert.match(extra.textContent, /任务记录不可用/);
+  assert.deepEqual(p.delays(), [15000]);
+});
+
+test('refresh coalesces pending reads, and capacity uses the global pool, not filtered counts', async t => {
+  const pool = {global: {used: 2, limit: 10, queued: 3}, agents: [
+    {name: 'codex', used: 1, limit: 4, queued: 2, modes: ['read_only'], os_sandbox: true},
+  ]};
+  const p = await openView(t, {capacity: pool});
+  assert.equal(p.get('lv-counts').textContent, '运行中0排队0需处理0');
+  const capacity = p.get('lv-capacity-btn'), slots = capacity.children.at(-1);
+  assert.equal(capacity.textContent, '槽位 2/10');
+  assert.equal(slots.children.length, 10);
+  assert.equal(slots.children.filter(s => s.className === 'used').length, 2);
+  assert.match(p.get('lv-capacity').textContent, /全局并行 2\/10排队 3.*只读 · 沙箱开/);
+  const refresh = p.get('lv-refresh');
+  refresh.click();
+  refresh.click();
+  assert.equal(p.calls.length, 2);
+  assert.equal(refresh.attrs['aria-busy'], 'true');
+  await p.reply({capacity: pool});
+  assert.equal(refresh.attrs['aria-busy'], 'false');
+  assert.deepEqual(p.delays(), [15000]);
+  assert.equal(p.win.document.documentElement.dataset.hubAgents, '1');
+  assert.equal(p.win.document.documentElement.dataset.hubController, 'dev');
 });
