@@ -1,7 +1,7 @@
 // Live view for a side pane next to the controller chat: one page, no per-chain navigation.
 import {createAPI, consumeTicket, APIError} from './api.mjs';
 
-export const POLL_MS = 3000, POLL_ERROR_MS = 5000, STALL_SECONDS = 300;
+export const POLL_MS = 3000, POLL_IDLE_MS = 15000, POLL_ERROR_MS = 5000, STALL_SECONDS = 300;
 const RELATIONS = {development: '开发', review: '审核', rework: '返工', continuation: '续接', switch: '换执行器', linked: '关联'};
 const MODES = {edit_worktree: '编辑', read_only: '只读', delegate: '委托', text_only: '纯文本'};
 const FAILING_VERDICTS = new Set(['REVISION_REQUIRED', 'REJECT', 'REJECTED', 'FAIL', 'FAILED']);
@@ -162,7 +162,8 @@ function capacityPanel(capacity) {
 export function start({api = createAPI(), win = window} = {}) {
   const doc = win.document, $ = id => doc.getElementById(id);
   const params = new URLSearchParams(win.location.search);
-  const state = {controller: params.get('controller') || '', hours: params.get('hours') || '2', timer: null, data: null};
+  const state = {controller: params.get('controller') || '', hours: params.get('hours') || '2'};
+  let timer, pending, ready = false, expired = false, lastUpdate = -Infinity;
   $('lv-hours').value = ['1', '2', '6', '24'].includes(state.hours) ? state.hours : '2';
   const models = new Map();
 
@@ -187,7 +188,7 @@ export function start({api = createAPI(), win = window} = {}) {
     for (const [key, item] of Object.entries(extra)) root[key] = String(item);
   }
   hubState('connecting');
-  function render(data) {
+  function render(data, delay) {
     const now = Date.now() / 1000;
     hubState('connected', {hubAgents: data.capacity?.agents?.length ?? 0});
     models.clear();
@@ -216,35 +217,69 @@ export function start({api = createAPI(), win = window} = {}) {
         : `近 ${state.hours} 小时内没有任务。`));
     }
     $('lv-main').replaceChildren(...main);
-    $('lv-updated').textContent = `每 ${POLL_MS / 1000} 秒刷新 · 更新于 ${new Date().toLocaleTimeString('zh-CN')}`;
+    $('lv-updated').textContent = `每 ${delay / 1000} 秒刷新 · 更新于 ${new Date().toLocaleTimeString('zh-CN')}`;
+  }
+  function pause() {
+    win.clearTimeout(timer);
+    pending?.abort();
+    pending = null;
   }
   async function tick() {
-    clearTimeout(state.timer);
-    let delay = POLL_MS;
+    if (!ready || expired || pending || doc.visibilityState === 'hidden') return;
+    win.clearTimeout(timer);
+    const request = new AbortController();
+    pending = request;
+    let delay;
     try {
-      const data = await api.live({controller: state.controller, hours: state.hours});
-      state.data = data; $('lv-notice').hidden = true; render(data);
+      const data = await api.live({...state}, request.signal);
+      if (request.signal.aborted) return;
+      delay = data.running.length || data.queued.length ? POLL_MS : POLL_IDLE_MS;
+      $('lv-notice').hidden = true;
+      render(data, delay);
     } catch (error) {
+      if (request.signal.aborted) return;
       delay = POLL_ERROR_MS;
       $('lv-dot').dataset.state = 'error';
-      const expired = error instanceof APIError && (error.status === 401 || error.status === 403);
+      expired = error instanceof APIError && (error.status === 401 || error.status === 403);
       hubState(expired ? 'expired' : 'error');
       $('lv-notice').textContent = expired
         ? `会话已失效：在本机运行 agent-hub dashboard${state.controller ? ` --controller ${state.controller}` : ''} 重新打开。`
         : `${error.message || '无法连接 Hub'}（${POLL_ERROR_MS / 1000} 秒后自动重试）`;
       $('lv-notice').hidden = false;
-      if (expired) return;
+    } finally {
+      if (pending === request) {
+        pending = null;
+        lastUpdate = win.performance.now();
+        if (!expired && doc.visibilityState !== 'hidden') timer = win.setTimeout(tick, delay);
+      }
     }
-    if (doc.visibilityState !== 'hidden') state.timer = setTimeout(tick, delay);
   }
   $('lv-capacity-btn').addEventListener('click', () => {
     const panel = $('lv-capacity'), open = panel.hidden;
     panel.hidden = !open; $('lv-capacity-btn').setAttribute('aria-expanded', String(open));
   });
-  $('lv-controller').addEventListener('change', event => { state.controller = event.target.value; hubState('connecting'); syncURL(); tick(); });
-  $('lv-hours').addEventListener('change', event => { state.hours = event.target.value; syncURL(); tick(); });
-  doc.addEventListener('visibilitychange', () => { if (doc.visibilityState === 'visible') tick(); });
-  return consumeTicket(api, win.location, win.history).catch(() => {}).then(tick);
+  for (const key of ['controller', 'hours']) {
+    $('lv-' + key).addEventListener('change', event => {
+      if (expired) return;
+      pause();
+      state[key] = event.target.value;
+      hubState('connecting');
+      syncURL();
+      tick();
+    });
+  }
+  doc.addEventListener('visibilitychange', () => doc.visibilityState === 'hidden' ? pause() : tick());
+  // An embedded tab can return without visibilitychange. Merge wake events
+  // from the same interaction; do not poll on pointer movement within the page.
+  function wake() {
+    if (win.performance.now() - lastUpdate >= 1000) tick();
+  }
+  win.addEventListener('focus', wake);
+  doc.addEventListener('pointerenter', wake);
+  return consumeTicket(api, win.location, win.history).catch(() => {}).then(() => {
+    ready = true;
+    return tick();
+  });
 }
 
 if (typeof window !== 'undefined' && window.document?.getElementById('lv-main')) start();
