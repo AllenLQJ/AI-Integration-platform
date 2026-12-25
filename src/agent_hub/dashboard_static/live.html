@@ -27,6 +27,7 @@
   </svg>
   <header class="lv-bar">
     <h1 id="lv-hub"><span class="lv-dot" id="lv-dot" data-state="connecting"></span>Agent Hub</h1>
+    <nav><strong><svg class="lv-icon"><use href="#i-pulse"/></svg>实时</strong><a href="/dashboard/">历史任务链</a></nav>
     <label class="lv-select"><span class="sr-only">主控</span><select id="lv-controller"><option value="">全部主控</option></select>
       <svg class="lv-icon down" aria-hidden="true"><use href="#i-chevron"/></svg></label>
     <label class="lv-select"><span class="sr-only">时间范围</span><select id="lv-hours">
@@ -35,20 +36,22 @@
       <svg class="lv-icon down" aria-hidden="true"><use href="#i-chevron"/></svg></label>
     <button id="lv-refresh" class="lv-tool" title="立即刷新" aria-label="立即刷新"><svg class="lv-icon" aria-hidden="true"><use href="#i-refresh"/></svg></button>
   </header>
-  <div class="lv-overview">
-    <div class="lv-graph"><div id="lv-dial"></div><div id="lv-trend"></div></div>
-    <div id="lv-counts" role="status">正在连接</div>
-  </div>
-  <div class="lv-heading"><h2>执行器</h2>
-    <button id="lv-capacity-btn" aria-expanded="false" aria-controls="lv-capacity" title="查看全部主控的槽位与执行器配置">槽位 –</button>
-  </div>
+  <div id="lv-counts" class="sr-only" role="status">正在连接</div>
   <div class="lv-notice" id="lv-notice" role="alert" hidden></div>
-  <div id="lv-providers"></div>
-  <section hidden class="lv-capacity" id="lv-capacity" aria-label="配置与容量"></section>
   <main id="lv-main"></main>
+  <section id="lv-resources" hidden aria-label="所有主控的并发和剩余额度">
+    <div class="lv-resource-head">
+      <button id="lv-capacity-btn" aria-expanded="false" aria-controls="lv-capacity" aria-label="全局并发，展开或收起执行器配置">
+        全局并发 <span id="lv-dial"></span>
+      </button>
+      <span>5 小时剩余</span><span>本周剩余</span>
+    </div>
+    <div id="lv-providers"></div>
+  </section>
+  <section hidden class="lv-capacity" id="lv-capacity" aria-label="配置与容量"></section>
   <footer class="lv-foot">
     <span><svg class="lv-icon" aria-hidden="true"><use href="#i-clock"/></svg><span id="lv-updated"></span></span>
-    <a class="lv-link" href="/dashboard/">历史任务链 <svg class="lv-icon" aria-hidden="true"><use href="#i-chevron"/></svg></a>
+    <span>本机只读</span>
   </footer>
   <dialog id="lv-detail" aria-labelledby="lv-detail-title">
     <div class="lv-sheet">

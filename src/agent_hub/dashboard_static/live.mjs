@@ -67,7 +67,9 @@ function h(tag, attrs = {}, ...children) {
 }
 
 const AGENTS = {codex: 'Codex', antigravity: 'Antigravity', claude: 'Claude', muse: 'Muse', grok: 'Grok'};
-const nameOf = card => AGENTS[card.agent] || card.agent || '未记录';
+const nameOf = card => Object.hasOwn(AGENTS, card.agent) ? AGENTS[card.agent] : card.agent || '未记录';
+const displayName = (card, models) => models?.get(card.agent)
+  ? executorName({name:card.agent, model:models.get(card.agent)}) : nameOf(card);
 // Keep the original prompt available on hover and in the detail sheet.
 function titleOf(card) {
   const title = card.title || shortId(card.id) || '未命名任务';
@@ -123,7 +125,7 @@ function summary(card, extra, sub, model) {
     extra && h('span', {class: 'lv-who', title: model || extra}, extra), sub && h('span', {class: 'lv-sub', title: sub}, sub));
 }
 
-function taskRow(card, group, show) {
+function taskRow(card, group, show, models) {
   const {text, tone, hint} = status(card);
   const row = (...children) => action(group + '-' + card.id, 'lv-row lv-' + group, () => show(card), ...children);
   const pill = h('span', {class: 'lv-pill ' + tone, title: hint || card.attention || card.verdict}, text);
@@ -139,7 +141,7 @@ function taskRow(card, group, show) {
       h('span', {class: 'lv-time', title: '已等待'}, elapsed(card.waiting)));
   }
   const ok = card.state === 'succeeded' && tone !== 'warn';
-  return row(icon(ok ? 'check' : 'alert', 'lv-mark ' + (ok ? 'ok' : 'warn')), summary(card, nameOf(card)), pill,
+  return row(icon(ok ? 'check' : 'alert', 'lv-mark ' + (ok ? 'ok' : 'warn')), summary(card, displayName(card, models)), pill,
     h('span', {class: 'lv-time', title: '用时 ' + duration(card.duration)}, clock(card.updated, false)));
 }
 
@@ -179,13 +181,13 @@ function stepsList(steps = [], full = false) {
 
 export function runningCard(card, models, now, ui = {open: card.id}) {
   const open = ui.open === card.id, full = ui.steps === card.id, stalled = isStalled(card, now);
-  const timing = [elapsed(card.elapsed), card.timeout_seconds > 0 && elapsed(card.timeout_seconds)].filter(Boolean).join(' / ');
-  const who = [nameOf(card), relationLabel(card.relation) || MODES[card.mode], card.state === 'cancelling' && '取消中']
+  const timing = elapsed(card.elapsed);
+  const who = [displayName(card, models), relationLabel(card.relation) || MODES[card.mode], card.state === 'cancelling' && '取消中']
     .filter(Boolean).join(' · ');
   const header = action('run-' + card.id, 'lv-row', () => ui.expand?.(open ? null : card.id),
     icon(stalled ? 'alert' : 'play', 'lv-mark ' + (stalled ? 'warn' : 'run')), summary(card, who, open ? null : stepText(card.current || card.steps?.at(-1)) || card.message?.text, models.get(card.agent)),
-    activity(card, now),
-    h('span', {class: 'lv-time', title: '已用时间 / 超时上限'}, timing), icon('chevron', 'lv-arrow ' + (open ? 'up' : 'down')));
+    activity(card, ui.span),
+    h('span', {class: 'lv-time', title: '已用时间'}, timing, card.timeout_seconds > 0 && h('span', {class:'sr-only'}, ' / ' + elapsed(card.timeout_seconds))), icon('chevron', 'lv-arrow ' + (open ? 'up' : 'down')));
   header.setAttribute('aria-expanded', String(open));
   const el = h('article', {class: 'lv-card' + (open ? ' open' : '') + (stalled ? ' stalled' : '')}, header);
   if (!open) return el;
@@ -237,72 +239,67 @@ function quotaRows(quota) {
   });
 }
 
-function overview(data, dial, trend) {
-  const {used, limit, queued} = data.capacity.global;
-  const gauge = slotBar(data.capacity.global, data.capacity.agents);
-  const count = gauge.children.length;
-  Array.from(gauge.children).forEach((item, i) => {
-    item.style.transform = 'rotate(' + ((i + .5) * 270 / count - 135) + 'deg)';
-  });
-  dial.replaceChildren(gauge, h('b', {}, used, h('small', {}, ' / ' + limit)),
-    h('small', {}, '全局槽位' + (queued ? ' +' + queued : '')));
-  dial.title = '全局槽位 ' + used + '/' + limit + ' · 排队 ' + (queued || 0);
-  trend.title = '当前筛选范围内各时段的并发峰值，包含仍占用槽位的人工等待时间';
-  const values = data.peaks;
-  if (!values?.length) { trend.textContent = '暂无并发记录'; return; }
-  const peak = Math.max(...values);
-  const line = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  line.setAttribute('viewBox', '0 0 480 50');
-  line.setAttribute('preserveAspectRatio', 'none');
-  const path = document.createElementNS(line.namespaceURI, 'path');
-  const y = x => 47 - 44 * x / Math.max(peak, 1);
-  const d = 'M0 ' + y(values[0]) + values.map((v,i) =>
-    ' C' + (i*10+1) + ' ' + y(values[i-1] ?? v) + ' ' + (i*10+1) + ' ' + y(v) + ' ' + (i*10+5) + ' ' + y(v)).join('') + ' H480';
-  path.setAttribute('d', d);
-  const fill = document.createElementNS(line.namespaceURI, 'path');
-  fill.setAttribute('d', d + ' V50 H0 Z');
-  fill.setAttribute('class', 'lv-shade');
-  line.append(fill, path);
-  trend.replaceChildren(h('div', {}, h('b', {}, '槽位并发'),
-    (data.peaks_limited ? '部分记录 · ' : '') + '近 ' + data.hours + ' 小时　峰值 ' + peak), line,
-    h('div', {}, [0,1,2,3,4].map(i => h('span', {}, clock(data.generated_at - (4-i)*900*data.hours, false)))));
+function overview({global, agents}, dial) {
+  const {used, limit, queued = 0} = global;
+  dial.replaceChildren(slotBar(global, agents), h('span', {}, h('b', {}, used), ' / ' + limit),
+    h('small', {class: queued && used >= limit ? 'warn' : ''}, '排队 ' + queued));
+  dial.title = '全局槽位 ' + used + '/' + limit + ' · 排队 ' + queued;
 }
 
+export function remainingWindow(quota, minutes) {
+  const w = (quota?.windows || [quota]).find(item => item?.window_minutes === minutes);
+  if (!w || !Number.isFinite(w.used_percent) || w.state === 'unknown' || quota.reason === 'stale') return null;
+  return {left: Math.max(0, Math.min(100, Math.round(100 - w.used_percent))), reset: resetLabel(w.resets_at)};
+}
+
+function balance(quota, minutes) {
+  const value = remainingWindow(quota, minutes);
+  if (!value) return h('span', {class:'lv-balance muted'}, '—');
+  const {left, reset} = value;
+  const short = reset.replace('后重置','').replace(' 天','d').replace(' 小时','h').replace(' 分钟','m');
+  const fill = h('i');
+  fill.style.width = left + '%';
+  return h('span', {class:'lv-balance' + (left <= 20 ? ' low' : '')},
+    h('small', {}, reset === '—' ? '' : short), left + '%', h('span', {class:'lv-rail'}, fill));
+}
+
+function executorName(agent) {
+  const model = agent.model || '';
+  const short = model.match(/-(neon|hydrogen|astra|sol)(?:-|$)/i)?.[1];
+  if (short) return short[0].toUpperCase() + short.slice(1);
+  if (model.startsWith('claude-opus-')) return 'Opus ' + model.split('-').slice(2,4).join('.');
+  return model || nameOf({agent:agent.name});
+}
+
+// Group only explicitly shared pools. Per-agent limits do not add up to the global limit.
 function providers(agents) {
   const groups = new Map();
   for (const agent of agents) {
-    const key = agent.provider || agent.name;
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(agent);
+    const provider = agent.provider || agent.name;
+    if (!groups.has(provider)) groups.set(provider, new Map());
+    const pools = groups.get(provider);
+    const key = agent.quota?.pool || agent;
+    if (!pools.has(key)) pools.set(key, []);
+    pools.get(key).push(agent);
   }
-  return Array.from(groups, ([key, group]) => {
-    const total = prop => group.reduce((n, a) => n + a[prop], 0);
-    const used = total('used'), limit = total('limit');
-    const weekly = group.map(a => a.quota).flatMap(q => q?.windows || [q])
-      .filter(w => w?.window_minutes === 10080 && Number.isFinite(w.used_percent));
-    const left = weekly.length ? Math.max(0, Math.round(100 - Math.max(...weekly.map(w => w.used_percent)))) + '%' : '未提供';
-    const label = key === 'antigravity' && group.some(a => a.quota?.pool === 'antigravity_claude_gpt')
-      ? '最低周剩余' : '本周剩余';
-    return h('div', {class:'lv-provider-tile', 'data-provider':key, title:'模型槽位合计，实际并发受全局上限限制'},
-      h('div', {}, ['antigravity','codex','muse'].includes(key) && icon(key,'lv-brand'),
-        h('strong', {}, Object.hasOwn(AGENTS,key) ? AGENTS[key] : key), h('b', {}, used + ' / ' + limit)),
-      slotBar({used,limit}), h('div', {}, label, h('b', {}, left)));
-  });
+  return Array.from(groups, ([name, pools]) => h('div', {class:'lv-platform'},
+    h('strong', {}, ['antigravity','codex','muse'].includes(name) && icon(name,'lv-brand'),
+      Object.hasOwn(AGENTS,name) ? AGENTS[name] : name),
+    h('div', {}, Array.from(pools.values(), group => {
+      const quota = group[0].quota;
+      return h('div', {class:'lv-family'},
+        h('div', {class:group.length > 1 ? 'lv-shared' : ''}, group.map(agent =>
+          h('div', {class:'lv-executor' + (agent.used ? ' busy' : '')},
+            h('span', {}, executorName(agent)), slotBar(agent),
+            h('span', {}, h('b', {}, agent.used), ' / ' + agent.limit)))),
+        balance(quota, 300), balance(quota, 10080));
+    }))));
 }
 
-function activity(card, now) {
-  const buckets = Array(24).fill(0);
-  for (const step of card.steps || []) {
-    const i = Math.floor((step.at - now + 120) / 5);
-    if (i >= 0 && i < 24) buckets[i]++;
-  }
-  const max = Math.max(...buckets, 1);
-  return h('span', {class:'lv-spark', 'data-provider':card.agent.split('_')[0], title:'近两分钟已上报步骤 · 每格 5 秒'},
-    buckets.map(n => {
-      const bar = h('i');
-      bar.style.height = (n ? 4 + 17*n/max : 2) + 'px';
-      return bar;
-    }));
+function activity(card, span) {
+  const bar = h('i');
+  bar.style.width = Math.min(100, 100 * (card.elapsed || 0) / (span || 600)) + '%';
+  return h('span', {class:'lv-elapsed', 'aria-hidden':'true'}, bar);
 }
 
 function capacityPanel(capacity) {
@@ -500,7 +497,7 @@ export function start({api = createAPI(), win = window} = {}) {
     const options = [...new Set([...(list || []), ...(wanted ? [wanted] : [])])].sort();
     const key = JSON.stringify(options);
     if (key !== optionsKey) {
-      select.replaceChildren(h('option', {value: ''}, '全部主控'), ...options.map(c => h('option', {value: c}, '主控 ' + c)));
+      select.replaceChildren(h('option', {value: ''}, '全部主控'), ...options.map(c => h('option', {value: c}, c)));
       optionsKey = key;
     }
     select.value = wanted;
@@ -527,10 +524,13 @@ export function start({api = createAPI(), win = window} = {}) {
     }
     // Reserve the header, capacity, footer and section headings before fitting rows.
     const compact = win.innerWidth <= 570;
-    const fixed = (compact ? 455 : 376) + (running.length ? 35 : 0) + (queued.length ? 35 : 0);
+    ui.span = Math.max(600, ...running.map(c => Math.ceil((c.elapsed || 0)/300) * 300));
+    const idle = !running.length && !queued.length && !attention.length;
+    const fixed = (compact ? 215 : 200) + ($('lv-resources').offsetHeight || 168)
+      + (idle ? 125 : 0) + (running.length ? 35 : 0) + (queued.length ? 35 : 0);
     const remaining = (win.innerHeight || 760) - fixed - (compact ? 70 : 51) * running.length
       - 40 * queued.length - (attention.length === 1 && !compact ? 44 : attention.length ? 35 + 52 * attention.length : 0);
-    const preview = Math.max(3, Math.min(20, Math.floor(remaining / (compact ? 49 : 39))));
+    const preview = Math.max(3, Math.min(20, Math.floor(remaining / (compact ? 49 : 39)) + (running.length && !compact ? 1 : 0)));
     const more = recent.length > preview && toggle('lv-all', ui.all, ui.all ? '收起' : '另有 ' + (recent.length - preview) + ' 项', () => {
       ui.all = !ui.all; drawList(true);
     });
@@ -546,6 +546,11 @@ export function start({api = createAPI(), win = window} = {}) {
         return;
       }
       const node = section(title, items, row, control, limit);
+      if (title === '运行中') {
+        const end = snapshot.generated_at || now;
+        node.firstChild.append(h('span', {class:'lv-axis'}, clock(end-ui.span,false),
+          h('span', {}, clock(end-ui.span/2,false)), '现在'));
+      }
       const height = previous?.node.lastElementChild?.getBoundingClientRect().height;
       changes.push({node, height});
       cache.set(title, {node, key});
@@ -555,8 +560,12 @@ export function start({api = createAPI(), win = window} = {}) {
     add('运行中', running, card => runningCard(card, models, now, ui), null, running.length,
       [ui.open, ui.steps, Math.floor(now/5), [...models], running.map(card => isStalled(card, now))]);
     add('排队中', queued, card => taskRow(card, 'queued', ui.show));
-    add('最近完成', recent, card => taskRow(card, 'done', ui.show), more, ui.all ? recent.length : preview, [ui.all, preview]);
-    if (!sections.length) sections.push(h('div', {class: 'lv-empty'}, state.controller
+    add('最近完成', recent, card => taskRow(card, 'done', ui.show, models), more, ui.all ? recent.length : preview, [ui.all, preview, [...models]]);
+    if (idle && recent.length) {
+      sections.unshift(h('div', {class:'lv-empty'}, icon('pulse'), h('h2', {}, '暂无运行任务'),
+        h('span', {}, (state.controller || '全部主控') + ' · 近 ' + state.hours + ' 小时完成 ' + recent.length + ' 项')));
+    }
+    if (!sections.length) sections.push(h('div', {class: 'lv-empty'}, icon('pulse'), h('h2', {}, '暂无运行任务'), state.controller
       ? `主控 ${state.controller} 在近 ${state.hours} 小时内没有任务。切到「全部主控」可查看其他会话。`
       : `近 ${state.hours} 小时内没有任务。`));
     const focus = doc.activeElement?.id;
@@ -581,7 +590,7 @@ export function start({api = createAPI(), win = window} = {}) {
     hubState('connected', {hubAgents: capacity.agents.length});
     $('lv-dot').dataset.state = 'ok';
     $('lv-hub').title = '已连接 ' + (data.hub?.commit || data.hub?.package || '');
-    overview(data, $('lv-dial'), $('lv-trend'));
+    $('lv-resources').hidden = false;
     const c = {...counts(data), recent: recent.length}, countKey = JSON.stringify(c);
     if (countKey !== countsKey) {
       $('lv-counts').replaceChildren(...[['running', '运行中'], ['queued', '排队'], ['recent', '最近完成'], ['attention', '需处理']]
@@ -598,15 +607,14 @@ export function start({api = createAPI(), win = window} = {}) {
     const capacityKey = JSON.stringify([capacity, Math.floor(Date.now() / 60000)]);
     if (poolKey !== capacityKey) {
       models.clear();
-      for (const agent of capacity.agents) if (agent.model) models.set(agent.name, agent.model);
+      for (const agent of capacity.agents) models.set(agent.name, agent.model);
       $('lv-providers').replaceChildren(...providers(capacity.agents));
-      $('lv-capacity-btn').replaceChildren('模型与额度',
-        icon('chevron', 'lv-arrow'));
+      overview(capacity, $('lv-dial'));
       $('lv-capacity').replaceChildren(...capacityPanel(capacity));
       poolKey = capacityKey;
     }
     controllerOptions(data.controllers);
-    const key = JSON.stringify([attention, running, queued, recent, running.length && Math.floor(Date.now()/5000), [...models]]);
+    const key = JSON.stringify([attention, running, queued, recent, $('lv-resources').offsetHeight, running.length && Math.floor(Date.now()/5000), [...models]]);
     if (key !== listKey) {
       drawList();
       if ($('lv-main').inert) {
@@ -699,7 +707,7 @@ export function start({api = createAPI(), win = window} = {}) {
       main.replaceChildren();
       main.inert = true;
       cache.clear();
-      $('lv-trend').replaceChildren();
+
       $('lv-counts').textContent = '正在读取';
       $('lv-dot').dataset.state = 'connecting';
       $('lv-updated').textContent = '';

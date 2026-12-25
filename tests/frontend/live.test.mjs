@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {APIError} from '../../src/agent_hub/dashboard_static/api.mjs';
-import {duration, relationLabel, shortId, stepText, counts, isStalled, resetLabel, quotaLabel, resolutionLabel, runningCard, start, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
+import {remainingWindow, duration, relationLabel, shortId, stepText, counts, isStalled, resetLabel, quotaLabel, resolutionLabel, runningCard, start, STALL_SECONDS} from '../../src/agent_hub/dashboard_static/live.mjs';
 
 test('duration formats elapsed time compactly', () => {
   assert.equal(duration(0), '0:00');
@@ -378,6 +378,9 @@ test('capacity groups models by provider and renders shared windows only once', 
     {...base, name: 'antigravity_hydrogen', model: 'hydrogen'},
     {...base, name: 'antigravity_claude', quota: {pool: 'antigravity_claude_gpt', state: 'unknown'}},
   ]}});
+  const summary = p.get('lv-providers').textContent;
+  assert.equal(summary.split('98%').length, 2);
+  assert.equal(summary.split('7%').length, 2);
   const panel = p.get('lv-capacity');
   assert.equal(panel.children.length, 2);
   const [heading, group] = panel.children;
@@ -505,4 +508,12 @@ test('capacity keeps a manual collapse across refresh and colors slots by provid
   btn.click();
   assert.equal(panel.hidden, false);
   assert.equal(btn.attrs['aria-expanded'], 'true');
+});
+
+test('remaining quota separates weekly and five-hour windows from missing or stale readings', () => {
+  const quota = {windows:[{window_minutes:300,used_percent:0},{window_minutes:10080,used_percent:72}]};
+  assert.equal(remainingWindow(quota, 300).left, 100);
+  assert.equal(remainingWindow(quota, 10080).left, 28);
+  assert.equal(remainingWindow({...quota,reason:'stale'}, 300), null);
+  assert.equal(remainingWindow(null, 300), null);
 });

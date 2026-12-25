@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {chainStatus, keySteps, milestones, reviewOfLatest} from '../../src/agent_hub/dashboard_static/history.mjs';
+import {timeRange, chainStatus, keySteps, milestones, reviewOfLatest} from '../../src/agent_hub/dashboard_static/history.mjs';
 
 const edit = {id:'dev', state:'succeeded', mode:'edit_worktree', title:'目标'};
 test('history preserves the workspace and gives live the overview button style without the seal', () => {
@@ -42,4 +42,11 @@ test('history selects four real milestones in chronological order, keeping first
   assert.equal(steps.at(-1).name,'复核');
   assert.equal(steps.length,6);
   assert.deepEqual(keySteps([]),[]);
+});
+
+test('timeline spans submission to last update and ignores invalid intervals', () => {
+  assert.deepEqual(timeRange([{created:5,updated:10},{created:1,updated:4},{created:15,updated:0}]),
+    {start:1,end:10,span:9});
+  assert.equal(timeRange([{created:1,updated:1}]).span, 1);
+  assert.equal(timeRange([{created:1}]), null);
 });

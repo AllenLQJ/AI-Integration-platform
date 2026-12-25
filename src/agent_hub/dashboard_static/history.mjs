@@ -86,6 +86,31 @@ export function keySteps(steps) {
   return steps.filter(step => keep.has(step));
 }
 
+// Chain snapshots expose submission and last update, not worker CPU time.
+export function timeRange(tasks) {
+  const valid = tasks.filter(t => Number.isFinite(t.created) && Number.isFinite(t.updated) && t.updated >= t.created);
+  if (!valid.length) return null;
+  const start = Math.min(...valid.map(t => t.created));
+  const end = Math.max(...valid.map(t => t.updated));
+  return {start, end, span: Math.max(1, end - start)};
+}
+
+function traceRow(row, task, range, label, tone) {
+  const lane = el('span', 'hs-lane');
+  const valid = timeRange([task]);
+  if (valid) {
+    const bar = el('span', tone);
+    bar.style.left = 'min(calc(100% - 2px), ' + 100 * (task.created - range.start) / range.span + '%)';
+    bar.style.width = 100 * (task.updated - task.created) / range.span + '%';
+    lane.append(bar);
+  }
+  const seconds = valid && Math.round(task.updated - task.created);
+  const duration = valid ? Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2,'0') : '—';
+  const agent = Object.hasOwn(agents, task.agent) ? agents[task.agent] : task.agent || '—';
+  row.append(el('span',tone,label), el('span','hs-worker',agent),lane,el('time','',duration));
+  row.setAttribute('aria-label', [label, agent, duration, row.title].join(' · '));
+}
+
 function renderPanel(host, data, inspect, all = false) {
   const steps = milestones(data), visible = all ? steps : keySteps(steps);
   const latest = steps.find(s => s.task.id === data.chain.latest_task_id);
@@ -100,6 +125,16 @@ function renderPanel(host, data, inspect, all = false) {
   conclusion.title = conclusion.textContent;
   summary.append(el('span','',data.chain.active_count ? '当前进展' : review ? '审核结论' : '主执行结果'), conclusion);
   const timeline = el('div', 'hs-timeline');
+  const range = !all && timeRange(data.nodes);
+  if (range) {
+    timeline.classList.add('hs-trace');
+    const axis = el('div','hs-scale');
+    const ticks = el('span','hs-ticks');
+    const sameDay = new Date(range.start*1000).toDateString() === new Date(range.end*1000).toDateString();
+    ticks.append(el('span','',stamp(range.start,sameDay)), el('span','',stamp(range.end,sameDay)));
+    axis.append(el('span','','提交至更新'),ticks,el('span','','时长'));
+    timeline.append(axis);
+  }
   for (const step of visible) {
     const row = button('hs-step', '', () => inspect(data.chain.id, 'messages', step.task.id));
     const time = el('time','',stamp(step.task.created, true));
@@ -110,7 +145,8 @@ function renderPanel(host, data, inspect, all = false) {
     const label = step.verdict ? step.status.replace('审核', step.name) : step.name;
     row.title = step.text;
     row.setAttribute('aria-label', [step.name, time.textContent, step.text].join(' · '));
-    row.append(el('i',step.tone), time, el('span','',all ? step.name : label), text);
+    if (range) traceRow(row, step.task, range, label, step.tone);
+    else row.append(el('i',step.tone), time, el('span','',all ? step.name : label), text);
     timeline.append(row);
   }
   if (all) timeline.classList.add('hs-full');
@@ -122,7 +158,7 @@ function renderPanel(host, data, inspect, all = false) {
   actions.append(expand, button('hs-link','关系图 ›', () => inspect(data.chain.id,'graph')),
     button('hs-link','协作对话 ›', () => inspect(data.chain.id,'messages')));
   if (all) host.replaceChildren(summary, el('h3','','执行记录'), timeline);
-  else host.replaceChildren(timeline, summary);
+  else host.replaceChildren(summary, timeline);
   if (data.truncated) host.append(el('p','hs-info','部分记录已截断，仅展示已载入内容。'));
   host.append(actions);
 }
@@ -135,40 +171,38 @@ function makeRow(task, open, toggle) {
   title.title = task.title || task.id;
   const main = el('span','hs-main');
   const team = task.agents?.map(name => agents[name] || name).join(' / ');
-  main.append(title, el('span','hs-meta',[team, open && task.controller, `${task.task_count} 次执行`,
+  main.append(title, el('span','hs-meta',[team, open && task.controller, open && `${task.task_count} 次执行`,
     open && task.rework_count && `返工 ${task.rework_count} 次`].filter(Boolean).join('  ·  ')));
+  if (!open) main.append(el('span','hs-count', task.task_count+' 次'));
   const [label, tone] = chainStatus(task);
   const time = el('time','',stamp(task.updated));
   time.title = new Date(task.updated * 1000).toLocaleString('zh-CN');
-  const trail = el('span','hs-trail');
-  trail.title = '最近执行状态（按提交顺序）';
-  for (const state of (task.member_states || []).slice(-4)) {
-    const dot = el('i',state === 'succeeded' ? 'green' : ['running','queued'].includes(state) ? 'blue' : 'amber');
-    dot.title = stateLabel({state});
-    trail.append(dot);
-  }
-  row.append(branch(), main, trail, el('span','hs-badge '+tone,label), time, el('i','hs-arrow'));
+  row.append(branch(), main, el('span','hs-badge '+tone,label), time, el('i','hs-arrow'));
   article.append(row);
   return article;
 }
 
 function dailyChart(stats, daily, rate) {
-  const dial = el('div','hs-ring');
-  dial.style.setProperty('--rate', stats.finished ? rate : '0%');
+  const dial = el('div','hs-rate');
+
   dial.append(el('b','',rate), el('small','','执行成功率'));
   const graph = el('div','hs-days-graph');
   const caption = el('div','hs-caption');
   caption.append(el('b','', Number($('hs-days').value) ? '每日执行' : '近 14 天执行'),
-    el('span','green','● 成功'),el('span','amber','● 其他终态'));
+    ...['succeeded','other'].map(k => el('span',k === 'other' ? 'amber' : 'green',
+      (k === 'other' ? '其他终态 ' : '成功 ') + daily.reduce((sum,day) => sum + day[k],0))));
   const bars = el('div','hs-bars');
   const max = Math.max(1, ...daily.map(d => d.succeeded + d.other));
+  const unit = Math.ceil(max / 21);
   for (const day of daily) {
     const bar = el('div');
     bar.title = day.date + ' · 成功 ' + day.succeeded + ' · 其他终态 ' + day.other;
-    for (const key of ['other','succeeded']) {
-      const piece = el('i',key);
-      piece.style.height = 100 * day[key] / max + '%';
-      bar.append(piece);
+    // Scale high-volume days into 21 cells, keeping rare outcomes visible.
+    const total = day.succeeded + day.other;
+    const filled = Math.max(Math.ceil(total / unit), day.succeeded && day.other ? 2 : 0);
+    const other = total ? Math.min(filled - Number(day.succeeded > 0), Math.ceil(filled * day.other / total)) : 0;
+    for (let i = 0; i < 21; i++) {
+      bar.append(el('i', i >= filled ? '' : i < filled - other ? 'succeeded' : 'other'));
     }
     bars.append(bar);
   }
@@ -252,7 +286,7 @@ export function createHistory({api, inspect, change, page, fail, overview, refre
     response = data;
     const stats = data.summary;
     if (stats) {
-      const rate = stats.finished ? Math.round(100 * stats.succeeded / stats.finished) + '%' : '—';
+      const rate = stats.finished ? Math.round(1000 * stats.succeeded / stats.finished) / 10 + '%' : '—';
       const metric = (label,value,cls='') => {
         const item = el('span','',label+' ');
         item.append(el('b',cls,value));
@@ -260,8 +294,8 @@ export function createHistory({api, inspect, change, page, fail, overview, refre
       };
       dailyChart(stats, data.daily || [], rate);
       $('hs-total').textContent = stats.chains;
-      $('hs-stats').replaceChildren(metric('任务链',stats.chains),metric('执行',stats.executions+' 次'),
-        metric('成功',stats.succeeded,'green'),metric('待处理',stats.attention,stats.attention ? 'amber' : ''));
+      $('hs-stats').replaceChildren(metric('任务链',stats.chains),metric('执行次数',stats.executions),
+        metric('待处理',stats.attention,stats.attention ? 'amber' : ''));
       $('hs-stats').title = '按更新时间筛选任务链，按提交时间统计链内执行。成功率仅计已结束的执行。';
       $('hs-page').textContent = `${Math.floor(offset/30)+1} / ${Math.max(1,Math.ceil(stats.chains/30))}`;
     }
