@@ -13,8 +13,11 @@
   <section id="history-home" aria-label="历史任务链">
     <div class="hs-wrap">
       <header class="hs-bar">
-        <h1><i id="hs-dot" title="正在连接"></i>Agent Hub <span>历史任务链</span></h1>
-        <a class="hs-link" id="hs-live" href="/dashboard/live.html">← 返回实时</a>
+        <h1><i id="hs-dot" title="正在连接"></i>Agent Hub</h1>
+        <nav aria-label="看板导航">
+          <a id="hs-live" href="/dashboard/live.html"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 13h5l3-10 5 18 3-11h4"/></svg>实时</a>
+          <strong aria-current="page">历史任务链</strong>
+        </nav>
         <select id="hs-days" aria-label="更新时间范围">
           <option value="1">今天</option><option value="7">近 7 天</option>
           <option value="14" selected>近 14 天</option><option value="0">全部时间</option>

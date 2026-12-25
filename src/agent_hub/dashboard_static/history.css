@@ -28,12 +28,9 @@ body:has(#history-home:not([hidden])) { display:flex; flex-direction:column; hei
 .hs-link { color:var(--blue,var(--accent-text)); text-decoration:none; font-weight:550; gap:6px; white-space:nowrap; }
 .hs-link:hover, #hs-back:hover { text-decoration:underline; }
 #hs-back { font-size:14px; min-height:34px; }
-.hs-bar { min-height:51px; border-bottom:1px solid var(--line); }
-#history-home h1 { font-size:21px; letter-spacing:-.5px; margin-right:auto; white-space:nowrap; }
-#hs-dot { width:12px; height:12px; border-radius:50%; background:var(--muted); }
+#hs-dot { width:11px; height:11px; border-radius:50%; background:var(--muted); }
 #hs-dot[data-state=live] { background:var(--green); }
 #hs-dot:is([data-state=error],[data-state=stopped]) { background:var(--amber); }
-.hs-bar h1 span { color:var(--muted); border-left:1px solid var(--line); padding-left:10px; font-size:15px; font-weight:500; letter-spacing:0; }
 #hs-refresh { display:grid; place-items:center; width:30px; height:34px; }
 #history-home :is(input,select) { background:var(--base); color:inherit; border:1px solid var(--line); height:32px; min-width:0; border-radius:8px; padding:0 12px; }
 #history-home select { cursor:pointer; }
@@ -94,10 +91,7 @@ body:has(#history-home:not([hidden])) { display:flex; flex-direction:column; hei
 .hs-wrap footer button { color:var(--blue); }
 @media(max-width:680px) {
   #history-home { font-size:14px; }
-  .hs-wrap { padding-inline:12px; }
   .hs-bar,.hs-overview,.hs-controls { gap:8px; }
-  #history-home h1 { font-size:19px; gap:8px; }
-  .hs-bar h1 span { padding-left:9px; font-size:15px; }
   #hs-stats span { padding-inline:7px; }
   .hs-row { gap:9px; }
   #history-home .hs-row { padding-inline:12px; }
@@ -107,9 +101,6 @@ body:has(#history-home:not([hidden])) { display:flex; flex-direction:column; hei
   .hs-meta,.hs-row time,.hs-badge { font-size:13px; }
 }
 @media(max-width:565px) {
-  .hs-bar { flex-wrap:wrap; padding:10px 0; }
-  .hs-bar h1 { width:100%; }
-  #hs-live { margin-right:auto; }
   .hs-overview { flex-wrap:wrap; padding:8px 0; }
   #hs-stats { width:100%; display:grid; grid-template-columns:1fr 1fr; gap:6px; }
   #hs-stats span { padding:0; border:0!important; }
@@ -148,8 +139,34 @@ body:has(#history-home:not([hidden])) { display:flex; flex-direction:column; hei
 
 /* History stays independent of the statistics workspace. */
 .hs-wrap { max-width:1280px; }
-.hs-bar { min-height:56px; flex-wrap:wrap; }
-.hs-bar h1 span { border:none; color:var(--ink); font-size:14px; }
+.hs-bar { display:flex; flex-wrap:wrap; min-height:56px; padding:9px 0; gap:9px; border-bottom:1px solid var(--line); }
+#history-home .hs-bar h1 { font-size:19px; line-height:1.25; font-weight:700; letter-spacing:-.5px; white-space:nowrap; }
+.hs-bar nav { display:flex; gap:15px; margin:0 auto 0 8px; white-space:nowrap; font-size:13px; line-height:1.5; }
+.hs-bar nav > * { display:flex; align-items:center; gap:5px; position:relative; }
+.hs-bar nav strong::after { content:""; position:absolute; bottom:-9px; height:2px; background:var(--green); width:100%; }
+#history-home .hs-bar nav svg { width:1.3em; height:1.3em; }
+.hs-bar nav a { width:48px; color:var(--muted); text-decoration:none; }
+@media(max-width:620px) {
+  .hs-bar nav { justify-content:end; }
+  #hs-days { margin-left:auto; }
+}
+@media(max-width:500px) {
+  .hs-bar { gap:8px; }
+  #history-home .hs-bar h1 { gap:7px; }
+  #hs-dot { width:9px; height:9px; }
+}
+@media(min-width:381px) and (max-width:620px) {
+  .hs-bar { display:grid; grid-template-columns:minmax(0,1fr) 110px 30px; }
+  .hs-bar nav { grid-column:2 / -1; margin:0; }
+  #hs-days { grid-column:2; }
+}
+@media(max-width:380px) {
+  .hs-bar { display:grid; grid-template-columns:minmax(0,1fr) 110px 26px; }
+  .hs-bar nav { grid-column:2 / -1; gap:7px; min-width:0; margin:0; }
+  #history-home .hs-bar h1 { font-size:16px; }
+  #hs-days { grid-column:2; }
+  #hs-refresh { width:26px; }
+}
 .hs-overview { gap:0; border:none; display:grid; grid-template-columns: 38% 1fr; padding-block:12px; }
 #hs-chart { grid-column:2; grid-row:1; display:grid; grid-template-columns:29% 1fr; align-items:center; }
 #hs-stats { grid-column:1; grid-row:1; display:flex; justify-content:space-around; }
