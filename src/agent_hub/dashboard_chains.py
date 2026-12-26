@@ -9,7 +9,7 @@ import sqlite3
 import threading
 from collections import OrderedDict, defaultdict, deque
 
-from .dashboard import _integer, _string, _text
+from .dashboard import _integer, _string, _text, review_task_ids
 from .models import HubError, TERMINAL
 
 
@@ -80,6 +80,7 @@ class DashboardChains:
                 json_extract(data,'$.agent') AS agent,
                 json_extract(data,'$.controller') AS controller,
                 json_extract(data,'$.parent_id') AS parent_id,
+                json_extract(data,'$.work_relation') AS work_relation,
                 CASE WHEN json_extract(data,'$.resume_session') THEN 1
                      WHEN length(json_extract(data,'$.resume_session')) > 0 THEN 1 ELSE 0 END AS resumed,
                 ((? = '' OR id LIKE ? ESCAPE '\\' OR json_extract(data,'$.prompt') LIKE ? ESCAPE '\\')
@@ -103,8 +104,6 @@ class DashboardChains:
         neighbors = defaultdict(set)
         edges = []
         dangling = set()
-        reviews = set()
-        parent_children = defaultdict(list)
         for ident, task in tasks.items():
             source = task['parent_id']
             if not source:
@@ -116,7 +115,6 @@ class DashboardChains:
                               kind='continuation' if task['resumed'] else 'switch_executor'))
             neighbors[source].add(ident)
             neighbors[ident].add(source)
-            parent_children[source].append(ident)
         # Explicit work_item membership unifies develop/review/rework without guessing.
         relation_kind = {
             'review': 'review', 'rework': 'rework', 'continuation': 'continuation',
@@ -134,37 +132,18 @@ class DashboardChains:
                 edges.append(dict(source=related, target=task_id, kind=kind))
                 neighbors[related].add(task_id)
                 neighbors[task_id].add(related)
-                if kind == 'review':
-                    reviews.add(task_id)
             # A star preserves component membership without a quadratic clique.
             # These grouping links are not displayed as fabricated graph edges.
             representative = representatives.setdefault(member['work_item_id'], task_id)
             if representative != task_id:
                 neighbors[task_id].add(representative)
                 neighbors[representative].add(task_id)
-        # Continuing a reviewer remains review work and must not replace the
-        # latest implementation's acceptance/execution state.
-        # Explicit work_item relation=rework is always implementation (even if
-        # parent_id points at a review attempt) and must never stay in reviews.
-        # A review may omit related_task_id (it can review a commit no Hub task produced) and then
-        # has no edge above: seed every explicit review member before propagating to continuations.
-        reviews.update(task_id for task_id, member in task_work.items() if member.get('relation') == 'review')
-        queue = deque(reviews)
-        while queue:
-            for child in parent_children[queue.popleft()]:
-                member = task_work.get(child) or {}
-                if member.get('relation') == 'rework':
-                    continue
-                if child not in reviews:
-                    reviews.add(child)
-                    queue.append(child)
-        for task_id, member in task_work.items():
-            if member.get('relation') == 'review':
-                reviews.add(task_id)
-            elif member.get('relation') == 'rework':
-                reviews.discard(task_id)
+        # Unlinked reviews also count. Never let their follow-ups replace the implementation.
         for ident, task in tasks.items():
-            task['relation'] = 'review' if ident in reviews else task_work.get(ident, {}).get('relation')
+            task['relation'] = task_work.get(ident, {}).get('relation', task['work_relation'])
+        reviews = review_task_ids((ident, task['parent_id'], task['relation']) for ident, task in tasks.items())
+        for ident in reviews:
+            tasks[ident]['relation'] = 'review'
         components, membership = [], {}
         for ident in tasks:
             if ident in membership:

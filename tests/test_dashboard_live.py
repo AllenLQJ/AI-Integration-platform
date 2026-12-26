@@ -249,6 +249,121 @@ class LiveEndpointTests(unittest.TestCase):
         self.assertEqual(cards[retry['id']]['related_task_id'], first['id'])
         self.assertEqual(cards[first['id']]['resolution'], {'by': 'rereview', 'task_id': retry['id']})
 
+    def test_continued_review_failure_reaches_live_and_history_even_if_parent_is_outside_window(self):
+        from agent_hub.dashboard import Dashboard
+        from agent_hub.dashboard_chains import DashboardChains
+
+        first = self.submit('initial', 'PASS', 'mini-03', relation='review')
+        self.wait_state(first['id'], {'succeeded'})
+        child = self.service.call('continue_task', dict(request_id='continued', task_id=first['id'],
+                                                        prompt='FAIL\nP1 regression'))['id']
+        self.wait_state(child, {'succeeded'})
+        with self.service.store.connection(write=True) as db:
+            db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - 7200, first['id']))
+        _, live = self.live('?hours=1&controller=mini-03')
+        self.assertEqual([c['id'] for c in live['recent']], [child])
+        self.assertEqual([c['id'] for c in live['attention']], [child])
+        card = live['attention'][0]
+        self.assertEqual((card['state'], card['relation'], card['verdict'], card['attention'],
+                          card['blocking_findings']), ('succeeded', 'review', 'FAIL', '审核未通过', 1))
+        dashboard = Dashboard(self.service)
+        for detail in (DashboardChains(dashboard).detail(child), dashboard.detail(child)):
+            final = next(m for m in detail['messages'] if m['id'] == child + ':result')
+            self.assertEqual(final['review_verdict'], card['verdict'])
+        self.assertEqual(self.service.store.get(child)['work_relation'], 'continuation')
+        self.assertEqual(self.service.work_items.membership(child)['relation'], 'continuation')
+
+    def test_inherited_pass_does_not_count_as_explicit_rereview(self):
+        first = self.submit('initial', 'FAIL', 'mini-03', relation='review')
+        self.wait_state(first['id'], {'succeeded'})
+        child = self.service.call('continue_task', dict(request_id='continued', task_id=first['id'],
+                                                        prompt='PASS'))['id']
+        self.wait_state(child, {'succeeded'})
+        _, before = self.live()
+        self.assertEqual(next(c for c in before['recent'] if c['id'] == child).get('verdict'), 'PASS')
+        self.assertEqual([c['id'] for c in before['attention']], [first['id']])
+        retry = self.submit('explicit', 'PASS', 'mini-03', work_item_id=first['work_item_id'],
+                            relation='review', related_task_id=first['id'])
+        self.wait_state(retry['id'], {'succeeded'})
+        _, after = self.live()
+        self.assertEqual(after['attention'], [])
+        old = next(c for c in after['recent'] if c['id'] == first['id'])
+        self.assertEqual(old['resolution'], {'by': 'rereview', 'task_id': retry['id']})
+
+    def test_review_switch_chains_stop_at_rework_and_only_direct_rechecks_clear_failures(self):
+        def finish(name, relation, parent=None, answer='FAIL', target=None):
+            uid = self._make_task(name, work_item_id='wi', work_relation=relation, parent_id=parent,
+                                  work_related_task_id=target or parent)['id']
+            self.service.store.finish(uid, 'succeeded', {'answer': answer})
+            return uid
+
+        root = finish('initial', 'review')
+        switched = finish('switch', 'switch', root, 'PASS')
+        failed = finish('second', 'continuation', switched)
+        rework = finish('rework', 'rework', failed)
+        follow = finish('development', 'continuation', rework)
+        unrelated = finish('standalone', 'continuation', target=root)
+        _, before = self.live()
+        self.assertEqual({c['id'] for c in before['attention']}, {root, failed})
+        cards = {c['id']: c for c in before['recent']}
+        self.assertEqual(cards[switched]['verdict'], 'PASS')
+        for uid in (rework, follow, unrelated):
+            self.assertNotIn('verdict', cards[uid])
+        finish('explicit', 'review', answer='PASS', target=failed)
+        _, after = self.live()
+        self.assertEqual([c['id'] for c in after['attention']], [root])
+
+    def test_switch_executor_reports_the_verdict_for_its_own_target(self):
+        sha = 'b' * 40
+        root = self.submit('first', 'PASS', 'mini-03', relation='review')
+        self.wait_state(root['id'], {'succeeded'})
+        adapter = Fake()
+        with patch.dict(self.service.adapters, {'other': adapter}), patch.object(
+                adapter, 'run', return_value={'answer': f'VERDICT: FAIL {sha}', 'session_id': 'second'}):
+            child = self.service.call('switch_executor', dict(
+                task_id=root['id'], request_id='change', agent='other', mode='read_only',
+                prompt=f'当前目录检出的提交应为 {sha}'))['id']
+            self.wait_state(child, {'succeeded'})
+            _, data = self.live()
+        self.assertEqual([(c['id'], c['verdict']) for c in data['attention']], [(child, 'FAIL')])
+        self.assertEqual(self.service.store.get(child)['work_relation'], 'switch')
+
+    def test_backfilled_review_invalidates_cached_outcome_without_changing_task(self):
+        from agent_hub.dashboard_live import LiveView
+        from hub_fixtures import ensure_work_item
+
+        parent = self._make_task('not-yet-linked', controller='other')['id']
+        self.service.store.finish(parent, 'succeeded', {'answer': 'PASS'})
+        child = self._make_task('follow', parent_id=parent)['id']
+        self.service.store.finish(child, 'succeeded', {'answer': 'FAIL'})
+        view = LiveView(self.service)
+        before = view.snapshot(controller='mini-03')
+        self.assertNotIn('verdict', before['recent'][0])
+        item = ensure_work_item(self.service)
+        self.service.work_items.attach(item, parent, 'review')
+        after = view.snapshot(controller='mini-03')
+        self.assertEqual([c['id'] for c in after['attention']], [child])
+        self.assertEqual(after['attention'][0]['verdict'], 'FAIL')
+        self.assertNotIn('work_relation', self.service.store.get(child))
+        # A later explicit re-review can target the newly linked historical child.
+        self.service.work_items.attach(item, child, 'continuation', parent)
+        retry = self.submit('explicit', 'PASS', 'mini-03', work_item_id=item,
+                            relation='review', related_task_id=child)
+        self.wait_state(retry['id'], {'succeeded'})
+        self.assertEqual(view.snapshot(controller='mini-03')['attention'], [])
+
+    def test_review_metadata_ignores_unrelated_cycles_and_dangling_parents(self):
+        from agent_hub.dashboard import scoped_reviews
+
+        first = self._make_task('one')['id']
+        second = self._make_task('two', parent_id=first)['id']
+        orphan = self._make_task('three', parent_id='missing')['id']
+        with self.service.store.connection(write=True) as db:
+            db.execute("UPDATE tasks SET data=json_set(data,'$.parent_id',?) WHERE id=?", (second, first))
+            self.assertEqual(scoped_reviews(db, [first, orphan]), {})
+            db.execute("UPDATE tasks SET data=json_set(data,'$.work_relation','review') WHERE id=?", (second,))
+            self.assertEqual(set(scoped_reviews(db, [first, orphan])), {first, second})
+
     def test_rereview_requires_direct_link_and_later_pass(self):
         def review(name, item='item1', controller='mini-03', **kwargs):
             return self._make_task(name, controller, work_relation='review', work_item_id=item, **kwargs)['id']

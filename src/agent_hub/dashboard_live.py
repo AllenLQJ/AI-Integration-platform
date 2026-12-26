@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 
-from .dashboard import _text, review_verdict
+from .dashboard import _text, review_verdict, scoped_reviews
 from .models import DEFAULT_PER_AGENT_CONCURRENCY
 from .workspaces import run_safe_git, workspace_key
 
@@ -215,21 +215,22 @@ class LiveView:
                 del self.diff_cache[stale]
         return stats
 
-    def _outcome(self, task):
+    def _outcome(self, task, *, review):
         """First line of the answer and, for reviews, the verdict and P0/P1 count (cached per update)."""
-        key = (task['id'], task['updated'])
+        # Historical links can change a descendant's role without touching its timestamp.
+        key = (task['id'], task['updated'], review)
         with self.lock:
             cached = self.outcome_cache.get(key)
         if cached is not None:
             return cached
-        outcome = self._read_outcome(task)
+        outcome = self._read_outcome(task, review=review)
         with self.lock:
             if len(self.outcome_cache) >= OUTCOME_CACHE:
                 self.outcome_cache.pop(next(iter(self.outcome_cache)))
             self.outcome_cache[key] = outcome
         return outcome
 
-    def _read_outcome(self, task):
+    def _read_outcome(self, task, *, review):
         try:
             result = self.store.read_result(task)
         except Exception:
@@ -240,7 +241,7 @@ class LiveView:
         answer = result.get('answer') if isinstance(result.get('answer'), str) else ''
         lines = answer.splitlines()
         head = ''
-        if task.get('work_relation') == 'review' and answer:
+        if review and answer:
             verdict, index = review_verdict(lines, task.get('prompt'))
             if verdict:
                 outcome['verdict'] = verdict
@@ -257,10 +258,10 @@ class LiveView:
             outcome['error_code'] = _clip(result['error_code'], 64)
         return outcome
 
-    def _card(self, task, live, now):
+    def _card(self, task, live, now, *, review):
         prompt = _text(task.get('prompt', '')).strip()
         card = dict(id=task['id'], agent=_text(task.get('agent', '')), mode=_text(task.get('mode', '')),
-                    state=_text(task['state']), relation=_clip(task.get('work_relation'), 32),
+                    state=_text(task['state']), relation='review' if review else _clip(task.get('work_relation'), 32),
                     related_task_id=_clip(task.get('work_related_task_id'), 64) or None,
                     work_item_id=_clip(task.get('work_item_id'), 64) or None,
                     controller=_clip(task.get('controller'), 64) or None,
@@ -275,7 +276,7 @@ class LiveView:
             card.update(self._activity(task))
             card['elapsed'] = max(0, int(now - task['created']))
         else:
-            card.update(self._outcome(task))
+            card.update(self._outcome(task, review=review))
             card['duration'] = max(0, int(task['updated'] - task['created']))
         branch = self._branch(task, live)
         if branch:
@@ -359,7 +360,7 @@ class LiveView:
             key = (task['work_item_id'], task.get('controller'), task.get('agent'))
             if not all(key):
                 continue
-            verdict = self._outcome(task).get('verdict')
+            verdict = self._outcome(task, review=True).get('verdict')
             if verdict in _REJECTED and task['id'] not in handled:
                 pending.setdefault(key, []).append(task)
                 continue
@@ -440,6 +441,7 @@ class LiveView:
             if finished_total == MAX_ROWS:
                 finished_total = db.execute('SELECT count(*) ' + scope, params).fetchone()[0]
             peaks = self._peaks(db, active + finished, since, now)
+            reviews = scoped_reviews(db, [row['id'] for row in active + finished])
             controllers = sorted(row[0] for row in db.execute(
                 "SELECT DISTINCT json_extract(data, '$.controller') FROM tasks WHERE (state IN (%s) OR updated >= ?) "
                 "AND json_extract(data, '$.controller') IS NOT NULL LIMIT 100" % marks, (*ACTIVE, since))
@@ -455,15 +457,16 @@ class LiveView:
         capacity = self.capacity()
         running, queued, attention, recent = [], [], [], []
         for task in active_tasks:
+            is_review = task['id'] in reviews
             if task['state'] in {'running', 'cancelling'}:
-                running.append(self._card(task, True, now))
+                running.append(self._card(task, True, now, review=is_review))
             elif task['state'] == 'queued':
-                card = self._card(task, False, now)
+                card = self._card(task, False, now, review=is_review)
                 card['queue_reason'] = self._queue_reason(task, capacity)
                 card['waiting'] = max(0, int(now - task['created']))
                 queued.append(card)
             else:
-                card = self._card(task, True, now)
+                card = self._card(task, True, now, review=is_review)
                 card['attention'] = '需要人工介入'
                 attention.append(card)
         # Explicit links take precedence over historical inference.
@@ -477,12 +480,13 @@ class LiveView:
                           'delivery_unknown': '投递状态不确定'}.get(state, state)
             elif task.get('merge_blocked') or (task.get('ref_integrity') or {}).get('merge_blocked'):
                 reason = '合并被阻断'
-            elif task.get('work_relation') == 'review':
-                verdict = self._outcome(task).get('verdict')
+            elif task['id'] in reviews:
+                verdict = self._outcome(task, review=True).get('verdict')
                 if verdict in _REJECTED:
                     reason = '审核未通过'
-                elif (state == 'succeeded' and verdict == 'PASS' and task.get('work_item_id')
-                      and task.get('work_related_task_id')):
+                # A continuation/switch points to its parent, not an explicit re-review target.
+                elif (state == 'succeeded' and verdict == 'PASS' and task.get('work_relation') == 'review'
+                      and task.get('work_item_id') and task.get('work_related_task_id')):
                     target = (task['work_item_id'], task['work_related_task_id'])
                     if target not in passed or task['created'] > passed[target]['created']:
                         passed[target] = task
@@ -495,7 +499,7 @@ class LiveView:
                 resolution = {'by': 'controller', 'note': notes[task['id']]}
             elif reason == '审核未通过':
                 # Rework and sibling reviews are not proof that this finding was resolved.
-                review = passed.get((task.get('work_item_id'), task['id']))
+                review = passed.get((reviews[task['id']], task['id']))
                 if review and review['created'] > task['updated']:
                     resolution = {'by': 'rereview', 'task_id': review['id']}
                 elif task['id'] in legacy:
@@ -508,7 +512,7 @@ class LiveView:
             need_attention = bool(reason) and resolution is None and len(attention) < ATTENTION_LIMIT
             if not need_recent and not need_attention:
                 continue
-            card = self._card(task, False, now)
+            card = self._card(task, False, now, review=task['id'] in reviews)
             if need_recent:
                 recent.append(dict(card, resolution=resolution) if resolution else card)
             if need_attention:

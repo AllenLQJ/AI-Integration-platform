@@ -5,6 +5,7 @@ DTOs intentionally exclude task internals and executable/artifact filesystem pat
 """
 import json
 import re
+from collections import defaultdict
 from pathlib import PureWindowsPath
 
 from .models import HubError, TERMINAL, redact
@@ -20,6 +21,51 @@ _REVIEW_TARGET = re.compile(r'(?:当前目录检出的提交应为|VERDICT:\s*(?
 _LEGACY_LABEL = r'PASS|FAIL(?:ED)?|REJECT(?:ED)?|REVISION_REQUIRED'
 _LEGACY_VERDICT = re.compile(rf'(?:结论[：:]\s*)?({_LEGACY_LABEL})(?=$|[：:。,.，])', re.I)
 _OTHER_LABEL = re.compile(rf'\b(?:{_LEGACY_LABEL})\b', re.I)
+
+
+def review_task_ids(lineage):
+    """Propagate review identity along parent links only. Rework starts an implementation."""
+    children = defaultdict(list)
+    reviews = set()
+    for ident, parent, relation in lineage:
+        if relation == 'review':
+            reviews.add(ident)
+        elif parent and relation != 'rework':
+            children[parent].append(ident)
+    pending = list(reviews)
+    while pending:
+        for child in children.get(pending.pop(), ()):
+            if child not in reviews:
+                reviews.add(child)
+                pending.append(child)
+    return reviews
+
+
+def scoped_reviews(db, task_ids):
+    """Map review IDs to their optional work item, including links added after execution."""
+    if not task_ids:
+        return {}
+    # link_task can associate a historical task without changing its task JSON.
+    # Pure Store databases predate work items. UNION terminates even for old cyclic links.
+    members = db.execute("SELECT 1 FROM sqlite_master WHERE name='work_item_members'").fetchone()
+    join = 'LEFT JOIN work_item_members m ON m.task_id=t.id' if members else ''
+    role = "json_extract(t.data,'$.work_relation')"
+    item = "json_extract(t.data,'$.work_item_id')"
+    if members:
+        role = f'coalesce(m.relation, {role})'
+        item = f'coalesce(m.work_item_id, {item})'
+    marks = ','.join('?' * len(task_ids))
+    rows = db.execute(f"""
+        WITH RECURSIVE lineage(id) AS (
+            SELECT id FROM tasks WHERE id IN ({marks})
+            UNION
+            SELECT json_extract(t.data,'$.parent_id') FROM lineage l JOIN tasks t ON t.id=l.id
+        )
+        SELECT t.id, json_extract(t.data,'$.parent_id'), {role}, {item}
+        FROM lineage l JOIN tasks t ON t.id=l.id {join}
+    """, task_ids).fetchall()
+    reviews = review_task_ids((ident, parent, role) for ident, parent, role, _ in rows)
+    return {ident: item for ident, _, _, item in rows if ident in reviews}
 
 
 def review_verdict(lines, prompt):
@@ -269,9 +315,11 @@ class Dashboard:
                                   'task.prompt', 'complete', task['created'])]
         if _batch is None:
             with self.store.connection() as db:
+                is_review = task_id in scoped_reviews(db, [task_id])
                 rows = db.execute("SELECT * FROM events WHERE task_id=? AND kind='message' ORDER BY seq DESC LIMIT 201",
                                   (task_id,)).fetchall()
         else:
+            is_review = task_id in _batch['review_ids']
             rows = sorted(_batch['messages'].get(task_id, []), key=lambda row: row['seq'], reverse=True)
         recorded = []
         for row in reversed(rows[:200]):
@@ -313,7 +361,7 @@ class Dashboard:
         answer = result.get('answer')
         final = self._message(task_id + ':result', 'assistant', answer, 'task.result', 'complete', task['updated']) if isinstance(answer, str) and answer else None
         if final:
-            if task.get('work_relation') == 'review' or (_batch and task_id in _batch['review_ids']):
+            if is_review:
                 final['review_verdict'], _ = review_verdict(answer.splitlines(), task.get('prompt'))
             # CLI adapters can aggregate several event messages into one final answer.
             joined = '\n'.join(m['text'] for m in recorded)
