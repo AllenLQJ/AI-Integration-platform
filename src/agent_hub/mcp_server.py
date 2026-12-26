@@ -110,7 +110,9 @@ def submit_task(request_id: str, agent: str, prompt: str, cwd: str,
     Muse 仅 delegate，Hub 不保证其只读，权限由远端/客户端决定。
     插件与 command 执行器名称可由配置定义；提交前用 list_agents 检查 modes/permissions。
     permissions 返回限制执行方及允许写入等信息。
-    content_review 条件由总控审核后用 record_verification 登记（自动审核已移除，acceptance.review 会被拒绝）。
+    content_review 条件由总控审核后经管理 CLI/RPC 的 record_verification 登记。
+    纯内容审核没有其他产物时，可核对 get_result.answer 后引用本轮验证记录中的回答 artifact_id。
+    自动审核已移除，acceptance.review 会被拒绝。
     迁移：刷新 MCP 工具列表；旧历史任务仍可读，可用 link_task 补关联。
     controller 为看板分组用的主控标签；省略时取 AGENT_HUB_CONTROLLER 或本会话工作目录名（如 Orca 工作区 mini-03）。
     controller_id / controller_epoch：当 work_item_id 已有工作项租约时须提供匹配值，否则报 CONTROLLER_STALE 且不创建任务；
@@ -392,7 +394,9 @@ def link_task(request_id: str, work_item_id: str, task_id: str, relation: str = 
 @hub_tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
 def reconcile_task(request_id: str, task_id: str, controller_id: str | None = None,
                    controller_epoch: StrictInt | None = None) -> dict:
-    """核对/回收已 accepted 但本地观测中断的远端任务（如 Muse/SSH 的 REMOTE_STATE_UNKNOWN）。
+    """仅限实现 reconcile 的适配器，核对已 accepted 但本地观测中断的远端任务。
+
+    内置 Muse 和 SSH Remote 不支持此操作。请保留原任务 ID，人工核对远端状态，勿重发。
 
     仅使用已持久化 session/baseline/marker 做有界 GET；禁止 POST 新消息/新会话/interrupt/重复派发。
     远端仍忙则记录“远端仍在运行”；仅有归属正确、baseline 之后、匹配本任务结束标记且稳定 idle 才回收结果。

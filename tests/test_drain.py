@@ -9,10 +9,13 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from http.client import IncompleteRead
+from unittest.mock import Mock, patch
 
 from agent_hub.client import Client
-from agent_hub.daemon import DRAIN_POLL_SECONDS, make_server
+from agent_hub.daemon import DRAIN_POLL_SECONDS, make_server, start_drain
 from agent_hub.models import HubError
+from agent_hub.scheduler import SchedulerMixin
 from agent_hub.service import Service
 from hub_fixtures import with_work_item
 
@@ -86,6 +89,39 @@ class DrainTests(unittest.TestCase):
 
     def state(self, task):
         return self.service.store.get(task['id'])['state']
+
+    def test_drain_waits_for_dispatch_already_inside_its_critical_section(self):
+        # Pause after the drain check but before the scheduler publishes its first runner.
+        scanning, release, entered = threading.Event(), threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+        replies = []
+
+        def pause(task):
+            scanning.set()
+            release.wait(5)
+            return False
+
+        def drain():
+            entered.set()
+            replies.append(start_drain(self.server, self.service, 60))
+
+        with patch.object(self.service, '_shares_workspace', pause):
+            task = self.submit('dispatching', self.root / 'a')
+            self.assertTrue(scanning.wait(5))
+            thread = threading.Thread(target=drain, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(5))
+                thread.join(.2)
+                self.assertTrue(thread.is_alive(), 'drain declared idle before runner registration')
+                self.assertTrue(self.health()['ok'])
+            finally:
+                release.set()
+                thread.join(5)
+        self.assertEqual(replies[0]['running'], 1)
+        self.assertEqual(self.state(task), 'running')
+        self.gate.release.set()
+        self.assertTrue(wait_for(lambda: self.state(task) == 'succeeded'))
 
     def test_drain_finishes_running_work_keeps_queued_and_exits(self):
         running = self.submit('running', self.root / 'a')
@@ -169,6 +205,101 @@ class DrainTests(unittest.TestCase):
         self.assertEqual(store.get(user['id'])['result']['error_code'], 'CANCELLED')
 
 
+class VerificationDrainTests(unittest.TestCase):
+    def test_drain_during_discovery_prevents_verifier_registration(self):
+        service = SchedulerMixin()
+        service.lock = threading.RLock()
+        service.draining, service.stopping = threading.Event(), threading.Event()
+        service.auto_rework_pending, service.verification_active = set(), {}
+        service.concurrency, service.verification_retry_at = 1, 0
+        service.verification, service.verify = Mock(), Mock()
+
+        def discover():
+            service.draining.set()
+            return ['pending']
+
+        service.verification.pending.side_effect = discover
+        service._dispatch_verification()
+        self.assertFalse(service.verification_active)
+        service.verify.assert_not_called()
+
+
+class DrainClientTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.client = Client(tmp.name)
+        self.descriptor = Path(tmp.name, 'connection.json')
+        self.descriptor.write_text(json.dumps({'pid': os.getpid()}), encoding='utf-8')
+        self.client.request = Mock()
+        self.client.ensure = Mock()
+        self.reply = {'ok': True, 'draining': True}
+
+    def test_transient_health_error_does_not_hide_drain_timeout(self):
+        self.client.request.side_effect = [self.reply, OSError('busy'), IncompleteRead(b'{'),
+                                           {'ok': True, 'draining': False, 'running': 1}]
+        with patch('agent_hub.client.time') as clock:
+            clock.monotonic.side_effect = iter(range(0, 500, 10))
+            with self.assertRaises(HubError) as error:
+                self.client.stop(drain=True)
+        self.assertEqual(error.exception.code, 'DRAIN_TIMEOUT')
+        self.assertEqual(error.exception.details['running'], 1)
+        self.assertEqual(self.client.request.call_count, 4)
+
+    def test_unconfirmed_exit_never_reports_success(self):
+        def request(path, *args, **kwargs):
+            if path == '/shutdown':
+                return self.reply
+            raise TimeoutError('health unavailable')
+        self.client.request.side_effect = request
+        with patch('agent_hub.client.time') as clock:
+            clock.monotonic.side_effect = iter(range(0, 5000, 20))
+            with self.assertRaises(HubError) as error:
+                self.client.stop(drain=True, timeout_seconds=10)
+        self.assertEqual(error.exception.code, 'STOP_TIMEOUT')
+
+    def test_missing_descriptor_is_not_proof_of_exit(self):
+        def shutdown(*args, **kwargs):
+            self.descriptor.unlink()
+            return self.reply
+        self.client.request.side_effect = shutdown
+        with patch('agent_hub.client.time') as clock:
+            clock.monotonic.side_effect = iter(range(0, 500, 20))
+            with self.assertRaises(HubError) as error:
+                self.client.stop(drain=True)
+        self.assertEqual(error.exception.code, 'STOP_TIMEOUT')
+
+    def test_restart_cannot_target_a_replacement_daemon(self):
+        def swap_pid(pid):
+            self.descriptor.write_text(json.dumps({'pid': pid + 1}), encoding='utf-8')
+            return False
+        self.client.request = Client(self.client.root).request
+        with patch.object(self.client, '_process_exited', side_effect=swap_pid):
+            with self.assertRaises(HubError) as error:
+                self.client.restart()
+        self.assertEqual(error.exception.code, 'DAEMON_CHANGED')
+        self.client.ensure.assert_not_called()
+
+    def test_restart_refuses_corrupt_descriptor(self):
+        self.descriptor.write_text('{', encoding='utf-8')
+        with self.assertRaises(HubError) as error:
+            self.client.restart()
+        self.assertEqual(error.exception.code, 'INVALID_CONNECTION')
+        self.client.ensure.assert_not_called()
+
+    def test_restart_does_not_ignore_failed_shutdown_of_live_pid(self):
+        self.client.request.side_effect = [TimeoutError(), {'ok': True, 'pid': os.getpid()}]
+        with self.assertRaises(HubError):
+            self.client.restart()
+        self.client.ensure.assert_not_called()
+
+    def test_restart_rejects_old_pid_even_after_stop(self):
+        self.client._drain = Mock(return_value={'stopped': True})
+        self.client.request.return_value = {'ok': True, 'pid': os.getpid()}
+        with self.assertRaises(HubError):
+            self.client.restart()
+
+
 class CloseBudgetTests(unittest.TestCase):
     def test_hung_runners_share_one_join_budget(self):
         with tempfile.TemporaryDirectory() as td:
@@ -194,6 +325,26 @@ class CloseBudgetTests(unittest.TestCase):
 
 @unittest.skipIf(os.name == 'nt', 'POSIX daemon process')
 class ClientRestartTests(unittest.TestCase):
+    def test_drain_while_long_lived_frontend_has_not_reaped_its_child(self):
+        # The CLI cannot waitpid() a daemon owned by another live MCP frontend.
+        with tempfile.TemporaryDirectory() as td:
+            owner = Client(td)
+            owner.ensure()
+            process = owner._process
+            try:
+                command = [sys.executable, '-m', 'agent_hub', 'stop', '--drain',
+                           '--data-dir', td, '--timeout', '10']
+                stopped = subprocess.run(command, capture_output=True, text=True, timeout=15)
+                self.assertEqual(stopped.returncode, 0, stopped.stdout + stopped.stderr)
+                self.assertTrue(json.loads(stopped.stdout)['stopped'])
+                self.assertIsNone(owner._connection_pid())
+                self.assertIsNone(process.returncode)  # owner has not yet polled or waited
+                self.assertEqual(process.wait(5), 0)
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                    process.wait(10)
+
     def test_drain_stop_waits_for_exit_and_restart_starts_new_code(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

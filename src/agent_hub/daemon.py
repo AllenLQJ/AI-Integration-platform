@@ -21,6 +21,7 @@ MAX_HTTP_THREADS = int(os.environ.get('AGENT_HUB_MAX_HTTP_THREADS', '64'))
 # Longest request is a 10 s wait_for_task page; it returns early once Service.stopping is set.
 REQUEST_DRAIN_SECONDS = 15
 DRAIN_DEFAULT_SECONDS = 3600
+DRAIN_LOCK_SECONDS = 5
 DRAIN_POLL_SECONDS = .5
 _log = logging.getLogger(__name__)
 
@@ -48,11 +49,20 @@ def start_drain(server, service, timeout):
     drain never cancels anything (plain /shutdown does). A second request while a
     drain is running reports it instead of starting another.
     """
-    with _drain_lock:
+    # Both dispatchers publish workers under this lock. Once the gate is closed,
+    # busy() can only decrease until the drain times out; /health stays lock-free.
+    # Fail before the HTTP client times out, not a delayed shutdown after
+    # the caller has already abandoned its restart.
+    if not service.lock.acquire(timeout=DRAIN_LOCK_SECONDS):
+        raise HubError('DAEMON_BUSY', '后台繁忙，未启动排空')
+    try:
         if service.draining.is_set():
             return dict(draining=True, already=True, **service.busy())
         service.draining.set()
-    _log.info('开始排空：不再派发新任务，等待在途任务结束后退出（最长 %ss），在途 %s', timeout, service.busy())
+        initial = service.busy()
+    finally:
+        service.lock.release()
+    _log.info('开始排空：不再派发新任务，等待在途任务结束后退出（最长 %ss），在途 %s', timeout, initial)
 
     def wait_then_stop():
         deadline = time.monotonic() + timeout
@@ -62,17 +72,16 @@ def start_drain(server, service, timeout):
                 request_stop(server, '排空完成')
                 return
             if time.monotonic() >= deadline:
-                with _drain_lock:
+                with service.lock:
+                    if service.stopping.is_set():
+                        return
                     service.draining.clear()
                 service.scheduler_wakeup.set()
                 _log.warning('排空超时，仍有在途工作 %s；已恢复派发，未停止服务', busy)
                 return
             time.sleep(DRAIN_POLL_SECONDS)
     threading.Thread(target=wait_then_stop, name='agent-hub-drain', daemon=True).start()
-    return dict(draining=True, already=False, timeout_seconds=timeout, **service.busy())
-
-
-_drain_lock = threading.Lock()
+    return dict(draining=True, already=False, timeout_seconds=timeout, **initial)
 
 
 class HubHTTPServer(ThreadingHTTPServer):
@@ -314,7 +323,11 @@ def make_server(service, token, port=0):
                 except (ValueError, TypeError):
                     return self.respond(400, {'error': {'code': 'INVALID_ARGUMENT', 'message': '停止参数不正确'}})
                 if drain:
-                    return self.respond(200, dict(start_drain(self.server, service, timeout), ok=True))
+                    try:
+                        reply = start_drain(self.server, service, timeout)
+                    except HubError as error:
+                        return self.respond(503, {'error': {'code': error.code, 'message': str(error)}})
+                    return self.respond(200, dict(reply, ok=True))
                 self.respond(200, {'ok': True})
                 request_stop(self.server, '停止请求（/shutdown）')
                 return

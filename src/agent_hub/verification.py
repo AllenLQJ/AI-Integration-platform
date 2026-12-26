@@ -245,6 +245,25 @@ class Verification:
         with self.store.connection() as db:
             return [json.loads(r['data']) for r in db.execute('SELECT data FROM artifact_index WHERE task_id=? ORDER BY id', (task_id,))]
 
+    def _answer_metadata(self, task):
+        # Fingerprint the exact redacted get_result.answer, never a progress event or a claimed digest.
+        result = self.store.read_result(task)
+        answer = result.get('answer')
+        if (result.get('result_available') is False or not isinstance(answer, str)
+                or not answer.strip() or self.store.safe(answer) != answer):
+            return None
+        content = answer.encode('utf-8')
+        return dict(sha256=hashlib.sha256(content).hexdigest(), size_bytes=len(content))
+
+    def _review_artifacts(self, task):
+        artifacts = self.artifacts(task['id'])
+        if not any(a['source'] == 'answer' for a in artifacts):
+            return artifacts
+        # History retains earlier indexes, but an unavailable or changed answer cannot be cited.
+        current = self._answer_metadata(task)
+        return [a for a in artifacts if a['source'] != 'answer' or
+                (current and a['sha256'] == current['sha256'] and a['size_bytes'] == current['size_bytes'])]
+
     def index(self, task, source, key, data):
         ident = uuid.uuid5(uuid.NAMESPACE_URL, task['id'] + ':' + source + ':' + key + ':' + data['sha256']).hex
         item = dict(data, artifact_id=ident, logical_id='artifact://' + ident, source=source)
@@ -615,7 +634,9 @@ class Verification:
             try:
                 self.checkpoint()
                 self.ensure(task)
-                if automatic and self.summary(task)['state'] != 'awaiting_verification':
+                # The per-task lock excludes a live verifier. A verifying row
+                # can survive a failed save followed by a failed retry write.
+                if automatic and self.summary(task)['state'] not in {'awaiting_verification', 'verifying'}:
                     with self.lock:
                         self.pending_ids.discard(task_id)
                     return self.fields(task)
@@ -639,6 +660,16 @@ class Verification:
                     checks.append(dict(criterion_id=c['id'], outcome=outcome, reason=reason, evidence=evidence,
                                        verifier={'name': 'hub-deterministic', 'version': '1'}, checked_at=time.time(), verification_run_id=run_id))
                 self.local.budget = None
+                # A text-only review needs a citable subject, not an automatic verdict.
+                # Never substitute a self-report for a file/media check or its evidence.
+                if (all(c['kind'] == 'content_review' for c in task['acceptance']['criteria'])
+                        and not any(a['source'] != 'answer' for a in self.artifacts(task_id))):
+                    metadata = self._answer_metadata(task)
+                    if metadata:
+                        self.checkpoint()
+                        evidence = self.index(task, 'answer', 'answer', dict(metadata, change='created'))
+                        for check in checks:
+                            check['evidence'] = evidence
                 state = self.decision(task['acceptance']['criteria'], checks)
                 with self.lock:
                     return self.save(task_id, state, checks, run_id, request_id, expected_run=run_id)
@@ -683,6 +714,36 @@ class Verification:
             db.execute('INSERT INTO events(task_id,kind,data,timestamp) VALUES (?,?,?,?)',
                        (task['id'], 'verification_retry', json.dumps(dict(state=state, reason=reason, retry_count=retries)), time.time()))
 
+    def reads_workspace(self, task):
+        return (has_verifiable_acceptance(task)
+                and any(c['kind'] != 'content_review' for c in task['acceptance']['criteria'])
+                and not self.remote_workspace(task))
+
+    def held_workspaces(self):
+        """Successful attempts still needing local file evidence, including retries.
+
+        pending_ids covers the finish/ensure gap and is rebuilt at startup. Do
+        not rely on live worker slots: discovery can be delayed or at capacity.
+        """
+        with self.lock:
+            ids = list(self.pending_ids)
+        if not ids:
+            return set()
+        paths = set()
+        with self.store.connection() as db:
+            for offset in range(0, len(ids), 400):
+                group = ids[offset:offset + 400]
+                marks = ','.join('?' for _ in group)
+                rows = db.execute(f"""SELECT t.data FROM tasks t
+                    LEFT JOIN verifications v ON v.task_id=t.id
+                    WHERE t.id IN ({marks}) AND t.state='succeeded'
+                    AND (v.state IS NULL OR v.state IN ('not_requested','awaiting_verification','verifying'))""", group)
+                for row in rows:
+                    task = json.loads(row['data'])
+                    if self.reads_workspace(task):
+                        paths.add(task.get('workspace') or task['cwd'])
+        return paths
+
     def pending(self):
         with self.lock:
             ids = list(self.pending_ids)
@@ -706,7 +767,8 @@ class Verification:
                             record = (dict(state=row['verification_state'], data=row['verification_data'])
                                       if row['verification_state'] is not None else None)
                             summary = self.summary_from_row(task, record)
-                            if summary['state'] == 'awaiting_verification' and summary.get('next_retry_at', 0) <= time.time():
+                            if summary['state'] == 'verifying' or (
+                                    summary['state'] == 'awaiting_verification' and summary.get('next_retry_at', 0) <= time.time()):
                                 candidates.append(ident)
                             elif summary['state'] == 'awaiting_verification':
                                 retry_at = summary['next_retry_at']
@@ -718,7 +780,7 @@ class Verification:
             self.pending_ids.difference_update(set(ids) - found)
             return candidates
 
-    def request(self, request_id, content, operation):
+    def request(self, request_id, content, operation, *, creates_task=False):
         if not isinstance(request_id, str) or not 0 < len(request_id) <= 200:
             raise HubError('INVALID_ARGUMENT', 'request_id 需要非空字符串，最多 200 字符')
         digest = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
@@ -727,6 +789,9 @@ class Verification:
         with request_lock:
             with self.store.connection(write=True) as db:
                 row = db.execute('SELECT * FROM verification_requests WHERE request_id=?', (request_id,)).fetchone()
+                if creates_task and not row and db.execute(
+                        'SELECT 1 FROM tasks WHERE request_id=?', (request_id,)).fetchone():
+                    raise HubError('REQUEST_CONFLICT', '该任务没有匹配的交接请求记录')
                 if row and row['digest'] != digest:
                     raise HubError('IDEMPOTENCY_CONFLICT', '验收请求内容发生变化')
                 if row and row['response']:
@@ -736,7 +801,11 @@ class Verification:
                 response = operation()
             except Exception:
                 with self.store.connection(write=True) as db:
-                    db.execute('DELETE FROM verification_requests WHERE request_id=? AND response IS NULL', (request_id,))
+                    # A switch may have committed the child before a later
+                    # notification failed. Retain its exact intent for replay.
+                    if not creates_task or not db.execute(
+                            'SELECT 1 FROM tasks WHERE request_id=?', (request_id,)).fetchone():
+                        db.execute('DELETE FROM verification_requests WHERE request_id=? AND response IS NULL', (request_id,))
                 raise
             with self.store.connection(write=True) as db:
                 db.execute('UPDATE verification_requests SET response=? WHERE request_id=?', (json.dumps(response), request_id))
@@ -1078,7 +1147,8 @@ class Verification:
             task = self.store.get(task_id)
             criteria = (task.get('acceptance') or {}).get('criteria', [])
             ids = {c['id'] for c in criteria}
-            artifacts = {a['artifact_id'] for a in self.artifacts(task_id)}
+            registered = self._review_artifacts(task)
+            artifacts = {a['artifact_id'] for a in registered}
             seen = set()
             for c in checks:
                 if (not isinstance(c, dict) or set(c) != {'criterion_id', 'outcome', 'reason', 'evidence'}
@@ -1091,7 +1161,7 @@ class Verification:
                 seen.add(c['criterion_id'])
             superseded = self.work_item(task_id)['current_task_id'] != task_id
             run_id = uuid.uuid4().hex
-            incoming = [dict(c, evidence={'artifacts': [a for a in self.artifacts(task_id) if a['artifact_id'] in c['evidence']]},
+            incoming = [dict(c, evidence={'artifacts': [a for a in registered if a['artifact_id'] in c['evidence']]},
                              verifier={'name': verifier_id, 'version': 'external-1'}, checked_at=time.time(),
                              verification_run_id=run_id, superseded=superseded) for c in checks]
             if superseded:
@@ -1131,7 +1201,7 @@ class Verification:
                 raise HubError('INVALID_ARGUMENT', 'criterion_id 不存在')
             review_ids = {c['id'] for c in criteria if c['kind'] == 'content_review'}
             targets = {criterion_id} if criterion_id else {c['criterion_id'] for c in self.summary(task).get('checks', []) if c['outcome'] == 'inconclusive'}
-            if targets & review_ids and artifact_id not in {a['artifact_id'] for a in self.artifacts(task_id)}:
+            if targets & review_ids and artifact_id not in {a['artifact_id'] for a in self._review_artifacts(task)}:
                 raise HubError('INVALID_ARGUMENT', 'content_review 必须引用已登记 evidence 的 artifact_id')
             superseded = self.work_item(task_id)['current_task_id'] != task_id
             summary = self.summary(task)

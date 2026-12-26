@@ -58,4 +58,4 @@ stateDiagram-v2
   1. `WORKER_HELD_STATES`（`running`、`waiting_for_user`、`cancelling`）：通过 `self.active` 占位（写任务独占，只读任务满足 `_shares_workspace` 时可共享，但写者等待时阻塞新读者防饥饿）。
   2. 待隔离收尾态（`pending_isolation`）：执行线程已退出 `self.active` 但隔离尚未持久化前仍占工作区。
   3. 已隔离工作区（`workspace_quarantined=1`）：阻止同工作区新任务启动（`queued` 任务直接落 `interrupted`，新 `submit` 报 `WORKSPACE_UNCERTAIN`），直到终态后由 `agent_hub.store.Store.clear_workspace_quarantine` 人工解除。
-- **核对后补救**：`interrupted` 与 `delivery_unknown` 任务若已持久化 `accepted`/`baseline`/`session_id`，可通过 `agent_hub.service.Service.reconcile_task` 向远端核对，仅当核实完整远端完成证据（`allow_complete=True` 且 `evidence_ok` 成立）时由 `agent_hub.store.Store.apply_reconcile` 转为 `succeeded`。
+- **核对后补救**：`interrupted` 与 `delivery_unknown` 任务若执行器实现了 `reconcile`（内置 Muse 和 SSH Remote 暂不支持）且已持久化 `accepted`/`baseline`/`session_id`，可通过 `agent_hub.service.Service.reconcile_task` 向远端核对，仅当核实完整远端完成证据（`allow_complete=True` 且 `evidence_ok` 成立）时由 `agent_hub.store.Store.apply_reconcile` 转为 `succeeded`。

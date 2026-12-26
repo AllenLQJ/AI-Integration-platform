@@ -390,7 +390,7 @@ function renderDetail() {
   if (task.state === 'interrupted' || task.state === 'delivery_unknown') {
     const banner = node('p', 'muted');
     if (isRemoteUncertain(task)) {
-      banner.textContent = '本地观测已中断，远端执行状态未知（可能仍在运行）。这不是“执行失败/已停止”。管理端可用 reconcile_task 沿原任务核对，只读看板不会代为派发。';
+      banner.textContent = '本地观测已中断，远端执行状态未知（可能仍在运行）。这不是“执行失败/已停止”。请保留原任务 ID，核对远端状态，勿重复派发。仅支持核对的适配器可用 reconcile_task，内置 Muse 和 SSH Remote 暂不支持。';
     } else {
       banner.textContent = '本地执行已中断或未确认完成。这不是远端投递失败的证明；本地 CLI 任务无需 reconcile_task。';
     }

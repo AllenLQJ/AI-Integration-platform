@@ -12,7 +12,7 @@ import threading
 import time
 from collections import Counter
 
-from .dashboard import _text
+from .dashboard import _text, review_verdict
 from .models import DEFAULT_PER_AGENT_CONCURRENCY
 from .workspaces import run_safe_git, workspace_key
 
@@ -25,7 +25,6 @@ GIT_TIMEOUT = 3
 OUTCOME_CACHE = 500
 STEP_LIMIT = 6
 DIFF_TTL = 10.0
-_VERDICT = re.compile(r'\b(PASS|REVISION_REQUIRED|REJECT(?:ED)?|FAIL(?:ED)?)\b')
 _PRIORITY = re.compile(r'\bP([01])\b')
 # A controller closes an attention item it handled without a follow-up task (accepted a
 # finding, merged after checking a block) with record_activity(kind=system, operation_id=this).
@@ -242,14 +241,10 @@ class LiveView:
         lines = answer.splitlines()
         head = ''
         if task.get('work_relation') == 'review' and answer:
-            match = _VERDICT.search(answer[:600])
-            if match:
-                outcome['verdict'] = match.group(1)
-                line_start = answer.rfind('\n', 0, match.start()) + 1
-                line_end = answer.find('\n', match.end())
-                after = answer[line_end + 1:].splitlines() if line_end != -1 else ()
-                verdict_line = answer[line_start:] if line_end == -1 else answer[line_start:line_end]
-                head = next((p for p in map(_plain, after) if p), '') or _plain(verdict_line)
+            verdict, index = review_verdict(lines, task.get('prompt'))
+            if verdict:
+                outcome['verdict'] = verdict
+                head = next((p for p in map(_plain, lines[index + 1:]) if p), '') or _plain(lines[index])
             outcome['blocking_findings'] = len(_PRIORITY.findall(answer))
         if not head:
             # Executors often open with progress chatter ("测试正在后台运行…") before the report.
@@ -432,13 +427,18 @@ class LiveView:
         extra = (controller,) if controller else ()
         marks = ','.join('?' * len(ACTIVE))
         with self.store.connection() as db:
+            db.execute('BEGIN')  # Keep the bounded rows and interval count on the same snapshot.
             # Filter by controller in SQL so other sessions' traffic can never push this
             # controller's running or failed tasks out of the bounded window.
             active = db.execute('SELECT * FROM tasks WHERE state IN (%s)%s ORDER BY created LIMIT ?' % (marks, label),
                                 (*ACTIVE, *extra, MAX_ROWS)).fetchall()
-            finished = db.execute('SELECT * FROM tasks WHERE state NOT IN (%s) AND updated >= ?%s '
-                                  'ORDER BY updated DESC LIMIT ?' % (marks, label),
-                                  (*ACTIVE, since, *extra, MAX_ROWS)).fetchall()
+            scope = 'FROM tasks WHERE state NOT IN (%s) AND updated >= ?%s' % (marks, label)
+            params = (*ACTIVE, since, *extra)
+            finished = db.execute('SELECT * ' + scope + ' ORDER BY updated DESC LIMIT ?',
+                                  (*params, MAX_ROWS)).fetchall()
+            finished_total = len(finished)
+            if finished_total == MAX_ROWS:
+                finished_total = db.execute('SELECT count(*) ' + scope, params).fetchone()[0]
             peaks = self._peaks(db, active + finished, since, now)
             controllers = sorted(row[0] for row in db.execute(
                 "SELECT DISTINCT json_extract(data, '$.controller') FROM tasks WHERE (state IN (%s) OR updated >= ?) "
@@ -517,5 +517,5 @@ class LiveView:
                 attention.append(attention_card)
         capacity.pop('active_workspaces', None)
         return dict(generated_at=now, peaks=peaks, peaks_limited=max(len(active), len(finished)) >= MAX_ROWS,
-                    controller=controller, hours=hours, controllers=controllers,
+                    controller=controller, hours=hours, controllers=controllers, finished_total=finished_total,
                     capacity=capacity, attention=attention, running=running, queued=queued, recent=recent)

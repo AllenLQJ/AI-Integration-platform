@@ -13,6 +13,43 @@ from .models import HubError, TERMINAL, redact
 _SECRET_KEY = re.compile(r'(?i)(secret|password|credential|authorization|cookie|token|api[_-]?key)')
 
 
+# deliver.REVIEW_PROMPT asks for a standalone line bound to the reviewed commit.
+# Keep the parser here shared by history and live, before either view clips text.
+_FORMAL_VERDICT = re.compile(r'VERDICT:\s*(PASS|FAIL)\s+([0-9a-f]{40})')
+_REVIEW_TARGET = re.compile(r'(?:当前目录检出的提交应为|VERDICT:\s*(?:PASS|FAIL))\s*([0-9a-f]{40})(?![0-9a-f])')
+_LEGACY_LABEL = r'PASS|FAIL(?:ED)?|REJECT(?:ED)?|REVISION_REQUIRED'
+_LEGACY_VERDICT = re.compile(rf'(?:结论[：:]\s*)?({_LEGACY_LABEL})(?=$|[：:。,.，])', re.I)
+_OTHER_LABEL = re.compile(rf'\b(?:{_LEGACY_LABEL})\b', re.I)
+
+
+def review_verdict(lines, prompt):
+    """Return the explicit verdict and its line index, or no verdict if evidence conflicts."""
+    formal, legacy = {}, {}
+    for index, raw in enumerate(lines):
+        line = raw.strip(' \t*`')
+        if re.match(r'VERDICT\s*[:：]', line, re.I):
+            match = _FORMAL_VERDICT.fullmatch(line)
+            if not match:
+                return None, None
+            formal[match.groups()] = index
+        elif match := _LEGACY_VERDICT.match(line.lstrip('# ').replace('**', '')):
+            legacy[match[1].upper()] = index
+            for other in _OTHER_LABEL.findall(match.string, match.end()):
+                legacy[other.upper()] = index
+    targets = set(_REVIEW_TARGET.findall(prompt or ''))
+    if formal or targets:
+        if len(formal) != 1:
+            return None, None
+        (verdict, sha), index = next(iter(formal.items()))
+        if not targets:
+            targets = set(re.findall(r'(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])', prompt or ''))
+        if targets == {sha}:
+            return verdict, index
+    elif len(legacy) == 1:
+        return next(iter(legacy.items()))
+    return None, None
+
+
 def _text(value):
     """Redact before slicing, including credentials not covered by legacy Store.safe."""
     value = redact(value if isinstance(value, str) else '')
@@ -171,7 +208,7 @@ class Dashboard:
             completeness = 'truncated'
         return dict(id=ident, role=role, text=safe, source=source, completeness=completeness, timestamp=timestamp)
 
-    def chain_details(self, task_ids):
+    def chain_details(self, task_ids, review_ids=()):
         """Stream bounded projections from one request-local DB snapshot.
 
         Each event subquery uses the task/seq index and its own LIMIT, so a busy
@@ -186,7 +223,7 @@ class Dashboard:
             db.execute('BEGIN')
             for offset in range(0, len(ids), 25):
                 group = ids[offset:offset + 25]
-                batch = dict(tasks={}, verification={}, messages={}, timeline={})
+                batch = dict(tasks={}, verification={}, messages={}, timeline={}, review_ids=review_ids)
                 placeholders = ','.join('?' for _ in group)
                 for row in db.execute(f'SELECT * FROM tasks WHERE id IN ({placeholders})', group):
                     batch['tasks'][row['id']] = self.store.decode(row)
@@ -276,6 +313,8 @@ class Dashboard:
         answer = result.get('answer')
         final = self._message(task_id + ':result', 'assistant', answer, 'task.result', 'complete', task['updated']) if isinstance(answer, str) and answer else None
         if final:
+            if task.get('work_relation') == 'review' or (_batch and task_id in _batch['review_ids']):
+                final['review_verdict'], _ = review_verdict(answer.splitlines(), task.get('prompt'))
             # CLI adapters can aggregate several event messages into one final answer.
             joined = '\n'.join(m['text'] for m in recorded)
             if joined and joined == final['text'] and all(m['role'] in {'assistant', None} for m in recorded):

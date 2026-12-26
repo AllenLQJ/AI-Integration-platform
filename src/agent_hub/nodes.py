@@ -114,6 +114,8 @@ class Nodes:
             data = json.loads(row['data'])
             if data['source'] == 'media':
                 return self.source(data['media_artifact_id'])
+            if data['source'] == 'answer':
+                raise HubError('ARTIFACT_NOT_FOUND', '回答证据没有独立文件，请核对该任务的 get_result.answer')
             task = self.store.get(row['task_id'])
             root = Path(task.get('workspace') or task['cwd']).resolve()
             path = root / data['path']

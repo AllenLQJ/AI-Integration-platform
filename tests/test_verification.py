@@ -377,6 +377,68 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'INVALID_ARGUMENT')
         self.assertEqual(self.service.verification.summary(self.service.store.get(ident))['state'], 'needs_review')
 
+    def test_content_review_can_cite_persisted_answer_without_workspace_files(self):
+        self.service.adapters['fake'].run = lambda *args: {'answer': '结论已核对 token=fixture-secret\n'}
+        ident = self.submit([{'id': 'r', 'kind': 'content_review', 'description': '核对结论'}])
+        result = self.wait(ident)
+        self.assertEqual(result['work_status'], 'needs_review')
+        self.assertEqual(result['answer'], '结论已核对 token=[REDACTED]\n')
+        check, = result['verification']['checks']
+        self.assertEqual(check['outcome'], 'inconclusive')
+        evidence = check['evidence']
+        self.assertEqual(evidence['source'], 'answer')
+        self.assertEqual(evidence['sha256'], hashlib.sha256(result['answer'].encode()).hexdigest())
+        self.assertEqual(evidence['size_bytes'], len(result['answer'].encode()))
+        self.assertNotIn('结论已核对', str(evidence))
+        self.assertNotIn('path', evidence)
+        self.assertEqual(list(self.workspace.iterdir()), [])
+        self.service.close()
+        self.service = Service(self.root / 'data', {'fake': Fake()})
+        again = self.service.call('verify_task', dict(task_id=ident, request_id='recheck'))
+        self.assertEqual(again['verification']['checks'][0]['evidence'], evidence)
+        attempt, = self.service.call('get_work_item', dict(task_id=ident))['attempts']
+        self.assertEqual(attempt['artifacts'], [evidence])
+        with self.assertRaises(HubError) as caught:
+            self.service.call('get_artifact', dict(artifact_id=evidence['artifact_id']))
+        self.assertEqual(caught.exception.code, 'ARTIFACT_NOT_FOUND')
+        args = dict(task_id=ident, request_id='approve', verifier_id='human', decision='pass',
+                    reason='已对照来源核实结论', artifact_id=evidence['artifact_id'])
+        self.assertEqual(self.service.call('record_verification', args)['work_status'], 'completed')
+
+    def test_content_review_rejects_stale_or_other_attempt_answer(self):
+        review = [{'id': 'r', 'kind': 'content_review', 'description': '核对结论'}]
+        first = self.submit(review)
+        artifact = self.wait(first)['verification']['checks'][0]['evidence']['artifact_id']
+        second = self.submit(review, request_id='second')
+        self.wait(second)
+        args = dict(request_id='approve', verifier_id='human', decision='pass', reason='已核对', artifact_id=artifact)
+        with self.assertRaises(HubError) as caught:
+            self.service.call('record_verification', dict(args, task_id=second))
+        self.assertEqual(caught.exception.code, 'INVALID_ARGUMENT')
+        path = Path(self.service.store.get(first)['result']['path'])
+        path.write_text('{"answer":"changed"}')
+        with self.assertRaises(HubError) as caught:
+            self.service.call('record_verification', dict(args, task_id=first))
+        self.assertEqual(caught.exception.code, 'INVALID_ARGUMENT')
+        path.unlink()
+        with self.assertRaises(HubError) as caught:
+            self.service.call('record_external_verification', dict(request_id='external', task_id=first,
+                              verifier_id='reviewer', checks=[dict(criterion_id='r', outcome='pass',
+                              reason='已核对', evidence=[artifact])]))
+        self.assertEqual(caught.exception.code, 'INVALID_ARGUMENT')
+        self.assertEqual(self.wait(first)['work_status'], 'needs_review')
+
+    def test_content_review_no_answer_fallback_for_blank_or_mixed_criteria(self):
+        review = [{'id': 'r', 'kind': 'content_review', 'description': '核对结论'}]
+        for key, answer in [('blank', ' \n '), ('missing', None)]:
+            with patch.object(self.service.adapters['fake'], 'run', return_value=dict(answer=answer)):
+                ident = self.submit(review, request_id=key)
+                self.assertEqual(self.wait(ident)['work_status'], 'needs_review')
+                self.assertEqual(self.service.verification.artifacts(ident), [])
+        ident = self.submit(review + [{'id': 'file', 'kind': 'artifact_required'}])
+        self.assertEqual(self.wait(ident)['work_status'], 'rework_required')
+        self.assertEqual(self.service.verification.artifacts(ident), [])
+
     def test_workbench_auth_cookie_html_and_event_cursor(self):
         import json
         import urllib.request
@@ -669,12 +731,14 @@ class VerificationTests(unittest.TestCase):
         def run(task, cancel, event):
             root = Path(task['media_artifact_root']); root.mkdir(exist_ok=True)
             path = root / 'new.png'; Image.new('RGB', (2, 2), 'red').save(path)
-            return {'media_artifacts': [{'path': str(path), 'mime_type': 'image/png'}]}
+            return {'answer': '完成', 'media_artifacts': [{'path': str(path), 'mime_type': 'image/png'}]}
         self.service.adapters['fake'].run = run
         ident = self.submit([{'id': 'review', 'kind': 'content_review', 'description': '审核'}])
         self.assertEqual(self.wait(ident)['work_status'], 'needs_review')
         item = self.service.call('get_work_item', {'task_id': ident})
-        self.assertEqual(item['attempts'][0]['artifacts'][0]['change'], 'created')
+        media, = item['attempts'][0]['artifacts']
+        self.assertEqual(media['source'], 'media')
+        self.assertEqual(media['change'], 'created')
 
     def test_shutdown_during_snapshot_preserves_recovery(self):
         entered = threading.Event()

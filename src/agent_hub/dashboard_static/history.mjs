@@ -48,15 +48,24 @@ export function chainStatus(task) {
 // Use the stored final answer only. An execution status cannot attest to a review verdict.
 export function milestones(data) {
   const incoming = new Map(data.edges.map(edge => [edge.target, edge.kind]));
-  const results = new Map(data.messages.filter(m => ['task.result','task.result.error'].includes(m.source))
-    .map(m => [m.task_id, m.text]));
+  const results = new Map();
+  for (const m of data.messages) {
+    if (m.source === 'task.result' || (m.source === 'task.result.error' && !results.has(m.task_id)))
+      results.set(m.task_id, m);
+  }
   let reviewed = false;
   return data.nodes.map(task => {
     const kind = task.relation || incoming.get(task.id);
-    const result = (results.get(task.id) || '').trim();
+    const message = results.get(task.id);
+    const result = (message?.text || '').trim();
     const lines = result.split('\n',8).map(line => line.replace(/[*#\x60]/g,'').trim()).filter(Boolean);
-    const verdict = kind === 'review' && task.state === 'succeeded' &&
-      lines[0]?.match(/^(?:结论[：:]\s*)?(PASS|FAIL(?:ED)?|REJECT(?:ED)?|REVISION_REQUIRED)(?=$|[：:。,.，])/i)?.[1];
+    // A null verdict from the daemon is authoritative. Older snapshots may have
+    // no verdict field; only accept their unambiguous standalone legacy labels.
+    const verdict = kind === 'review' && task.state === 'succeeded' && message?.source === 'task.result' &&
+      (Object.hasOwn(message, 'review_verdict') ? message.review_verdict
+        : message.completeness !== 'truncated' && !/VERDICT\s*[:：]/i.test(result) &&
+          result.match(/\b(?:PASS|FAIL(?:ED)?|REJECT(?:ED)?|REVISION_REQUIRED)\b/gi)?.length === 1 &&
+          lines[0]?.match(/^(?:结论[：:]\s*)?(PASS|FAIL(?:ED)?|REJECT(?:ED)?|REVISION_REQUIRED)$/i)?.[1]);
     const name = kind === 'review' && reviewed ? '复核' : roles[kind] || (task.mode === 'edit_worktree' ? '开发' : '执行');
     if (kind === 'review') reviewed = true;
     const status = verdict ? (verdict.toUpperCase() === 'PASS' ? '审核通过' : '审核未通过') : stateLabel(task);

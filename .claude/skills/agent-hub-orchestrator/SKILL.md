@@ -44,7 +44,7 @@ Before the first dispatch of a session, call `list_agents` for availability, mod
 - **Rework, new session** (other executor, wrong direction, session gone, conflict with the target branch): `submit_task` with `relation="rework"`, `related_task_id` and `base_ref=<candidate SHA>`.
 - **Change executor**: `switch_executor` on a terminal task (`cancel_task` first and wait for `cancelled`). The child gets a handoff summary, so the prompt only needs the new instruction. Never pass one agent's `session_id` to another.
 - **Configured acceptance checks**: `verify_task`; read the evidence before presenting the result.
-- **Unknown state**: on `REMOTE_STATE_UNKNOWN`, call `reconcile_task` before any retry.
+- **Unknown state**: on `REMOTE_STATE_UNKNOWN`, retain the original task ID and do not resend. Use `reconcile_task` only with an adapter implementing `reconcile`. Built-in Muse and SSH Remote require manual status checks.
 - **Dashboard 需处理 item settled without a follow-up task**: `record_activity` on that task with `{"kind": "system", "operation_id": "attention.resolved", "status": "completed", "title": "已处理", "text": "<one-line decision>"}`. A rework, re-review or retry closes it automatically.
 
 ### 7. User intervention

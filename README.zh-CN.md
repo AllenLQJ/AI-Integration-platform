@@ -246,7 +246,7 @@ list_agents 的 permissions 按模式说明 enforced_by、enforced、allows_writ
 
 ## HubGateway v1（服务版本 0.3.1）
 
-提供 `get_capabilities()`、`get_artifact(artifact_id)`。公开 `submit_task` 必须带 `work_item_id`（先 `create_work_item`，默认标题「工作项」，可选 `acceptance`）；缺失返回 `WORK_ITEM_REQUIRED`，不会静默建根。软件看板模板见 `Client.software_dashboard_acceptance()`（tests/ui/review），对话见 `conversation_acceptance()`；开发/返修继承、审核不继承；`continue_task.acceptance` 仅作用于新子任务。历史任务用 `link_task` 补关联；`reconcile_task` 仅 GET 核对已 accepted 但本地观测中断的远端任务。`interrupted`/`delivery_unknown` 的 `gateway_state` 为 `unknown`，不得当成确定失败。
+提供 `get_capabilities()`、`get_artifact(artifact_id)`。公开 `submit_task` 必须带 `work_item_id`（先 `create_work_item`，默认标题「工作项」，可选 `acceptance`）；缺失返回 `WORK_ITEM_REQUIRED`，不会静默建根。软件看板模板见 `Client.software_dashboard_acceptance()`（tests/ui/review），对话见 `conversation_acceptance()`；开发/返修继承、审核不继承；`continue_task.acceptance` 仅作用于新子任务。历史任务用 `link_task` 补关联；仅当适配器实现 `reconcile` 且已持久化 accepted、baseline、session_id 时，才可用 `reconcile_task` 只读核对。内置 Muse 和 SSH Remote 暂不支持，须保留原任务 ID，人工查证，勿重发。`interrupted`/`delivery_unknown` 的 `gateway_state` 为 `unknown`，不得当成确定失败。
 `submit_task` 新增可选 `context`，省略或 null 保持旧请求哈希兼容；对象内容全部参与幂等哈希。
 任务状态保留原始 `state`；结果另提供 `gateway_state`、`execution_uncertain`、`errors` 和 `media_artifacts`。
 实现边界、配置和测试见 [HubGateway 交接说明](docs/HubGateway-v1-实现交接.md) 与 [服务端实施约定](docs/HubGateway-v1-服务端实施约定.md)。

@@ -563,7 +563,9 @@ export function start({api = createAPI(), win = window} = {}) {
     add('最近完成', recent, card => taskRow(card, 'done', ui.show, models), more, ui.all ? recent.length : preview, [ui.all, preview, [...models]]);
     if (idle && recent.length) {
       sections.unshift(h('div', {class:'lv-empty'}, icon('pulse'), h('h2', {}, '暂无运行任务'),
-        h('span', {}, (state.controller || '全部主控') + ' · 近 ' + state.hours + ' 小时完成 ' + recent.length + ' 项')));
+        h('span', {}, (state.controller || '全部主控') + ' · ' + (Number.isInteger(snapshot.finished_total)
+          ? '近 ' + state.hours + ' 小时已结束 ' + snapshot.finished_total + ' 项'
+          : '最近展示 ' + recent.length + ' 项'))));
     }
     if (!sections.length) sections.push(h('div', {class: 'lv-empty'}, icon('pulse'), h('h2', {}, '暂无运行任务'), state.controller
       ? `主控 ${state.controller} 在近 ${state.hours} 小时内没有任务。切到「全部主控」可查看其他会话。`
@@ -591,9 +593,11 @@ export function start({api = createAPI(), win = window} = {}) {
     $('lv-dot').dataset.state = 'ok';
     $('lv-hub').title = '已连接 ' + (data.hub?.commit || data.hub?.package || '');
     $('lv-resources').hidden = false;
-    const c = {...counts(data), recent: recent.length}, countKey = JSON.stringify(c);
+    const hasTotal = Number.isInteger(data.finished_total);
+    const c = {...counts(data), recent: hasTotal ? data.finished_total : recent.length};
+    const countKey = JSON.stringify({...c, hasTotal});
     if (countKey !== countsKey) {
-      $('lv-counts').replaceChildren(...[['running', '运行中'], ['queued', '排队'], ['recent', '最近完成'], ['attention', '需处理']]
+      $('lv-counts').replaceChildren(...[['running', '运行中'], ['queued', '排队'], ['recent', hasTotal ? '已结束' : '最近完成'], ['attention', '需处理']]
         .map(([key, title]) => h('span', {class: key}, title, h('b', {}, c[key]))));
       if (countsKey) {
         const previous = JSON.parse(countsKey);
@@ -614,7 +618,7 @@ export function start({api = createAPI(), win = window} = {}) {
       poolKey = capacityKey;
     }
     controllerOptions(data.controllers);
-    const key = JSON.stringify([attention, running, queued, recent, $('lv-resources').offsetHeight, running.length && Math.floor(Date.now()/5000), [...models]]);
+    const key = JSON.stringify([attention, running, queued, recent, data.finished_total, $('lv-resources').offsetHeight, running.length && Math.floor(Date.now()/5000), [...models]]);
     if (key !== listKey) {
       drawList();
       if ($('lv-main').inert) {

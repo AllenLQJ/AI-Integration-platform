@@ -84,7 +84,7 @@ class SchedulerMixin:
 
         Lock-free (len() of a dict is atomic) so /health never queues behind dispatch or a submit.
         """
-        return {'running': len(self.active), 'verifying': len(self.verification_active)}
+        return {'running': len(self.active), 'verifying': len(self.verification_active) + len(self.manual_readers)}
 
     def _dispatch_verification(self):
         """Start verification and auto-rework workers; discovery failures back off without blocking execution."""
@@ -97,6 +97,9 @@ class SchedulerMixin:
                        if verification_room and time.monotonic() >= self.verification_retry_at
                        and not self.draining.is_set() else [])
             with self.lock:
+                # Discovery runs outside this lock. A drain may have begun meanwhile.
+                if self.draining.is_set():
+                    return
                 for ident in pending:
                     if self.stopping.is_set() or len(self.verification_active) >= self.concurrency:
                         break
@@ -199,6 +202,10 @@ class SchedulerMixin:
             # Skip quarantine lookup when idle or concurrency is already full.
             quarantined = set()
             if queued and len(self.active) < self.concurrency:
+                # A verifier reads the completed attempt's files. Keep later
+                # writers out until the evidence is durable, without taking a slot.
+                readers.update(self.manual_readers.values())
+                readers.update(workspace_key(path) for path in self.verification.held_workspaces())
                 quarantined = {
                     workspace_key(self._isolation_workspace(t))
                     for t in self.store.list_quarantined()}

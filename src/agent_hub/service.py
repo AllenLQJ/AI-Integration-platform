@@ -76,6 +76,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         self._execution_lost_recorded = set()
         self._watchdog_failure_logged = set()
         self.verification_active = {}
+        self.manual_readers = {}
         self.verification_retry_at = 0
         self.auto_rework_pending = set()
         self.auto_rework_failures = {}
@@ -418,8 +419,27 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             return self.resume_task(**args)
 
     def _tool_verify_task(self, args):
-        result = self.verification.request(args['request_id'], dict(tool='verify_task', task_id=args['task_id']),
-                                           lambda: self.verification.run(args['task_id'], args['request_id']))
+        ident = args['task_id']
+
+        def recheck():
+            task = self.store.get(ident)
+            if task['state'] != 'succeeded' or not self.verification.reads_workspace(task):
+                return self.verification.run(ident, args['request_id'])
+            key = workspace_key(task.get('workspace') or task['cwd'])
+            with self.lock:
+                if (self.draining.is_set() or self.stopping.is_set()
+                        or any(a['workspace'] == key and not a.get('shared') for a in self.active.values())
+                        or key in self._workspaces_pending_isolation()):
+                    raise HubError('WORKSPACE_BUSY', '正在排空或工作区有写任务，暂不能重验')
+                self.manual_readers[ident] = key
+            try:
+                return self.verification.run(ident, args['request_id'])
+            finally:
+                with self.lock:
+                    self.manual_readers.pop(ident, None)
+                    self.scheduler_wakeup.set()
+
+        result = self.verification.request(args['request_id'], dict(tool='verify_task', task_id=ident), recheck)
         self.auto_rework(args['task_id'])
         return result
 
@@ -550,11 +570,11 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         task = self.store.get(task_id)
         if task['state'] not in TERMINAL:
             raise HubError('INVALID_STATE', '仅终态任务可核对；运行中任务请继续 wait/get_result')
+        adapter = self.adapters.get(task['agent'])
+        if not callable(getattr(adapter, 'reconcile', None)):
+            raise HubError('UNSUPPORTED_MODE', '该执行器不支持 reconcile_task，请保留原任务 ID 并核对远端状态，勿重复派发')
         if task.get('delivery') != 'accepted' or type(task.get('baseline')) is not int or not task.get('session_id'):
             raise HubError('INVALID_STATE', '缺少已持久化的 accepted/baseline/session，无法安全核对')
-        adapter = self.adapters.get(task['agent'])
-        if adapter is None or not hasattr(adapter, 'reconcile'):
-            raise HubError('UNSUPPORTED_MODE', '该执行器不支持 reconcile_task')
         # Newer acceptance attempt must not be overwritten by recycling an old task.
         try:
             current = self.verification.work_item(task_id)['current_task_id']
@@ -924,7 +944,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             workspace_metadata['node_id'] = parent['node_id']
         if _auto_rework_run_id is not None:
             workspace_metadata['auto_rework_run_id'] = _auto_rework_run_id
-        wid, _, related = self.work_items.inherit_from_parent(parent)
+        wid, related = self.work_items.inherit_from_parent(parent)
         chain_wid = self.verification.work_item_id_for_task(task_id)
         if wid and chain_wid and wid != chain_wid:
             raise HubError('WORK_ITEM_CONFLICT', '任务工作项归属记录不一致，已拒绝操作')
@@ -996,9 +1016,17 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
         if not isinstance(prompt, str) or not 0 < len(prompt) <= 100000:
             raise HubError('INVALID_ARGUMENT', 'prompt 需要非空字符串，最多 100000 字符')
         parent = self.store.get(task_id)
+        # Task keys and verification receipts are separate tables. Reject
+        # unrelated task keys even if an older daemon cached a false replay.
+        existing = self.store.by_request(request_id) if isinstance(request_id, str) else None
+        if existing and (existing.get('parent_id') != task_id or 'resume_session' in existing
+                         or existing['agent'] != agent or existing['mode'] != mode):
+            raise HubError('REQUEST_CONFLICT', 'request_id 已用于其他任务或交接目标')
+
         def apply():
-            existing = self.store.by_request(request_id)
             if existing:
+                # Same-intent receipt checked by verification.request. A crash
+                # can leave the child committed but its response still NULL.
                 return self.public(existing)
             item = self.verification.work_item(task_id)
             if item['current_task_id'] != task_id:
@@ -1029,7 +1057,7 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
                 }
                 for key, value in self._recover_workspace_lineage(parent).items():
                     workspace_metadata.setdefault(key, value)
-            wid, work_relation, related = self.work_items.inherit_from_parent(parent)
+            wid, related = self.work_items.inherit_from_parent(parent)
             chain_wid = self.verification.work_item_id_for_task(task_id)
             if wid and chain_wid and wid != chain_wid:
                 raise HubError('WORK_ITEM_CONFLICT', '任务工作项归属记录不一致，已拒绝操作')
@@ -1041,18 +1069,18 @@ class Service(SchedulerMixin, WorkspaceIntegrityMixin):
             on_create = None
             if wid:
                 workspace_metadata['work_item_id'] = wid
-                rel = work_relation or 'switch'
 
                 def on_create(db, child_id):
-                    self.work_items._attach_db(db, wid, child_id, rel, related, request_id)
+                    self.work_items._attach_db(db, wid, child_id, 'switch', related, request_id)
             return self.submit(request_id, agent, handoff + '\n用户本轮指令：\n' + prompt,
                                parent['cwd'], mode, parent['timeout_seconds'], acceptance=parent.get('acceptance'),
                                parent_id=task_id, controller=parent.get('controller'),
+                               work_relation='switch', work_related_task_id=related,
                                _lease_check=lease_check, _on_create=on_create,
                                _force_quota=force_quota, _quota_switch=_quota_switch,
                                _quota_switch_info=_quota_switch_info, **workspace_metadata)
         return self.verification.request(request_id, dict(tool='switch_executor', task_id=task_id,
-                                         agent=agent, mode=mode, prompt=prompt), apply)
+                                         agent=agent, mode=mode, prompt=prompt), apply, creates_task=True)
 
     def _handoff_summary(self, root, parent, current):
         """What a new executor needs from a terminal attempt, as sections with their own limits.

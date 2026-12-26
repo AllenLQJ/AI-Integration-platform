@@ -277,6 +277,53 @@ class LiveEndpointTests(unittest.TestCase):
         _, data = self.live('')
         self.assertEqual([c['id'] for c in data['attention']], [regression])
 
+    def test_linked_verdict_matches_target_and_ignores_test_chatter(self):
+        from agent_hub.dashboard import Dashboard
+        from agent_hub.deliver import REVIEW_PROMPT
+
+        sha, other = 'a' * 40, 'b' * 40
+        prompt = REVIEW_PROMPT.format(commit=sha, base=other, goal='review', focus='tests', checks='OK')
+        cases = [
+            ('单测 PASS\n' + '报告' * 400 + f'\nVERDICT: FAIL {sha}', 'FAIL'),
+            (f'FAIL\nVERDICT: PASS {sha}', 'PASS'),
+            (f'VERDICT: PASS {other}', None),
+            (f'VERDICT: PASS {sha}\nVERDICT: FAIL {sha}', None),
+            ('PASS\nVERDICT: PASS invalid', None),
+            ('PASS', None),
+        ]
+        expected = {}
+        for i, (answer, verdict) in enumerate(cases):
+            args = dict(work_relation='review', work_item_id='item-' + str(i))
+            original = self._make_task(f'initial-{i}', **args)['id']
+            self.service.store.finish(original, 'succeeded', {'answer': 'FAIL'})
+            followup = self._make_task(f'review-{i}', prompt=prompt, work_related_task_id=original, **args)['id']
+            self.service.store.finish(followup, 'succeeded', {'answer': answer})
+            expected[followup] = (original, verdict)
+        _, data = self.live()
+        cards = {card['id']: card for card in data['recent']}
+        alerts = {card['id'] for card in data['attention']}
+        for uid, (original, verdict) in expected.items():
+            with self.subTest(uid=uid, verdict=verdict):
+                self.assertEqual(cards[uid].get('verdict'), verdict)
+                self.assertEqual(original in alerts, verdict != 'PASS')
+                self.assertEqual('resolution' in cards[original], verdict == 'PASS')
+                if verdict == 'FAIL':
+                    self.assertIn(uid, alerts)
+                messages = Dashboard(self.service).detail(uid)['messages']
+                final = next(m for m in messages if m['source'] == 'task.result')
+                self.assertEqual(final['review_verdict'], verdict)
+
+    def test_ambiguous_legacy_answers_cannot_close_an_explicit_review(self):
+        args = dict(work_relation='review', work_item_id='item')
+        original = self._make_task('initial', **args)['id']
+        self.service.store.finish(original, 'succeeded', {'answer': 'FAIL'})
+        for i, answer in enumerate(['先前 PASS，本轮 FAIL', '单测 PASS', 'PASS\nFAIL', '> PASS',
+                                    'PASS，但实际 FAIL', 'PASS\nVERDICT : FAIL invalid']):
+            uid = self._make_task(f'retry-{i}', work_related_task_id=original, **args)['id']
+            self.service.store.finish(uid, 'succeeded', {'answer': answer})
+        _, data = self.live()
+        self.assertIn(original, {card['id'] for card in data['attention']})
+
     def test_pass_only_clears_its_target_among_sibling_reviews(self):
         item = 'shared-item'
         def audit(name, target, verdict):
@@ -377,6 +424,23 @@ class LiveEndpointTests(unittest.TestCase):
 
         _, data = self.live('?controller=mini-03')
         self.assertEqual([c['id'] for c in data['attention']], [review['id']])
+
+    def test_finished_total_is_scoped_and_independent_of_both_display_limits(self):
+        for i in range(21):
+            uid = self._make_task(f'done-{i}')['id']
+            self.service.store.finish(uid, 'succeeded', {})
+        other = self._make_task('other-controller', 'other')['id']
+        self.service.store.finish(other, 'succeeded', {})
+        old = self._make_task('previous-interval')['id']
+        self.service.store.finish(old, 'succeeded', {})
+        with self.service.store.connection(write=True) as db:
+            db.execute('UPDATE tasks SET updated=? WHERE id=?', (time.time() - 3 * 3600, old))
+        with patch('agent_hub.dashboard_live.MAX_ROWS', 20):
+            _, data = self.live('?controller=mini-03')
+            self.assertEqual(len(data['recent']), 20)
+            self.assertEqual(data['finished_total'], 21)
+            _, all_controllers = self.live()
+            self.assertEqual(all_controllers['finished_total'], 22)
 
     def test_attention_overflow_still_appears_in_recent(self):
         import agent_hub.dashboard_live as live

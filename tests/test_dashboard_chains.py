@@ -46,6 +46,19 @@ class DashboardChainsTests(unittest.TestCase):
         work_items.attach(wid, target['id'], 'development', None, 'dev-%d' % self.counter)
         work_items.attach(wid, review['id'], 'review', target['id'], 'rev-%d' % self.counter)
 
+    def test_historical_review_verdict_is_resolved_before_message_truncation(self):
+        sha = 'a' * 40
+        dev = self.create()
+        self.store.finish(dev['id'], 'succeeded', {'answer': 'PASS'})
+        review = self.create('当前目录检出的提交应为 ' + sha)
+        self.store.finish(review['id'], 'succeeded', {'answer': '单测 PASS\n' + 'x' * 100001 + f'\nVERDICT: FAIL {sha}'})
+        self.link_review(dev, review)
+        data = self.chains.detail(dev['id'])
+        results = {m['task_id']: m for m in data['messages'] if m['source'] == 'task.result'}
+        self.assertNotIn('review_verdict', results[dev['id']])
+        self.assertEqual(results[review['id']]['completeness'], 'truncated')
+        self.assertEqual(results[review['id']]['review_verdict'], 'FAIL')
+
     def test_daily_counts_respect_filters_and_terminal_state(self):
         for state in ('succeeded', 'failed'):
             task = self.create('match')

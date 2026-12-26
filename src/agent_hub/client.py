@@ -7,6 +7,7 @@ import time
 import urllib.error
 import urllib.request
 from datetime import datetime
+from http.client import HTTPException
 from urllib.parse import urlsplit
 from pathlib import Path
 from .config import data_dir, private_dir
@@ -53,8 +54,10 @@ class Client:
     def __init__(self, root=None):
         self.root = Path(root) if root else data_dir()
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    def request(self, path, body=None, timeout=15):
+    def request(self, path, body=None, timeout=15, *, expected_pid=None):
         connection = json.loads((self.root / 'connection.json').read_text(encoding='utf-8'))
+        if expected_pid is not None and connection.get('pid') != expected_pid:
+            raise HubError('DAEMON_CHANGED', '后台实例已变化，未发送原实例的停止请求')
         url = connection['url']
         parsed = urlsplit(url)
         if (parsed.scheme != 'http' or parsed.hostname != '127.0.0.1' or not parsed.port
@@ -174,39 +177,110 @@ class Client:
         """
         if not drain:
             return self.request('/shutdown', {})
+        pid = self._connection_pid(strict=True)
+        if pid is None:
+            raise HubError('DAEMON_UNAVAILABLE', '没有正在运行的后台服务')
+        return self._drain(pid, timeout_seconds, poll)
+
+    def _drain(self, pid, timeout_seconds, poll=.5):
         started = time.monotonic()
-        pid = self._connection_pid()
-        reply = self.request('/shutdown', {'drain': True, 'timeout_seconds': timeout_seconds})
+        try:
+            reply = self.request('/shutdown', {'drain': True, 'timeout_seconds': timeout_seconds},
+                                 expected_pid=pid)
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            raise HubError('DAEMON_UNAVAILABLE', '未能确认排空请求，请核对后台服务状态') from exc
+        if not isinstance(reply, dict) or not reply.get('ok') or not reply.get('draining'):
+            raise HubError('DAEMON_UNAVAILABLE', '后台未确认排空请求')
+        # Keep polling through brief outages. Give cleanup 120 s from the last
+        # healthy response, bounded overall even if the daemon stays draining.
+        silence_deadline = time.monotonic() + 120
+        deadline = silence_deadline + timeout_seconds
         while True:
-            time.sleep(poll)
+            same = self._connection_pid() == pid
+            if not same and self._process_exited(pid):
+                break
+            remaining = min(deadline, silence_deadline) - time.monotonic()
+            if remaining <= 0:
+                raise HubError('STOP_TIMEOUT', '未确认旧后台进程退出，请核对服务状态', {'pid': pid})
+            time.sleep(min(poll, remaining))
+            if not same:
+                continue  # connection.json is removed just before process exit
             try:
-                health = self.request('/health', timeout=5)
-            except (OSError, ValueError):
-                break  # listener closed: the daemon is cleaning up
-            if not health.get('draining'):
+                health = self.request('/health', timeout=min(5, remaining))
+            except (OSError, HTTPException, ValueError, KeyError, TypeError):
+                continue
+            if not isinstance(health, dict) or not health.get('ok') or health.get('pid', pid) != pid:
+                continue
+            if health.get('draining') is False:
                 raise HubError('DRAIN_TIMEOUT', '排空超时：仍有在途工作，服务继续运行',
                                {k: health.get(k) for k in ('running', 'verifying')})
-        # Wait for the process to finish Service.close() and give up its lock, so a new
-        # daemon can start; it removes connection.json on the way out.
-        deadline = time.monotonic() + 120
-        while self._connection_pid() == pid and pid is not None and time.monotonic() < deadline:
-            time.sleep(poll)
+            if health.get('draining') is True:
+                silence_deadline = time.monotonic() + 120
         return dict(reply, stopped=True, waited_seconds=round(time.monotonic() - started, 1))
 
     def restart(self, timeout_seconds=3600):
         """Drain and stop the running daemon (if any), then start one from the current code."""
-        try:
-            result = self.stop(drain=True, timeout_seconds=timeout_seconds)
-        except (OSError, ValueError):
+        old_pid = self._connection_pid(strict=True)
+        if old_pid is not None and not self._process_exited(old_pid):
+            result = self._drain(old_pid, timeout_seconds)
+        else:
             result = {'stopped': False, 'note': '没有正在运行的后台服务'}
         self.ensure()
-        health = self.request('/health')
-        return dict(result, restarted=True, pid=health.get('pid'), build=health.get('build'))
-
-    def _connection_pid(self):
         try:
-            return json.loads((self.root / 'connection.json').read_text(encoding='utf-8')).get('pid')
-        except (OSError, ValueError, AttributeError):
+            health = self.request('/health')
+        except (OSError, HTTPException, ValueError, KeyError, TypeError) as exc:
+            raise HubError('DAEMON_UNAVAILABLE', '无法确认重启后的后台服务状态') from exc
+        pid = health.get('pid') if isinstance(health, dict) else None
+        if (type(pid) is not int or pid <= 0 or pid == old_pid or not health.get('ok')
+                or health.get('draining') or self._connection_pid() != pid):
+            raise HubError('DAEMON_UNAVAILABLE', '未确认新的后台实例已就绪')
+        return dict(result, restarted=True, pid=pid, build=health.get('build'))
+
+    def _process_exited(self, pid):
+        process = getattr(self, '_process', None)
+        if process is not None and process.pid == pid:
+            return process.poll() is not None  # also reaps a child we started
+        if os.name == 'nt':
+            # os.kill(pid, 0) on Windows would terminate the process.
+            import win32api, win32con, win32event
+            try:
+                handle = win32api.OpenProcess(win32con.SYNCHRONIZE, False, pid)
+            except win32api.error as exc:
+                return exc.winerror == 87  # ERROR_INVALID_PARAMETER: no such process
+            try:
+                return win32event.WaitForSingleObject(handle, 0) == win32event.WAIT_OBJECT_0
+            finally:
+                handle.Close()
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False  # not evidence of exit
+        # Another live frontend may own the child and not have called wait().
+        # A zombie has exited and released the instance lock but still has a PID.
+        try:
+            if sys.platform.startswith('linux'):
+                stat = Path(f'/proc/{pid}/stat').read_bytes()
+                return stat.rpartition(b') ')[2].startswith(b'Z ')
+            state = subprocess.check_output(
+                ['/bin/ps', '-p', str(pid), '-o', 'stat='], timeout=1, env={'LC_ALL': 'C'},
+                stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return state.strip().startswith(b'Z')
+        except (OSError, subprocess.SubprocessError):
+            return False  # unavailable process status is not evidence of exit
+
+    def _connection_pid(self, *, strict=False):
+        try:
+            pid = json.loads((self.root / 'connection.json').read_text(encoding='utf-8')).get('pid')
+            if type(pid) is not int or not 0 < pid <= 2**31 - 1:
+                raise ValueError('invalid pid')
+            return pid
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError, AttributeError) as exc:
+            if strict:
+                raise HubError('INVALID_CONNECTION', '无法确认后台实例 PID') from exc
             return None
 
     def create_work_item(self, request_id, title='工作项', acceptance=None):

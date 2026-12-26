@@ -297,6 +297,19 @@ test('running cards keep the chosen task, steps and explicit collapse across pol
   assert.doesNotMatch(main.textContent, /null|undefined|最近步骤/);
 });
 
+test('idle totals use the full interval and update even with an unchanged recent page', async t => {
+  const recent = Array.from({length: 20}, (_, i) => work(String(i), {state: 'succeeded'}));
+  const p = await openView(t, {recent, finished_total: 21});
+  assert.match(p.get('lv-main').textContent, /近 2 小时已结束 21 项/);
+  assert.match(p.get('lv-counts').textContent, /已结束21/);
+  p.tick();
+  await p.reply({recent, finished_total: 22});
+  assert.match(p.get('lv-main').textContent, /近 2 小时已结束 22 项/);
+  p.tick();
+  await p.reply({recent});
+  assert.match(p.get('lv-main').textContent, /最近展示 20 项/);
+});
+
 test('recent rows show three initially, preserve show-all, and distinguish followups, failures and passes', async t => {
   const recent = ['a', 'b', 'c', 'd', 'e'].map(id => work(id, {state: 'succeeded'}));
   recent[0].verdict = 'PASS';

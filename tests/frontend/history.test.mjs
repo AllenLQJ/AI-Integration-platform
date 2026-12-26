@@ -33,6 +33,23 @@ test('history keeps review, execution and verification separate', () => {
   assert.equal(reviewOfLatest(data,milestones({...data,nodes:[edit,{...review,state:'failed'}]})),null);
 });
 
+test('history respects the full-answer verdict including an inconclusive result', () => {
+  for (const [text, verdict, status] of [
+    ['PASS\nVERDICT: FAIL', 'FAIL', '审核未通过'],
+    ['单测 FAIL\nVERDICT: PASS', 'PASS', '审核通过'],
+    ['PASS\nVERDICT: PASS wrong-sha', null, '执行成功'],
+  ]) {
+    const step = milestones({...data, messages: [
+      {task_id:'review', source:'task.result', text, review_verdict: verdict}
+    ]})[1];
+    assert.equal(step.status, status);
+  }
+  const oldMessages = text => [{task_id:'review', source:'task.result', text}];
+  assert.equal(milestones({...data, messages:oldMessages('PASS\nFAIL')})[1].status, '执行成功');
+  assert.equal(milestones({...data, messages:[...data.messages,
+    {task_id:'review',source:'task.result.error',text:'PASS'}]})[1].status, '审核未通过');
+});
+
 test('history selects four real milestones in chronological order, keeping first and last', () => {
   const steps = milestones({...data,nodes:[edit,{...edit,id:'x'},review,
     {...edit,id:'y'},{...edit,id:'fix',relation:'rework'},{...review,id:'pass'}],

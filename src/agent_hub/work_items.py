@@ -258,12 +258,11 @@ class WorkItems:
             raise HubError('WORK_ITEM_CONFLICT', '任务数据中的 work_item_id 无效，已拒绝操作')
         if member and data_wid and member['work_item_id'] != data_wid:
             raise HubError('WORK_ITEM_CONFLICT', '任务工作项归属记录不一致（成员表与任务数据冲突），已拒绝操作')
-        relation = 'continuation' if parent_task.get('resume_session') else 'switch'
+        # The caller knows the child operation. A parent's own session does
+        # not determine whether its child resumes or switches executors.
         if member:
-            return member['work_item_id'], relation, parent_task['id']
-        if data_wid:
-            return data_wid, relation, None
-        return None, None, None
+            return member['work_item_id'], parent_task['id']
+        return data_wid, None
 
     def acceptance_for_dispatch(self, work_item_id, relation):
         """Development/rework/continuation inherit work-item acceptance; review tasks do not."""

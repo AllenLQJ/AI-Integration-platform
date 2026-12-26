@@ -417,7 +417,8 @@ class DashboardChains:
         coverages = []
         omitted = False
         timeline_omitted = False
-        for ident, detail in self.dashboard.chain_details(selected):
+        review_ids = {ident for ident in selected if tasks[ident]['relation'] == 'review'}
+        for ident, detail in self.dashboard.chain_details(selected, review_ids):
             nodes.append(dict(detail['task'], relation=_text(tasks[ident]['relation'])))
             coverages.append(detail.get('capture_coverage') or {})
             for message in detail['messages']:
